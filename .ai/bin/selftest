@@ -1121,7 +1121,9 @@ const claimCases = [
         '.github/**', '.env.{local,staging}', '*.test.ts', 'src/?.ts', 'package{,-lock}.json', '{apps,packages}/**',
         '.ai-protected.json', 'x/.{a,b}rc', 'docs/*.md', 'a/?/b', 'src/.*',
         // exactly at the alternative cap, and look-alike dots that are just names
-        'a/' + '{x,y}'.repeat(6) + '/y', 'a/\uFF0E\uFF0E/y', 'a/\u2025/y'];
+        'a/' + '{x,y}'.repeat(6) + '/y', 'a/\uFF0E\uFF0E/y', 'a/\u2025/y',
+        // Next.js optional segments are names, not collating classes (QA R5-2)
+        'app/[[...slug]]/page.tsx', 'app/[[id]]/x'];
       const ordinary = ORDINARY.map((p) => [p, L.acquireClaim(req(S3, [{ repo: 'agency-site', mode: 'WRITE', paths: [p] }])).result]);
       const stored = free.result === 'ACQUIRED' ? free.locks[0].paths[0] : null;
       const wrong = [
@@ -1291,6 +1293,46 @@ const claimCases = [
         pass: agree && rows.filter((r) => r.claim === 'INVALID').length === 7 && braces.locks === '*.{json,md}',
         detail: rows.map((r) => r.p.replace(L.ROOT, '<ws>') + ': preview ' + r.preview + ' / claim ' + r.claim).join('; ') +
           ' | "*.{json,md}" via --paths is one pattern: ' + braces.locks,
+      };
+    },
+  },
+  {
+    id: 'CC', name: 'A comma separates patterns everywhere -- in --path, and in a lock already on disk',
+    run(root) {
+      // (a) a lock written by the older claim, which stored `--path 'a,b,c'` as
+      // ONE string and so enforced only its first entry. Interpreted, not rewritten.
+      fs.writeFileSync(path.join(root, 'sessions', S1 + '.json'), JSON.stringify({
+        sessionId: S1, agent: 'older claim', role: 'engineer', workOrder: 'WO-9999', status: 'ACTIVE',
+        startedAt: iso(30), heartbeatAt: iso(1), workspaceRoot: L.ROOT, repos: ['forged-coach'], claimedPaths: [],
+      }));
+      const lf = path.join(root, 'locks', S1 + '-forged-coach-c0mma000.json');
+      const stored = 'apps/**,packages/**,functions/**,firebase.json,src/**/*.{ts,tsx}';
+      fs.writeFileSync(lf, JSON.stringify({
+        sessionId: S1, lockId: 'forged-coach-c0mma000', workOrder: 'WO-9999', repo: 'forged-coach', paths: [stored],
+        mode: 'WRITE', stableTree: false, scope: 'worktree', env: null, exclusive: [], createdAt: iso(30), heartbeatAt: iso(1),
+      }));
+      const before = fs.readFileSync(lf, 'utf8');
+      const ask = (p) => L.acquireClaim(req(S2, [{ repo: 'forged-coach', mode: 'WRITE', paths: [p] }])).result;
+      const listed = ['apps/x', 'packages/x', 'functions/x', 'firebase.json', 'src/a.tsx'].map((p) => [p, ask(p)]);
+      const free = ['docs/readme.md', 'lib/a.js'].map((p) => [p, ask(p)]);
+      const untouched = fs.readFileSync(lf, 'utf8') === before;
+      // (b) the CLI no longer writes that shape: --path with commas is a list.
+      const S3 = 's-20260923-0101-0003';
+      const cli = JSON.parse(spawn('claim', root, ['--session', S3, '--work-order', 'WO-9999', '--repo', 'agency-site',
+        '--path', 'apps/**,packages/**', '--path', 'x/*.{json,md}', '--mode', 'WRITE', '--json']).stdout);
+      const cliPaths = JSON.stringify(cli.locks && cli.locks[0].paths);
+      const S4 = 's-20260923-0101-0004';
+      const other = L.acquireClaim(req(S4, [{ repo: 'agency-site', mode: 'WRITE', paths: ['packages/x'] }])).result;
+      // (c) containment reads the list too
+      const covers = L.claimCovers([stored], ['packages/y/**']) && !L.claimCovers([stored], ['docs/**']);
+      const wrong = [...listed.filter(([, r]) => r === 'ACQUIRED'), ...free.filter(([, r]) => r !== 'ACQUIRED')];
+      return {
+        pass: wrong.length === 0 && untouched && cliPaths === JSON.stringify(['apps/**', 'packages/**', 'x/*.{json,md}']) &&
+          other === 'BLOCKED' && covers,
+        detail: 'stored "' + stored + '": ' + listed.map(([p, r]) => p + ' ' + r).join(', ') + '; unlisted ' +
+          free.map(([p, r]) => p + ' ' + r).join(', ') + '; lock file unchanged: ' + untouched +
+          ' | --path "apps/**,packages/**" now stores ' + cliPaths + ', and packages/x is then ' + other +
+          ' | containment reads the list: ' + covers,
       };
     },
   },

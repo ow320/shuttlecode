@@ -110,7 +110,8 @@ if (fromJson) {
     claims.push({
       repo: opt('repo'),
       mode: String(opt('mode', '')).toUpperCase(),
-      paths: all('path').length ? all('path') : (opt('paths') ? L.splitPathList(opt('paths')) : ['**']),
+      // --path and --paths are read the same way: a top-level comma separates patterns.
+      paths: all('path').length ? all('path').flatMap((p) => L.splitPathList(p)) : (opt('paths') ? L.splitPathList(opt('paths')) : ['**']),
       env: opt('env', null),
       scope: opt('scope', null),
       stableTree: has('stable-tree'),

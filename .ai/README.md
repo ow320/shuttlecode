@@ -286,8 +286,20 @@ head is taken every pattern is **normalised**:
   minimatch and bash with `globskipdots`. Everyday patterns are unaffected:
   `**/*.{ts,tsx}`, `package{,-lock}.json`, `.env.{local,staging}`,
   `*.test.[jt]s`, `app/[id].tsx`, `app/[...slug]/**`, `logo@(2x|3x).png`,
-  `src/.*`. Look-alike dots (fullwidth `．．`, `‥`) are ordinary names, not
-  `..`, on this volume;
+  `src/.*`, and Next.js optional segments `app/[[id]]/…`, `app/[[...slug]]/…`
+  (read as names, not as a class holding a collating symbol). Look-alike dots
+  (fullwidth `．．`, `‥`) are ordinary names, not `..`, on this volume. Note
+  that the Mac's own `/bin/bash` 3.2 *does* expand `.*` to include `.` and `..`:
+  a claim pattern is a declaration compared by the rules above, never something
+  to hand to a shell glob, and a shell glob is never a claim scope;
+- **a comma separates patterns, everywhere**: `--path 'apps/**,packages/**'` is
+  two patterns and is stored as two, exactly like `--paths`. Commas inside a
+  brace list do not split (`*.{json,md}` is one). Locks written before this —
+  which stored such a value as ONE string and so enforced only its first entry
+  — are read as the list they were meant to be (split at top-level commas, or
+  at every comma if the braces do not balance); the files are interpreted, never
+  rewritten. A file whose *name* contains a comma cannot be claimed precisely;
+  claim its directory;
 - heads are compared **case-insensitively**, and in Unicode NFC, because the
   workspace volume is APFS with default options, which is case- and
   normalisation-insensitive: `Company/lib/x` and `company/lib/x` are one file.
@@ -746,7 +758,7 @@ Stated so nobody has to rediscover them:
 ## Verification
 
 ```bash
-.ai/bin/selftest                   # everything: 79 cases + the race scenarios
+.ai/bin/selftest                   # everything: 80 cases + the race scenarios
 .ai/bin/selftest --no-race         # decision logic only, ~30s
 .ai/bin/racetest --races 1000      # scale the headline race
 .ai/bin/racetest --sabotage        # falsification: non-atomic acquirer
@@ -757,7 +769,7 @@ Stated so nobody has to rediscover them:
 Four suites:
 
 1. **Conflict engine** — 14 cases over the decision logic.
-2. **Claim transactions** — 44 cases over atomicity, idempotency, malformed
+2. **Claim transactions** — 45 cases over atomicity, idempotency, malformed
    input, mutex contention and recovery, crash remnants, handoff granularity,
    the advisory/acquisition boundary, rollback on an I/O failure mid-commit
    (rename, write, and the mutex's own owner record), session ownership and its
@@ -765,7 +777,8 @@ Four suites:
    per-session ownership rule), finished sessions,
    heartbeat atomicity, path spelling (case, `..`, braces, absolute paths,
    segments that expand to `..`, and the everyday patterns that must stay
-   usable), older locks with brace patterns, and preview/claim agreement.
+   usable), older locks with brace patterns and comma-joined lists, and
+   preview/claim agreement.
 3. **Guarded suites** — 21 cases driving the real `.ai/bin/guarded` against a
    throwaway workspace with its own git repository and manifest: free tree,
    overlapping writer, unrelated writer, genuine failure, interrupt (both

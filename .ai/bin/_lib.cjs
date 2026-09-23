@@ -221,6 +221,12 @@ function expandBraces(str, a = 0, b = str.length, inBrace = false) {
 
 /** Index of the ']' closing the bracket class opened at str[i], or -1. POSIX-class aware; never crosses '/'. */
 function classClose(str, i) {
+  // Next.js optional segments -- `[[id]]`, `[[...slug]]` -- are directory
+  // NAMES, not a class holding a collating symbol. Taken as one bracket token,
+  // the way `[...slug]` already is: the head still ends at its '[' and the
+  // dots inside are judged as a class body, one character.
+  const next = /^\[\[(?:\.\.\.)?[A-Za-z0-9_$-]+\]\]/.exec(str.slice(i));
+  if (next) return i + next[0].length - 1;
   let j = i + 1;
   if (str[j] === '!' || str[j] === '^') j++;
   if (str[j] === ']') j++; // a leading ']' is a member
@@ -367,7 +373,11 @@ function splitPathList(str) {
  * { error }. `repoPath` may be null (unknown repo): absolute paths then fail.
  */
 function resolveClaimPaths(rawPaths, repoPath, repoKey) {
-  const paths = (rawPaths && rawPaths.length ? rawPaths : ['**']).map(String);
+  // Every entry is itself a list: `--path 'apps/**,packages/**'` is two patterns,
+  // and is stored as two (an unbalanced brace keeps it whole, and is refused below).
+  const paths = (rawPaths && rawPaths.length ? rawPaths : ['**']).map(String)
+    .flatMap((x) => (x.includes(',') ? splitPathList(x) : [x]));
+  if (!paths.length) return { error: 'empty path pattern in claim for ' + repoKey };
   if (paths.some((x) => !x.trim())) return { error: 'empty path pattern in claim for ' + repoKey };
   for (let i = 0; i < paths.length; i++) {
     // An absolute spelling of a file inside this repository is that file.
@@ -477,9 +487,35 @@ function overlaps(a, b) {
     : headsOverlap(literalHead(a), literalHead(b));
 }
 
+// A comma separates patterns, everywhere. Locks written before claim split
+// `--path 'apps/**,packages/**'` hold that as ONE string, and judging it as one
+// pattern enforced only its first entry (head 'apps/'); a live lock on disk has
+// exactly that shape. So stored and requested paths are both read as lists:
+// split at top-level commas when the braces balance, at every comma when they
+// do not (more entries only ever block more). Lock files are interpreted, never
+// rewritten. A file whose NAME contains a comma cannot be claimed precisely;
+// claim its directory.
+function braceBalanced(s) {
+  let d = 0;
+  for (let j = 0; j < s.length; j++) {
+    const c = s[j];
+    if (c === '\\') { j++; continue; }
+    if (c === '{') d++;
+    else if (c === '}' && --d < 0) return false;
+  }
+  return d === 0;
+}
+function patternList(p) {
+  const s = String(p);
+  if (!s.includes(',')) return [s];
+  const out = braceBalanced(s) ? splitPathList(s) : s.split(',').map((x) => x.trim()).filter(Boolean);
+  return out.length ? out : [s];
+}
+const flatPatterns = (globs) => (globs || []).flatMap(patternList);
+
 function pathsOverlap(globsA, globsB) {
-  for (const a of globsA || []) {
-    for (const b of globsB || []) {
+  for (const a of flatPatterns(globsA)) {
+    for (const b of flatPatterns(globsB)) {
       if (overlaps(a, b)) return { a, b };
     }
   }
@@ -1226,8 +1262,10 @@ function globCovers(held, req) {
 }
 
 // Every path in `reqPaths` is inside at least one path of `heldPaths`.
-function claimCovers(heldPaths, reqPaths) {
-  if (!heldPaths || !heldPaths.length || !reqPaths || !reqPaths.length) return false;
+function claimCovers(heldPaths0, reqPaths0) {
+  const heldPaths = flatPatterns(heldPaths0);
+  const reqPaths = flatPatterns(reqPaths0);
+  if (!heldPaths.length || !reqPaths.length) return false;
   return reqPaths.every((r) => heldPaths.some((h) => globCovers(h, r)));
 }
 
@@ -1309,7 +1347,7 @@ module.exports = {
   OWNERSHIP_RULE, acquireClaim, releaseClaim, lockIdFor, sameClaim, rollback, sessionOwnership, tokenHash,
   processTable, ancestryOf, parseEtime,
   readJsonDir, loadState, ageMinutes, liveness,
-  normGlob, normalizePattern, repoRelative, resolveClaimPaths, splitPathList, expandBraces, segmentCouldBeDotDot, hiddenDotDot, classClose, patternStructure, BRACE_CAP, WILDCARD, literalHead, headsOverlap, overlaps, pathsOverlap, modeConflict, conflictBetween, evaluateClaim, scopeOf,
+  normGlob, normalizePattern, repoRelative, resolveClaimPaths, splitPathList, patternList, braceBalanced, expandBraces, segmentCouldBeDotDot, hiddenDotDot, classClose, patternStructure, BRACE_CAP, WILDCARD, literalHead, headsOverlap, overlaps, pathsOverlap, modeConflict, conflictBetween, evaluateClaim, scopeOf,
   portOf, exclusiveOverlap, globCovers, claimCovers,
   HANDOFF_DIR, handoffIdentity, updateWorkOrder,
   discoverRepos, claudePids, git,
