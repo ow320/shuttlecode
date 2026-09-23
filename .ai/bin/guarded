@@ -96,6 +96,10 @@ const CODES = {
   INVALID: 23,
   COORDINATION_INVARIANT_VIOLATION: 24,
   INTERRUPTED: 25,
+  // Refusals of the claim for THIS session, reported by name but in the
+  // INVALID band: the run did not start, and it is the caller's to fix.
+  SESSION_NOT_OWNED: 23,
+  SESSION_TERMINAL: 23,
 };
 
 function fail(result, message, extra) {
@@ -465,29 +469,43 @@ async function runCommand(name, extraArgs) {
     const res = acquire(sessionId, workOrder, needed, reason);
     const r = res.json || {};
     if (res.status !== 0) {
-      const map = { 10: 'WAITING_ON_CONCURRENT_WORK', 11: 'BLOCKED_STALE_UNVERIFIED', 12: 'COORDINATION_UNAVAILABLE', 2: 'INVALID', 3: 'COORDINATION_UNAVAILABLE', 13: 'INVALID', 14: 'INVALID' };
+      const map = { 10: 'WAITING_ON_CONCURRENT_WORK', 11: 'BLOCKED_STALE_UNVERIFIED', 12: 'COORDINATION_UNAVAILABLE', 2: 'INVALID', 3: 'COORDINATION_UNAVAILABLE', 13: 'SESSION_NOT_OWNED', 14: 'SESSION_TERMINAL' };
       const result = map[res.status] || 'COORDINATION_UNAVAILABLE';
       if (asJson) {
         console.log(JSON.stringify({
           result, testsRun: false, certified: false, command, why: entry.why,
+          ...(res.status === 13 || res.status === 14 || res.status === 2 ? { error: r.error || null } : {}),
           blockingClaims: (r.blocked || []).flatMap((b) => (b.conflicts || []).map((c) => ({
             claim: b.claim, sessionId: c.sessionId || null, workOrder: c.workOrder || null,
             overlap: c.overlap || null, liveness: c.live || null, heartbeatAgeMin: c.heartbeatAgeMin ?? null,
           }))),
         }, null, 2));
       } else if (res.status === 10 || res.status === 11) printBlocked(name, res);
-      else console.error('guarded: ' + (result === 'INVALID' ? 'claim refused -- ' : 'coordination unavailable -- ') + (r.error || res.stderr || 'exit ' + res.status));
+      else if (res.status === 13) {
+        console.error('guarded: NOT RUN -- session ' + sessionId + ' belongs to another live process, so this run may not claim under it.\n' +
+          '  ' + (r.error || '') + '\n  If it is yours, export its owner token: AI_SESSION_TOKEN=<token> (or unset AI_SESSION_ID to run under a fresh session).');
+      } else if (res.status === 14) {
+        console.error('guarded: NOT RUN -- session ' + sessionId + ' is already finished (COMPLETE/ABANDONED); unset AI_SESSION_ID or use a live session.');
+      } else console.error('guarded: ' + (result === 'INVALID' ? 'claim refused -- ' : 'coordination unavailable -- ') + (r.error || res.stderr || 'exit ' + res.status));
       return CODES[result];
     }
     sessionId = r.sessionId;
     ephemeral = !callerSession;
+    // A session this run minted has a token, and anything nested inside the
+    // run acts under that session: hand the token down, so a nested protected
+    // command can widen the claim, and so that nothing inherited from further
+    // up is mistaken for this session's.
+    if (ephemeral && r.ownerToken) process.env.AI_SESSION_TOKEN = r.ownerToken;
     acquiredLockIds = (r.locks || []).filter((l) => l.state === 'ACQUIRED').map((l) => l.lockId);
     claimResult = { result: r.result, lockIds: (r.locks || []).map((l) => l.lockId), reused: acquiredLockIds.length === 0 };
   }
 
   // --- baseline, run, verify ----------------------------------------------
   const before = baselineFor(claims, entry.includeIgnored);
-  let timer = setInterval(() => heartbeat(sessionId, ['--status', 'TESTING']), HEARTBEAT_MS);
+  // A caller's session is only refreshed: its status is the caller's to state
+  // (the claim above marked it TESTING if a claim was needed, and it is put
+  // back at the end), and saying things about a session needs its ownership.
+  let timer = setInterval(() => heartbeat(sessionId, ephemeral ? ['--status', 'TESTING'] : []), HEARTBEAT_MS);
   let interrupted = null;
   let code = null;
   let child = null;

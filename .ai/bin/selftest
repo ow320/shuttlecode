@@ -1080,20 +1080,27 @@ const claimCases = [
       // Absolute paths anywhere else, and '..' hidden inside a brace list or
       // after a wildcard: no head can be stated, so the claim is refused.
       const BAD = ['/company/lib/x.mjs', path.join(L.ROOT, 'forged-coach') + '/src/x.ts', '/etc/passwd',
-        'a/{b,..}/company/lib/x', 'zz/{..}/company/lib/y', 'x/{a/../..,b}/company/lib/z', '**/../company/lib/x'];
+        'a/{b,..}/company/lib/x', 'zz/{..}/company/lib/y', 'x/{a/../..,b}/company/lib/z', '**/../company/lib/x',
+        // '..' assembled by expansion or unescaping rather than written out
+        'a/.{.,x}/company/lib/x', 'a/{.,x}./company/lib/x', 'a/{.}{.}/company/lib/x', 'a/{.,.}{.,.}/company/lib/x',
+        'a/[.][.]/company/lib/x', 'a/@(.)@(.)/company/lib/x', 'a/.\\./company/lib/x', 'x/{a/.,.}./company/lib/x'];
       const bad = BAD.map((p) => [p, ask(p)]);
       // An absolute path to something free is acquired, and stored relative.
       const free = ask(repoDir + '/docs/readme.md');
+      // Ordinary wildcards next to a '.' stay usable.
+      const ordinary = ['docs/*.md', 'notes/**', 'a/?/b', 'src/.*'].map((p) => [p, ask(p).result]);
       const stored = free.result === 'ACQUIRED' ? free.locks[0].paths[0] : null;
       const wrong = [
         ...abs.filter(([, r]) => r !== 'BLOCKED').map(([p, r]) => p + '=' + r),
         ...bad.filter(([, r]) => r.result !== 'INVALID' || r.exitCode !== 2).map(([p, r]) => p + '=' + r.result),
+        ...ordinary.filter(([, r]) => r !== 'ACQUIRED').map(([p, r]) => p + '=' + r),
       ];
       return {
         pass: wrong.length === 0 && free.result === 'ACQUIRED' && stored === 'docs/readme.md',
         detail: wrong.length ? 'wrong: ' + wrong.join(', ')
           : abs.length + ' absolute spellings of the held file BLOCKED; ' + BAD.length +
-            ' absolute-elsewhere or brace/wildcard ".." patterns INVALID; an absolute free path ACQUIRED and stored as "' + stored + '"',
+            ' absolute-elsewhere, brace/wildcard ".." and expand-to-".." patterns INVALID; ' + ordinary.length +
+            ' ordinary wildcard patterns still ACQUIRED; an absolute free path ACQUIRED and stored as "' + stored + '"',
       };
     },
   },
@@ -1118,7 +1125,7 @@ const claimCases = [
       L.acquireClaim(req(S2, [{ repo: 'forged', mode: 'WRITE', paths: ['e/**'] }]));
       const sf = path.join(root, 'sessions', S2 + '.json');
       const legacy = JSON.parse(fs.readFileSync(sf, 'utf8'));
-      delete legacy.ownerTokenHash; delete legacy.pidRecordedAt;
+      delete legacy.ownerTokenHash; delete legacy.pidRecordedAt; delete legacy.ownershipRule;
       fs.writeFileSync(sf, JSON.stringify(legacy));
       const grandLegacy = viaShell(S2, 'f/**');
       // pid 1 is alive forever and everyone's ancestor.
@@ -1145,6 +1152,11 @@ const claimCases = [
         const endOther = spawnEnv('heartbeat', root, [S1, '--status', 'COMPLETE', '--release', '--json'], { AI_SESSION_TOKEN: '' }).status;
         const heldStill = lockFiles(root).length;
         const plainBeat = spawnEnv('heartbeat', root, [S1, '--json'], { AI_SESSION_TOKEN: '' }).status; // refreshing is not an act of ownership
+        // ...but saying anything about the session is.
+        const sOther = spawnEnv('heartbeat', root, [S1, '--status', 'WAITING', '--waiting-reason', 'says who', '--json'], { AI_SESSION_TOKEN: '' }).status;
+        const nOther = spawnEnv('heartbeat', root, [S1, '--notes', 'not mine to say', '--json'], { AI_SESSION_TOKEN: '' }).status;
+        const recAfter = JSON.parse(fs.readFileSync(path.join(root, 'sessions', S1 + '.json'), 'utf8'));
+        const untouched = recAfter.status === 'ACTIVE' && !/not mine/.test(recAfter.notes || '') && !recAfter.waitingOn;
         const endOwner = spawnEnv('heartbeat', root, [S1, '--status', 'COMPLETE', '--json'], { AI_SESSION_TOKEN: tok }).status;
         const revive = spawnEnv('heartbeat', root, [S1, '--status', 'ACTIVE', '--json'], { AI_SESSION_TOKEN: tok }).status;
         const st = JSON.parse(fs.readFileSync(path.join(root, 'sessions', S1 + '.json'), 'utf8')).status;
@@ -1154,15 +1166,51 @@ const claimCases = [
         const fresh = JSON.parse(spawnEnv('claim', root, ['--session', S2, '--work-order', 'WO-9999', '--repo', 'agency-site',
           '--path', 'z/**', '--mode', 'WRITE', '--json'], { AI_SESSION_TOKEN: tok }).stdout);
         return {
-          pass: !!tok && relOther === 13 && endOther === 13 && heldStill === 1 && plainBeat === 0 && endOwner === 0 &&
+          pass: !!tok && relOther === 13 && endOther === 13 && heldStill === 1 && plainBeat === 0 && sOther === 13 && nOther === 13 && untouched && endOwner === 0 &&
             revive === 14 && st === 'COMPLETE' && relOwner === 0 && lockFiles(root).filter((f) => f.startsWith(S1)).length === 0 &&
             fresh.result === 'ACQUIRED' && !!fresh.ownerToken && fresh.ownerToken !== tok,
           detail: 'non-owner: release-all ' + relOther + ', heartbeat COMPLETE --release ' + endOther + ' (' + heldStill +
-            ' lock still held), plain heartbeat ' + plainBeat + ' | owner: COMPLETE ' + endOwner + ', then back to ACTIVE ' + revive +
+            ' lock still held), plain heartbeat ' + plainBeat + ', --status WAITING ' + sOther + ', --notes ' + nOther +
+            ' (record untouched: ' + untouched + ') | owner: COMPLETE ' + endOwner + ', then back to ACTIVE ' + revive +
             ' (status stays ' + st + '), release-all ' + relOwner + ' | new session under an inherited token got its own: ' +
             !!(fresh.ownerToken && fresh.ownerToken !== tok),
         };
       } finally { holder.kill(); }
+    },
+  },
+  {
+    id: 'AZ', name: 'The ownership rule is stamped at creation: a live pre-rule session keeps ancestry, a new one is strict',
+    run(root) {
+      const q = (x) => "'" + String(x).replace(/'/g, "'\\''") + "'";
+      const env = { ...process.env, AI_DIR: root, AI_WORKSPACE_ROOT: L.ROOT, AI_STALE_MINUTES: '20', AI_SESSION_TOKEN: '' };
+      // Through a shell: this process is the claim's grandparent, as a Claude
+      // CLI is to the claims its Bash tool runs.
+      const viaShell = (sid, p) => require('child_process').spawnSync('/bin/sh', ['-c',
+        [process.execPath, path.join(__dirname, 'claim'), '--session', sid, '--work-order', 'WO-9999', '--repo', 'forged',
+          '--path', p, '--mode', 'WRITE', '--json'].map(q).join(' ') + '; exit $?'], { encoding: 'utf8', env }).status;
+      const beatViaShell = (sid, args) => require('child_process').spawnSync('/bin/sh', ['-c',
+        [process.execPath, path.join(__dirname, 'heartbeat'), sid, ...args, '--json'].map(q).join(' ') + '; exit $?'], { encoding: 'utf8', env }).status;
+      // A 5025e9b record: token hash, pid = its live CLI, no ownershipRule.
+      const a = L.acquireClaim(req(S1, [{ repo: 'forged', mode: 'WRITE', paths: ['a/**'] }]));
+      const sf = path.join(root, 'sessions', S1 + '.json');
+      const rec = JSON.parse(fs.readFileSync(sf, 'utf8'));
+      delete rec.ownershipRule;
+      fs.writeFileSync(sf, JSON.stringify(rec));
+      const oldClaim = viaShell(S1, 'b/**');
+      const oldEnd = beatViaShell(S1, ['--status', 'COMPLETE', '--release']);
+      const oldRec = JSON.parse(fs.readFileSync(sf, 'utf8'));
+      // A session created now.
+      L.acquireClaim(req(S2, [{ repo: 'forged', mode: 'WRITE', paths: ['c/**'] }]));
+      const newRec = JSON.parse(fs.readFileSync(path.join(root, 'sessions', S2 + '.json'), 'utf8'));
+      const newClaim = viaShell(S2, 'd/**');
+      const newBeat = beatViaShell(S2, ['--status', 'COMPLETE', '--release']);
+      return {
+        pass: !!a.ownerToken && !!rec.ownerTokenHash && oldClaim === 0 && oldEnd === 0 && oldRec.status === 'COMPLETE' &&
+          oldRec.ownershipRule === undefined && newRec.ownershipRule === L.OWNERSHIP_RULE && newClaim === 13 && newBeat === 13,
+        detail: 'tokened record with no ownershipRule, claimed from a grandchild: ' + oldClaim + ', ended from one: ' + oldEnd +
+          ' (and it is not upgraded: ownershipRule=' + oldRec.ownershipRule + ') | new session stamped ownershipRule=' +
+          newRec.ownershipRule + ': grandchild claim ' + newClaim + ', grandchild COMPLETE --release ' + newBeat,
+      };
     },
   },
   {
@@ -1767,6 +1815,46 @@ const guardCases = [
         pass: writer.status === 0 && r.status !== 0 && rec.certified !== true && !ranMarker(g) && certFiles(g).length === 0,
         detail: 'a writer got past the finished caller\'s lock (' + writer.json.result + '); the nested suite -> ' + rec.result +
           ' (exit ' + r.status + '), ran=' + ranMarker(g) + ', certified=' + rec.certified,
+      };
+    },
+  },
+  {
+    id: 'BU', name: 'A nested suite can widen a run\'s own session; a session owned elsewhere is named, not called INVALID',
+    run() {
+      // The outer run mints a session; a protected command inside it needs
+      // MORE than the outer claim. The inner claim is several processes below
+      // the session's recorded pid, so only the token -- handed down by the
+      // outer run -- can prove it is the same run.
+      const q = (x) => "'" + String(x).replace(/'/g, "'\\''") + "'";
+      const g0 = guardWs({});
+      const innerOut = path.join(g0.ws, 'inner.json');
+      const innerCmd = [process.execPath, path.join(__dirname, 'guarded'), 'run', 'inner', '--json'].map(q).join(' ') + ' > ' + q(innerOut);
+      fs.writeFileSync(path.join(g0.repo, '.ai-protected.json'), JSON.stringify({ repo: 'fixture', commands: {
+        outer: { run: innerCmd, stableTree: true, why: 'fixture', claims: [{ repo: 'fixture', paths: ['src/**'] }] },
+        inner: { run: MARK, stableTree: true, why: 'fixture', claims: [{ repo: 'fixture', paths: ['**'] }] },
+      } }));
+      const r = guard(g0, ['run', 'outer', '--json']);
+      let inner = {};
+      try { inner = JSON.parse(fs.readFileSync(innerOut, 'utf8')); } catch { /* none */ }
+      const nested = r.status === 0 && (r.json || {}).certified === true && inner.result === 'PASSED' && inner.certified === true && ranMarker(g0);
+      // A caller session registered to some other live process.
+      const holder = require('child_process').spawn(process.execPath, ['-e', 'setTimeout(()=>{},60000)'], { stdio: 'ignore' });
+      let foreign;
+      try {
+        const g1 = guardWs({ check: { run: MARK, stableTree: true, why: 'fixture' } });
+        const O = 's-20260923-0101-0fae';
+        require('child_process').spawnSync(process.execPath, [path.join(__dirname, 'claim'), '--session', O, '--work-order', 'WO-9002',
+          '--repo', 'fixture', '--path', 'other/**', '--mode', 'WRITE', '--pid', String(holder.pid), '--json'], { encoding: 'utf8', env: guardEnv(g1) });
+        foreign = guard(g1, ['run', 'check', '--json'], { AI_SESSION_ID: O, AI_SESSION_TOKEN: '' });
+        foreign.ran = ranMarker(g1);
+        fs.rmSync(g1.ws, { recursive: true, force: true });
+      } finally { holder.kill(); }
+      const fj = foreign.json || {};
+      return {
+        g: g0,
+        pass: nested && foreign.status === 23 && fj.result === 'SESSION_NOT_OWNED' && fj.testsRun === false && !foreign.ran,
+        detail: 'outer run certified with a nested suite that widened its claim (' + inner.result + ', certified=' + inner.certified +
+          '); a run under a session owned by another live process -> ' + fj.result + ' (exit ' + foreign.status + '), testsRun=' + fj.testsRun,
       };
     },
   },

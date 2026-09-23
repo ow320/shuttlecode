@@ -122,6 +122,16 @@ function normalizePattern(g) {
   let wild = false;
   for (const seg of s.split('/')) {
     if (seg === '' || seg === '.') continue;
+    // A segment with brace, bracket, extglob-parenthesis or backslash syntax
+    // AND a '.' can come out as '..' once expanded or unescaped -- `.{.,x}`,
+    // `{.}{.}`, `[.][.]`, `@(.)@(.)`, `.\.` -- and no literal head survives a
+    // '..' of unknown position. Deliberately blunt: it refuses some harmless
+    // names too (a Next.js `[...slug]` or `[id].tsx`); claim their directory
+    // with `/**` instead. `*` and `?` are taken never to match the `.`/`..`
+    // entries, as in git pathspecs, zsh, minimatch and bash with globskipdots.
+    if (/[{}[\]()\\]/.test(seg) && seg.includes('.')) {
+      return { path: null, error: 'segment "' + seg + '" of "' + s + '" mixes brace/bracket/extglob/backslash syntax with "." and could expand to ".."; claim its directory instead' };
+    }
     if (WILDCARD.test(seg)) wild = true;
     if (wild && seg.includes('..')) {
       // From the first wildcard on, a '..' anywhere -- a bare segment, or
@@ -591,19 +601,23 @@ function sameClaim(a, b) {
 //   3. the caller presents the session's owner token (--owner-token, or env
 //      AI_SESSION_TOKEN), minted once when the session is created.
 //
-// Sessions recorded before tokens existed (no ownerTokenHash) additionally
-// accept, as before: --pid equal to the recorded pid, and the recorded pid
-// being ANY ancestor of this process. Ancestry is weak evidence -- every
-// subagent and every shell of one Claude CLI process descends from it, so it
-// cannot tell one agent from another -- which is why a session that HAS a token
-// no longer accepts it beyond the direct parent, and never accepts a bare
-// --pid, which any caller can type.
+// Sessions created before `ownershipRule: 2` existed (tokened or not)
+// additionally accept, as before: --pid equal to the recorded pid, and the
+// recorded pid being ANY ancestor of this process. Ancestry is weak evidence --
+// every subagent and every shell of one Claude CLI process descends from it, so
+// it cannot tell one agent from another -- which is why a session created under
+// rule 2 does not accept it beyond the direct parent, and never accepts a bare
+// --pid, which any caller can type. The rule is stamped on the session at
+// creation, so live sessions are never moved to a stricter rule mid-work.
 //
 // Anything else is refused with SESSION_NOT_OWNED (exit 13). This is a guard
 // against accidental reuse -- a copied command, a stale env var -- not a
 // security boundary: the token's hash sits in a world-readable file and any
 // local process could forge a record.
 const SESSION_STATUSES_WAITING = new Set(['WAITING', 'BLOCKED']);
+// 2 = the strict rule below: caller or direct parent, or the token. Sessions
+// without it (created before it existed, token or not) keep ancestry.
+const OWNERSHIP_RULE = 2;
 const PID_RECYCLE_SLACK_MS = 5000;
 const tokenHash = (t) => crypto.createHash('sha256').update(String(t)).digest('hex');
 
@@ -625,6 +639,10 @@ function sessionOwnership(session, request, ctx, opts) {
   }
   const recorded = Number(session.pid) || null;
   if (recorded && recorded === process.pid) return { ok: true, proof: 'self', recordedLive: true };
+  // Which rule a session lives under is recorded ON the session, when it is
+  // created. Changing the rule underneath a live session would lock it out of
+  // its own record mid-work, so only sessions created under rule 2 get it.
+  const strict = Number(session.ownershipRule) >= 2;
   let recordedLive = false;
   if (recorded && recorded > 1 && processAlive(recorded)) {
     recordedLive = true;
@@ -643,7 +661,7 @@ function sessionOwnership(session, request, ctx, opts) {
   if (!recordedLive) return { ok: true, proof: tokenOk ? 'token' : 'recorded-pid-gone', recordedLive };
   if (tokenOk) return { ok: true, proof: 'token', recordedLive };
   if (recorded > 1 && recorded === process.ppid) return { ok: true, proof: 'parent', recordedLive };
-  const legacy = !session.ownerTokenHash;
+  const legacy = !strict;
   if (legacy && recorded > 1) {
     if (request.pid != null && Number(request.pid) === recorded) return { ok: true, proof: 'pid', recordedLive };
     if (ancestryOf(process.pid, ctx.table()).has(recorded)) return { ok: true, proof: 'ancestry', recordedLive };
@@ -828,6 +846,10 @@ function acquireClaim(request) {
       endedAt: null,
     };
     if (ownerTokenHash) merged.ownerTokenHash = ownerTokenHash;
+    // The ownership rule is fixed at creation and never upgraded underneath a
+    // live session (see sessionOwnership).
+    const ownershipRule = session ? session.ownershipRule : OWNERSHIP_RULE;
+    if (ownershipRule != null) merged.ownershipRule = ownershipRule;
     const pidRecordedAt = pidChanged ? ts : (session && session.pidRecordedAt) || null;
     if (pidRecordedAt) merged.pidRecordedAt = pidRecordedAt;
     for (const l of acquired) {
@@ -1048,7 +1070,7 @@ module.exports = {
   get AI_DIR() { return AI_DIR; }, setAiDir, ROOT, STALE_MINUTES, MUTATING, MODES, TERMINAL_SESSION_STATUS,
   MUTEX_TIMEOUT_MS, MUTEX_STALE_SECONDS,
   atomicWriteJson, acquireMutex, releaseMutex, tryRecoverMutex, mutexDir, processAlive, sleepSync,
-  acquireClaim, releaseClaim, lockIdFor, sameClaim, rollback, sessionOwnership, tokenHash,
+  OWNERSHIP_RULE, acquireClaim, releaseClaim, lockIdFor, sameClaim, rollback, sessionOwnership, tokenHash,
   processTable, ancestryOf, parseEtime,
   readJsonDir, loadState, ageMinutes, liveness,
   normGlob, normalizePattern, repoRelative, WILDCARD, literalHead, headsOverlap, overlaps, pathsOverlap, modeConflict, conflictBetween, evaluateClaim, scopeOf,

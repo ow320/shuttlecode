@@ -154,6 +154,13 @@
       ],
       "pattern": "^[0-9a-f]{64}$",
       "description": "sha256 of the owner token minted when the session was created (printed once to its creator). Presenting the token (--owner-token / AI_SESSION_TOKEN) proves ownership from a process that is not the recorded pid or its descendant. A guard against accidental reuse, not a security boundary. Absent on older records."
+    },
+    "ownershipRule": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "description": "Which session-ownership rule this session lives under, stamped once at creation and never upgraded: 2 = only the recorded pid itself, its direct parent, or the owner token may act as the session. Absent = the earlier rule, which also accepts any ancestor of the recorded pid and a matching --pid. See README 'Session ownership'."
     }
   }
 }

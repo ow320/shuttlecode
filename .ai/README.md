@@ -267,6 +267,14 @@ head is taken every pattern is **normalised**:
   **any** `..` at or after the first wildcard or brace segment — a bare `..`
   after `*`, or one hidden inside a brace list like `{b,..}` or `{a/..,b}`,
   climbs by an amount that depends on what matched, so no head can be stated;
+- a segment that mixes brace, bracket, extglob-parenthesis or backslash syntax
+  with a `.` is refused as `INVALID`, because it can *become* `..` once expanded
+  or unescaped — `.{.,x}`, `{.}{.}`, `[.][.]`, `@(.)@(.)`, `.\.`. This is
+  deliberately blunt: it also refuses harmless names such as a Next.js
+  `[...slug]` or `[id].tsx`; claim their directory (`app/blog/**`) instead.
+  `*` and `?` are taken never to match the special `.`/`..` entries, as in git
+  pathspecs, zsh, minimatch and bash with `globskipdots`, so `docs/*.md`,
+  `src/.*` and `a/?/b` are fine;
 - heads are compared **case-insensitively**, and in Unicode NFC, because the
   workspace volume is APFS with default options, which is case- and
   normalisation-insensitive: `Company/lib/x` and `company/lib/x` are one file.
@@ -398,10 +406,14 @@ under an **existing** session must come from its owner, recognised in order by:
    dispatcher that spawns `claim` itself;
 3. the **owner token**: `--owner-token <t>` or env `AI_SESSION_TOKEN`.
 
-A session record written before tokens existed (no `ownerTokenHash`) also
-accepts, as it always did, `--pid` equal to the recorded pid and the recorded
-pid being **any ancestor** of the caller. A session that has a token accepts
-neither: `--pid` is something any caller can type, and ancestry cannot tell one
+The rule a session lives under is **stamped on it when it is created**:
+sessions created now carry `ownershipRule: 2`. A session without that field —
+created before it existed, with or without an owner token — also accepts, as
+it always did, `--pid` equal to the recorded pid and the recorded pid being
+**any ancestor** of the caller. It is never upgraded in place: tightening the
+rule under a live session locked one out of its own record mid-work (WO-0023's
+session, created under the first version of this rule, got `SESSION_NOT_OWNED`
+from its own shell). A session with `ownershipRule: 2` accepts neither: `--pid` is something any caller can type, and ancestry cannot tell one
 agent from another — every shell and every subagent of one Claude CLI process
 descends from that process, so "my ancestor registered this session" is true of
 all of them. For a tokened session registered with `--pid <your CLI process>`,
@@ -424,10 +436,12 @@ stored, as `ownerTokenHash`. A live recorded pid is never replaced by a later
 claim. This guards against accidental reuse — a copied command line, a stale
 environment variable — and is **not** a security boundary.
 
-The same ownership is required to **give** the session's ownership back or end
-it: `claim --release`/`--release-all`, `heartbeat --release`, and `heartbeat
---status COMPLETE|ABANDONED` (the owner of a finished session may still release
-what it left behind). A plain `heartbeat` refresh is not checked. A
+The same ownership is required to **give** the session's ownership back, end
+it, or say anything about it: `claim --release`/`--release-all`, and any
+`heartbeat` beyond a bare refresh — `--release`, `--status`, `--notes`, the
+waiting flags (the owner of a finished session may still release what it left
+behind). A plain `heartbeat <id>` refresh is not checked, so anything may keep a
+session from looking stale, but only its owner may change what it says. A
 `COMPLETE`/`ABANDONED` session is never moved back to a working status by
 `heartbeat` either (`SESSION_TERMINAL`, exit `14`).
 
@@ -626,7 +640,7 @@ lifecycle around them:
 | reuse | if the calling session is live (not `COMPLETE`/`ABANDONED` — a finished session's leftover lock binds nobody, so it is not coverage) and already owns a wide enough `TEST`/`stableTree` claim, use it. No deadlock, no duplicate lock, and it is **not** released afterwards — it is the caller's. The caller's session is marked `TESTING` for the run and handed back in the status (and `waitingOn`) it had, and its recorded pid is left alone |
 | acquire | otherwise claim the delta, atomically. Blocked means the suite does not run |
 | baseline | record HEAD and a content digest of the protected paths |
-| run | the command, with `AI_SESSION_ID` in its environment so a nested protected command sees the ownership |
+| run | the command, with `AI_SESSION_ID` in its environment so a nested protected command sees the ownership — and, for a session the run minted itself, its `AI_SESSION_TOKEN`, so a nested command can widen the claim |
 | heartbeat | every five minutes, well inside the stale window |
 | verify | recompute HEAD and the digest. If anything moved, **withhold certification** however green the suite went. If either end could not be *measured* — git failed, the directory is not a repository — that is not "unchanged": the run is not certified either (`verified: false`) |
 | record | `certifications/` gets the provenance: claim, scope, starting and ending head, counts, and whether the tree held |
@@ -644,7 +658,7 @@ so: serialising it would cost other sessions time and buy no evidence.
 | `20` | `WAITING_ON_CONCURRENT_WORK` — did not run; a live claim holds the scope |
 | `21` | `BLOCKED_STALE_UNVERIFIED` — did not run; investigate, never steal |
 | `22` | `COORDINATION_UNAVAILABLE` — did not run; mutex or engine failure |
-| `23` | `INVALID` — did not run; bad manifest or request, or the claim was refused for the session (`SESSION_NOT_OWNED` / `SESSION_TERMINAL`) |
+| `23` | `INVALID` — did not run; bad manifest or request. Also `SESSION_NOT_OWNED` (`AI_SESSION_ID` names a session owned by another live process: export its `AI_SESSION_TOKEN`, or unset `AI_SESSION_ID`) and `SESSION_TERMINAL` (it is finished), reported under those `result` names |
 | `24` | `COORDINATION_INVARIANT_VIOLATION` — ran, but the scope moved, **or could not be measured** at the start or the end (`verified: false`, `movedDuringRun[].what = "unverifiable"`). Not certified either way |
 | `25` | `INTERRUPTED` — no result |
 | anything else | ran; the command failed. A genuine red result — the child's own code, passed through unchanged |
@@ -690,12 +704,31 @@ no record: it is a falsification affordance of the same kind as
 `AI_PATH_OVERLAP=legacy`, so that a test claiming writers now wait can be shown
 failing against the behaviour it replaced. Nothing else may set either.
 
+### Known limits
+
+Stated so nobody has to rediscover them:
+
+- **The workspace repo `.` can alias a child repository's files.** A claim on
+  repo `.` for `forged/company/lib/x.mjs` and a claim on repo `forged` for
+  `company/lib/**` name the same file, and the engine does not see it: paths
+  are compared within one repo key, and child repositories are untracked
+  directories of `.`. Claim a child repository's files under its own key.
+- **An `AI_SESSION_ID` with no session record** is taken as the caller's
+  session by `guarded`: the run creates it, marks it `TESTING`, and — since it
+  is not the run's own ephemeral session — leaves it there when it ends. Unset
+  `AI_SESSION_ID` unless it names a session you registered.
+- **The pid-recycling test on older records is a heuristic.** A live pid counts
+  as the owner only if its process started no later than when the pid was
+  recorded (`pidRecordedAt`, or `startedAt` on records written before that
+  field). A record whose pid was changed by a later `--pid` without
+  `pidRecordedAt` reads as recycled, and therefore unprotected.
+
 ---
 
 ## Verification
 
 ```bash
-.ai/bin/selftest                   # everything: 75 cases + the race scenarios
+.ai/bin/selftest                   # everything: 77 cases + the race scenarios
 .ai/bin/selftest --no-race         # decision logic only, ~30s
 .ai/bin/racetest --races 1000      # scale the headline race
 .ai/bin/racetest --sabotage        # falsification: non-atomic acquirer
@@ -706,21 +739,23 @@ failing against the behaviour it replaced. Nothing else may set either.
 Four suites:
 
 1. **Conflict engine** — 14 cases over the decision logic.
-2. **Claim transactions** — 41 cases over atomicity, idempotency, malformed
+2. **Claim transactions** — 42 cases over atomicity, idempotency, malformed
    input, mutex contention and recovery, crash remnants, handoff granularity,
    the advisory/acquisition boundary, rollback on an I/O failure mid-commit
    (rename, write, and the mutex's own owner record), session ownership and its
-   limits (ancestry, `--pid 1`, release and ending), finished sessions,
-   heartbeat atomicity, and path spelling (case, `..`, braces, absolute paths).
-3. **Guarded suites** — 20 cases driving the real `.ai/bin/guarded` against a
+   limits (ancestry, `--pid 1`, release, ending and status changes, the
+   per-session ownership rule), finished sessions,
+   heartbeat atomicity, and path spelling (case, `..`, braces, absolute paths,
+   segments that expand to `..`).
+3. **Guarded suites** — 21 cases driving the real `.ai/bin/guarded` against a
    throwaway workspace with its own git repository and manifest: free tree,
    overlapping writer, unrelated writer, genuine failure, interrupt (both
    mutation shapes), nested sufficient and insufficient claims, compatible
    readers, exclusive resources, tree movement mid-run, the concurrent
    declaration, `AI_GUARDED=off`, role-neutrality, provenance, the exit-code
    contract, heartbeating, containment, an unmeasurable tree, handing the
-   caller's session status back, and refusing a finished caller's lock as
-   coverage.
+   caller's session status back, refusing a finished caller's lock as
+   coverage, and nesting inside a run's own session.
 4. **Multi-process races** — real concurrent OS processes, across 12 scenarios:
    eleven through a tight barrier, and one (**M**) an interleaving in time
    between a running protected suite and a writer trying to get in.

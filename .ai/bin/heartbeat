@@ -30,10 +30,11 @@
 // released meanwhile is never written back. Exit 12 if the mutex is busy
 // (nothing was written; retry), 2 on a bad request, 3 on a filesystem failure.
 //
-// --release, and a move to COMPLETE or ABANDONED, need the session's ownership
-// (the calling process or its direct parent is the recorded pid, the owner
-// token via --owner-token / AI_SESSION_TOKEN, or -- for sessions without a
-// token -- any ancestor): exit 13 otherwise. A COMPLETE/ABANDONED session is
+// Anything beyond a bare refresh -- --status, --notes, the waiting flags,
+// --release -- needs the session's ownership (see README "Session ownership":
+// the recorded pid is the caller or its direct parent, the owner token via
+// --owner-token / AI_SESSION_TOKEN, or, for sessions created before
+// ownershipRule 2, any ancestor): exit 13 otherwise, nothing written. A COMPLETE/ABANDONED session is
 // never moved back to a working status: exit 14.
 
 const fs = require('fs');
@@ -93,9 +94,13 @@ try {
   if (status && L.TERMINAL_SESSION_STATUS.has(s.status) && !L.TERMINAL_SESSION_STATUS.has(status)) {
     refusal = { code: 14, result: 'SESSION_TERMINAL', error: 'session ' + sid + ' is ' + s.status + '; it cannot be moved back to ' + status + '. Start a new session.' };
   }
-  // Ending a session or giving its ownership back is an act OF the session:
-  // the same ownership rule as claim (see _lib.cjs sessionOwnership).
-  if (!refusal && (release || (status && L.TERMINAL_SESSION_STATUS.has(status)))) {
+  // Saying anything ABOUT the session -- its status, why it waits, notes --
+  // or ending it or giving its ownership back is an act OF the session: the
+  // same ownership rule as claim (see _lib.cjs sessionOwnership). A bare
+  // refresh of the heartbeat is not, and stays open to any caller.
+  const speaks = release || !!status || opt('notes') !== null ||
+    ['waiting-reason', 'waiting-locks', 'waiting-sessions', 'resume-when'].some((f) => opt(f) !== null);
+  if (!refusal && speaks) {
     let t = null;
     const own = L.sessionOwnership(s, { ownerToken: opt('owner-token') }, { table: () => t || (t = L.processTable()) }, { allowTerminal: true });
     if (!own.ok) refusal = { code: own.exitCode, result: own.result, error: own.error };
