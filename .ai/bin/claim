@@ -3,9 +3,9 @@
 // Atomically acquire coordination ownership: register the session AND take its
 // locks as one all-or-nothing transaction, serialised by a filesystem mutex.
 //
-// This is the ONLY thing that grants permission to write. `claim-check` answers
-// "would this look safe right now?" and reserves nothing; between its answer
-// and your first edit another session can take the same paths.
+// This is the ONLY thing that grants permission to write. `claim-preview`
+// answers "would this look safe right now?" and reserves nothing; between its
+// answer and your first edit another session can take the same paths.
 //
 //   claim --session <id> --work-order WO-0003 \
 //         --repo forged-coach --path 'src/booking/**' --mode WRITE
@@ -15,6 +15,10 @@
 //
 //   claim --session <id> --release-all
 //   echo '{...}' | claim --request-json -
+//
+// --pid <n> records the process that will hold the claim for its lifetime (a
+// dispatcher, say). Omitted, the record stores this short-lived process's own
+// pid, which is gone a millisecond later and tells a later reader nothing.
 //
 // Exit codes (stable contract for a future dispatcher):
 //   0   ACQUIRED / ALREADY_OWNED   ownership held; you may write
@@ -42,7 +46,11 @@ function die(code, message, extra) {
 }
 
 if (has('help') || !argv.length) {
-  console.log(fs.readFileSync(__filename, 'utf8').split('\n').slice(2, 27).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
+  // the whole header comment, however long it grows -- a hard line count silently truncates help
+  const lines = fs.readFileSync(__filename, 'utf8').split('\n').slice(2);
+  const help = [];
+  for (const l of lines) { if (!l.startsWith('//')) break; help.push(l.replace(/^\/\/ ?/, '')); }
+  console.log(help.join('\n'));
   process.exit(argv.length ? 0 : 2);
 }
 
@@ -103,6 +111,7 @@ if (fromJson) {
     sessionId: opt('session', null),
     agent: opt('agent', null),
     role: opt('role', null),
+    pid: opt('pid', null) === null ? null : Number(opt('pid')),
     workOrder: opt('work-order', null),
     task: opt('task', null),
     notes: opt('notes', null),
@@ -131,6 +140,12 @@ if (!/^s-\d{8}-\d{4}-[0-9a-f]{4}$/.test(request.sessionId)) {
   die(2, 'session id must look like s-YYYYMMDD-HHMM-xxxx, got "' + request.sessionId + '"');
 }
 if (!request.agent) request.agent = process.env.AI_AGENT || 'unidentified agent';
+// --pid names the process that will actually hold this claim for its lifetime --
+// a dispatcher, say. Without it the record stores THIS process's pid, which exits
+// as soon as the claim is written, so liveness checks on it mean nothing.
+if (request.pid != null) {
+  if (!Number.isInteger(request.pid) || request.pid <= 0) die(2, '--pid must be a positive integer, got "' + opt('pid') + '"');
+}
 
 // ---- acquire ------------------------------------------------------------
 let res;

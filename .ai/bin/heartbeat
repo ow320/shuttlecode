@@ -7,6 +7,18 @@
 //   .ai/bin/heartbeat <sessionId>
 //   .ai/bin/heartbeat <sessionId> --status TESTING
 //   .ai/bin/heartbeat <sessionId> --status COMPLETE --release   (delete own locks)
+//   .ai/bin/heartbeat <sessionId> --json                        (machine-readable)
+//
+// While waiting on someone else, say so and say what would end the wait, so a
+// reader of `status` -- or a dispatcher deciding what to resume -- does not have
+// to guess:
+//
+//   .ai/bin/heartbeat <sessionId> --status WAITING \
+//     --waiting-reason 'forged:company/** is held by WO-0004' \
+//     --waiting-locks s-...-forged-e38493e7.json --waiting-sessions s-20260923-0246-3c1a \
+//     --resume-when 'the lock is gone and .ai/bin/claim acquires'
+//
+// waitingOn is cleared automatically by any status that is not WAITING or BLOCKED.
 
 const fs = require('fs');
 const path = require('path');
@@ -15,15 +27,28 @@ const L = require('./_lib.cjs');
 const STATUSES = ['INSPECTING', 'ACTIVE', 'TESTING', 'WAITING', 'BLOCKED', 'READY_FOR_HANDOFF', 'COMPLETE', 'ABANDONED'];
 const argv = process.argv.slice(2);
 const sid = argv.find((a) => !a.startsWith('--'));
-const si = argv.indexOf('--status');
-const status = si === -1 ? null : argv[si + 1];
-const release = argv.includes('--release');
+const has = (n) => argv.includes('--' + n);
+const opt = (n, d = null) => { const i = argv.indexOf('--' + n); return i === -1 ? d : argv[i + 1]; };
+const list = (n) => (opt(n) ? String(opt(n)).split(',').map((s) => s.trim()).filter(Boolean) : []);
+const status = opt('status');
+const release = has('release');
+const asJson = has('json');
 
-if (!sid) { console.error('usage: heartbeat <sessionId> [--status <' + STATUSES.join('|') + '>] [--release]'); process.exit(2); }
-if (status && !STATUSES.includes(status)) { console.error('heartbeat: unknown status ' + status); process.exit(2); }
+function die(code, message) {
+  if (asJson) console.log(JSON.stringify({ result: 'INVALID', error: message }, null, 2));
+  else console.error('heartbeat: ' + message);
+  process.exit(code);
+}
+
+if (!sid) {
+  console.error('usage: heartbeat <sessionId> [--status <' + STATUSES.join('|') + '>] [--release] [--json]\n' +
+    '       [--waiting-reason <text>] [--waiting-locks a,b] [--waiting-sessions a,b] [--resume-when <text>]');
+  process.exit(2);
+}
+if (status && !STATUSES.includes(status)) die(2, 'unknown status ' + status);
 
 const file = path.join(L.AI_DIR, 'sessions', sid + '.json');
-if (!fs.existsSync(file)) { console.error('heartbeat: no session record at ' + file); process.exit(2); }
+if (!fs.existsSync(file)) die(2, 'no session record at ' + file);
 
 const now = new Date().toISOString();
 const s = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -32,21 +57,46 @@ if (status) {
   s.status = status;
   if (L.TERMINAL_SESSION_STATUS.has(status)) s.endedAt = now;
 }
+
+// waitingOn belongs to WAITING and BLOCKED and to nothing else. A record that
+// still says "waiting on X" after the session went back to work misleads the
+// next reader as badly as no record at all.
+const waitingFlags = ['waiting-reason', 'waiting-locks', 'waiting-sessions', 'resume-when'].some((f) => opt(f) !== null);
+if (waitingFlags) {
+  s.waitingOn = {
+    ...(list('waiting-sessions').length ? { sessions: list('waiting-sessions') } : {}),
+    ...(list('waiting-locks').length ? { locks: list('waiting-locks') } : {}),
+    ...(opt('waiting-reason') ? { reason: opt('waiting-reason') } : {}),
+    ...(opt('resume-when') ? { resumeWhen: opt('resume-when') } : {}),
+  };
+} else if (status && status !== 'WAITING' && status !== 'BLOCKED') {
+  s.waitingOn = null;
+}
+
 fs.writeFileSync(file, JSON.stringify(s, null, 2) + '\n');
 
 const lockDir = path.join(L.AI_DIR, 'locks');
-let touched = 0, removed = 0;
+let touched = 0;
+const removed = [];
 for (const f of fs.existsSync(lockDir) ? fs.readdirSync(lockDir) : []) {
   if (!f.endsWith('.json')) continue;
   const p = path.join(lockDir, f);
   let k;
   try { k = JSON.parse(fs.readFileSync(p, 'utf8')); } catch { continue; }
   if (k.sessionId !== sid) continue; // never touch another session's lock
-  if (release) { fs.unlinkSync(p); removed++; continue; }
+  if (release) { fs.unlinkSync(p); removed.push(k.lockId || f); continue; }
   k.heartbeatAt = now;
   fs.writeFileSync(p, JSON.stringify(k, null, 2) + '\n');
   touched++;
 }
 if (release) { s.claimedPaths = []; fs.writeFileSync(file, JSON.stringify(s, null, 2) + '\n'); }
-console.log('heartbeat ' + sid + ' -> ' + s.status + ' at ' + now +
-  (touched ? '  (' + touched + ' lock(s) refreshed)' : '') + (removed ? '  (' + removed + ' lock(s) released)' : ''));
+
+if (asJson) {
+  console.log(JSON.stringify({
+    result: 'OK', sessionId: sid, status: s.status, heartbeatAt: now,
+    locksRefreshed: touched, locksReleased: removed, waitingOn: s.waitingOn || null,
+  }, null, 2));
+} else {
+  console.log('heartbeat ' + sid + ' -> ' + s.status + ' at ' + now +
+    (touched ? '  (' + touched + ' lock(s) refreshed)' : '') + (removed.length ? '  (' + removed.length + ' lock(s) released)' : ''));
+}

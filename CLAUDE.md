@@ -18,8 +18,10 @@ replacing it. Claude Code does **not** load `AGENTS.md` — also verified.)
 
 1. Read this file.
 2. `.ai/bin/status` — who else is working here, and what is claimed.
-3. Identify the work order you are working under, or create one in
-   `.ai/work-orders/`.
+3. Identify the work order you are working under, or allocate one:
+   `.ai/bin/workorder new --title '<what you are doing>'`. Do not pick the next
+   number by reading the directory — two agents doing that at the same instant
+   both pick it.
 4. *Optional, for planning only:* `.ai/bin/claim-preview` to see whether paths
    currently look free.
 5. **Acquire ownership atomically:**
@@ -90,6 +92,10 @@ acquisition is made atomic, crash and recovery behaviour, handoffs — is in
 5. **Coordinate without asking the owner.** Detecting and working around other
    sessions is engineering work, not a question for a human. Escalate only real
    product, scope, authority or irreversible decisions.
+6. **If you launch workers, claim for them.** An orchestrator obtains ownership
+   before it authorises a writer; it does not tell the writer to remember to.
+   A conflict makes the work *wait* — never fail — and waiting work records what
+   it waits for and what would end the wait. `.ai/README.md` has the contract.
 
 ## Workspace facts that are easy to get wrong
 

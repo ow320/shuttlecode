@@ -1,0 +1,46 @@
+{
+  "id": "WO-0008",
+  "title": "Integrate atomic workspace coordination into the CTO/dispatcher",
+  "description": "Owner-directed (the Owner numbered this one WO-0004; that id was already taken by a live session, so it was allocated the next free id and the Owner's title is preserved here). Make the Forged company dispatcher acquire .ai/ coordination ownership before it authorises any writer, so concurrency safety is enforced by orchestration rather than by prompt compliance: claim before launch, WAITING (not FAILED) on conflict, heartbeat while a role runs, release on completion, dependency-aware and release-aware resume, QA and stable-tree claims, conservative process-failure handling, and restart-safe persisted state. Company/orchestration infrastructure only - no application or product code, no deployment, no change to budget or Owner-approval boundaries.",
+  "owner": "s-20260923-0333-7ef9",
+  "requestedBy": "owner",
+  "repos": [
+    "forged",
+    "."
+  ],
+  "scope": [
+    "forged:company/**",
+    ".:.ai/**"
+  ],
+  "status": "ACTIVE",
+  "dependencies": [],
+  "blockers": [],
+  "createdAt": "2026-09-23T03:35:00Z",
+  "updatedAt": "2026-09-23T03:37:13.518Z",
+  "waiting": {
+    "reason": "The dispatcher lives in forged/company/**, which session s-20260923-0246-3c1a holds under WRITE for WO-0004 (the UX/UI Engineer role). Nothing is wrong: the coordination-layer half of this work order proceeds meanwhile under .ai/**.",
+    "since": "2026-09-23T03:34:00Z",
+    "requestedClaim": [
+      "forged:company/**"
+    ],
+    "blockedBy": [
+      {
+        "sessionId": "s-20260923-0246-3c1a",
+        "workOrder": "WO-0004",
+        "lock": "s-20260923-0246-3c1a-forged-e38493e7.json",
+        "kind": "PATH",
+        "detail": "conflicting mutation claims on overlapping paths (company/** <-> company/**)",
+        "live": "LIVE"
+      }
+    ],
+    "resumeWhen": {
+      "locksReleased": [
+        "s-20260923-0246-3c1a-forged-e38493e7.json"
+      ],
+      "workOrders": [
+        "WO-0004:READY_FOR_HANDOFF|COMPLETE"
+      ],
+      "claimAvailable": true
+    }
+  }
+}

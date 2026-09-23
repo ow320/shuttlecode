@@ -1,0 +1,216 @@
+#!/usr/bin/env node
+'use strict';
+// The workspace work-order register, for a dispatcher.
+//
+//   workorder new --title 'Thing to do' [--description D] [--external forged-company:WO-0012:software-engineer]
+//                 [--repos forged,.] [--scope 'forged:company/**,.:.ai/**'] [--depends WO-0007] [--requested-by owner]
+//   workorder find --external forged-company:WO-0012:software-engineer
+//   workorder show WO-0008
+//   workorder list [--status ACTIVE]
+//   workorder set WO-0008 --status BLOCKED --waiting-json - [--owner s-...] [--clear-waiting]
+//
+// Why this exists rather than an agent writing the JSON by hand: allocating
+// "the next free number" is read-decide-write, and two dispatchers doing it at
+// the same instant both pick WO-0009. Allocation happens under the coordination
+// mutex and the file is created with O_EXCL, so exactly one caller can win a
+// number. `new --external` is idempotent under that same mutex: a unit of work
+// the caller already registered returns its existing record instead of taking a
+// second number, which is what stops a retry from forking the register.
+//
+// A work-order record is NOT ownership. It says what the work is; only
+// .ai/bin/claim says who may write.
+//
+// Exit codes:
+//   0  OK          created / found / updated
+//   4  NOT_FOUND   no such work order (show, find, set)
+//   12 MUTEX_BUSY  coordination mutex unavailable; retry shortly
+//   2  INVALID     malformed request
+//   3  INTERNAL_ERROR
+
+const fs = require('fs');
+const path = require('path');
+const L = require('./_lib.cjs');
+
+const STATUSES = ['PROPOSED', 'ACTIVE', 'BLOCKED', 'READY_FOR_HANDOFF', 'COMPLETE', 'CANCELLED', 'UNKNOWN'];
+const TERMINAL = new Set(['COMPLETE', 'CANCELLED']);
+
+const argv = process.argv.slice(2);
+const cmd = argv[0];
+const arg = argv[1] && !argv[1].startsWith('--') ? argv[1] : null;
+const has = (n) => argv.includes('--' + n);
+const opt = (n, d = null) => { const i = argv.indexOf('--' + n); return i === -1 ? d : argv[i + 1]; };
+const list = (n) => (opt(n) ? String(opt(n)).split(',').map((s) => s.trim()).filter(Boolean) : []);
+const asJson = has('json');
+
+function out(obj, human) {
+  if (asJson) console.log(JSON.stringify(obj, null, 2));
+  else console.log(human);
+}
+function die(code, result, message) {
+  if (asJson) console.log(JSON.stringify({ result, error: message }, null, 2));
+  else console.error('workorder: ' + message);
+  process.exit(code);
+}
+
+const dir = () => path.join(L.AI_DIR, 'work-orders');
+const fileFor = (id) => path.join(dir(), id + '.json');
+function read(id) {
+  try { return JSON.parse(fs.readFileSync(fileFor(id), 'utf8')); } catch { return null; }
+}
+function readAll() {
+  const out = [];
+  for (const f of fs.existsSync(dir()) ? fs.readdirSync(dir()).sort() : []) {
+    if (!/^WO-\d{4}\.json$/.test(f)) continue;
+    try { out.push(JSON.parse(fs.readFileSync(path.join(dir(), f), 'utf8'))); } catch { /* unreadable: not a record we may guess at */ }
+  }
+  return out;
+}
+/** 'system:id[:role]' */
+function parseExternal(spec) {
+  if (!spec) return null;
+  const parts = String(spec).split(':');
+  if (parts.length < 2 || !parts[0] || !parts[1]) die(2, 'INVALID', '--external must be system:id[:role], got "' + spec + '"');
+  return { system: parts[0], id: parts[1], ...(parts[2] ? { role: parts[2] } : {}) };
+}
+function sameExternal(a, b) {
+  if (!a || !b) return false;
+  return a.system === b.system && a.id === b.id && (a.role || null) === (b.role || null);
+}
+/** A record that is finished no longer stands for live work: a re-dispatch of the same unit is a new work order. */
+const reusable = (w) => !TERMINAL.has(w.status);
+
+/**
+ * The critical section of `new`, as a value-returning function: look the unit up
+ * by its external id, then take the next free number with O_EXCL. Returns
+ * { ok, payload, human } or { ok: false, code, result, message } -- never exits.
+ */
+function allocate(external, title) {
+  const now = new Date().toISOString();
+  if (external) {
+    const existing = readAll().find((w) => sameExternal(w.externalRef, external) && reusable(w));
+    if (existing) {
+      return { ok: true, payload: { result: 'EXISTING', workOrder: existing.id, record: existing },
+        human: 'EXISTING  ' + existing.id + '  ' + existing.title + '  [' + existing.status + ']' };
+    }
+  }
+  fs.mkdirSync(dir(), { recursive: true });
+  const highest = readAll().reduce((m, w) => Math.max(m, Number(String(w.id).slice(3)) || 0), 0);
+  let id = null;
+  // The id format is WO-NNNN and nothing wider; 'WO-10000' would pass no schema
+  // here. Refuse loudly rather than mint an id nothing will accept.
+  for (let n = highest + 1; n <= 9999; n++) {
+    const candidate = 'WO-' + String(n).padStart(4, '0');
+    try {
+      // O_EXCL: the number is taken by creating the file, never by deciding it is free.
+      fs.closeSync(fs.openSync(fileFor(candidate), 'wx'));
+      id = candidate;
+      break;
+    } catch (e) {
+      if (e.code !== 'EEXIST') return { ok: false, code: 3, result: 'INTERNAL_ERROR', message: 'could not create a work order file: ' + e.message };
+    }
+  }
+  if (!id) {
+    return { ok: false, code: 3, result: 'INTERNAL_ERROR',
+      message: 'the WO-NNNN space is exhausted above WO-' + String(highest).padStart(4, '0') +
+        '; the register needs a wider id format before another work order can be allocated' };
+  }
+  const status = opt('status', 'PROPOSED');
+  if (!STATUSES.includes(status)) {
+    fs.unlinkSync(fileFor(id)); // give the number back: nothing was ever written into it
+    return { ok: false, code: 2, result: 'INVALID', message: 'unknown status ' + status };
+  }
+  const record = {
+    id,
+    title,
+    description: opt('description', ''),
+    owner: opt('owner', null),
+    requestedBy: opt('requested-by', 'dispatcher'),
+    repos: list('repos'),
+    scope: list('scope'),
+    status,
+    dependencies: list('depends'),
+    blockers: [],
+    createdAt: now,
+    updatedAt: now,
+    ...(external ? { externalRef: external } : {}),
+  };
+  L.atomicWriteJson(fileFor(id), record);
+  return { ok: true, payload: { result: 'CREATED', workOrder: id, record }, human: 'CREATED  ' + id + '  ' + title };
+}
+
+switch (cmd) {
+  case 'new': {
+    const title = opt('title');
+    if (!title) die(2, 'INVALID', 'new needs --title');
+    const external = parseExternal(opt('external'));
+
+    const mutex = L.acquireMutex('workorder-' + process.pid);
+    if (!mutex.held) die(12, 'MUTEX_BUSY', 'coordination mutex unavailable: ' + mutex.reason);
+    // Nothing inside the critical section may call die(): process.exit skips the
+    // finally that releases the mutex, and the next caller then waits out the
+    // full timeout on a mutex whose owner is this very process, already gone.
+    // Failures travel out as a value and are reported after the release.
+    let done;
+    try { done = allocate(external, title); } finally { L.releaseMutex(mutex); }
+    if (!done.ok) die(done.code, done.result, done.message);
+    out(done.payload, done.human);
+    break;
+  }
+
+  case 'find': {
+    const external = parseExternal(opt('external'));
+    if (!external) die(2, 'INVALID', 'find needs --external system:id[:role]');
+    const hit = readAll().find((w) => sameExternal(w.externalRef, external) && reusable(w));
+    if (!hit) die(4, 'NOT_FOUND', 'no live work order for ' + opt('external'));
+    out({ result: 'FOUND', workOrder: hit.id, record: hit }, hit.id + '  ' + hit.title + '  [' + hit.status + ']');
+    break;
+  }
+
+  case 'show': {
+    if (!arg) die(2, 'INVALID', 'show needs a work order id');
+    const w = read(arg);
+    if (!w) die(4, 'NOT_FOUND', 'no work order ' + arg);
+    out({ result: 'FOUND', workOrder: w.id, record: w }, JSON.stringify(w, null, 2));
+    break;
+  }
+
+  case 'list': {
+    const want = opt('status');
+    const rows = readAll().filter((w) => !want || w.status === want);
+    out({ result: 'OK', workOrders: rows },
+      rows.map((w) => w.id + '  ' + String(w.status).padEnd(18) + w.title + (w.waiting ? '  <- waiting: ' + w.waiting.reason : '')).join('\n') || '(none)');
+    break;
+  }
+
+  case 'set': {
+    if (!arg) die(2, 'INVALID', 'set needs a work order id');
+    const w = read(arg);
+    if (!w) die(4, 'NOT_FOUND', 'no work order ' + arg);
+    if (opt('status')) {
+      if (!STATUSES.includes(opt('status'))) die(2, 'INVALID', 'unknown status ' + opt('status'));
+      w.status = opt('status');
+    }
+    if (opt('owner') !== null) w.owner = opt('owner') === 'none' ? null : opt('owner');
+    if (opt('title')) w.title = opt('title');
+    if (list('depends').length) w.dependencies = [...new Set([...(w.dependencies || []), ...list('depends')])];
+    if (list('scope').length) w.scope = [...new Set([...(w.scope || []), ...list('scope')])];
+    if (list('repos').length) w.repos = [...new Set([...(w.repos || []), ...list('repos')])];
+    if (has('clear-waiting')) delete w.waiting;
+    const waitingSrc = opt('waiting-json');
+    if (waitingSrc) {
+      let raw;
+      try { raw = fs.readFileSync(waitingSrc === '-' ? 0 : waitingSrc, 'utf8'); } catch (e) { die(2, 'INVALID', 'could not read --waiting-json: ' + e.message); }
+      try { w.waiting = JSON.parse(raw); } catch (e) { die(2, 'INVALID', '--waiting-json is not valid JSON: ' + e.message); }
+      if (!w.waiting || typeof w.waiting !== 'object') die(2, 'INVALID', '--waiting-json must be an object');
+      if (!w.waiting.since) w.waiting.since = new Date().toISOString();
+    }
+    w.updatedAt = new Date().toISOString();
+    L.atomicWriteJson(fileFor(w.id), w);
+    out({ result: 'UPDATED', workOrder: w.id, record: w }, 'UPDATED  ' + w.id + '  [' + w.status + ']');
+    break;
+  }
+
+  default:
+    console.error(fs.readFileSync(__filename, 'utf8').split('\n').slice(2).reduce((acc, l) => (acc.done || !l.startsWith('//') ? { ...acc, done: true } : { ...acc, lines: [...acc.lines, l.replace(/^\/\/ ?/, '')] }), { lines: [], done: false }).lines.join('\n'));
+    process.exit(2);
+}

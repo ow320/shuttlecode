@@ -121,8 +121,32 @@ function scopeOf(lock) {
   return lock.scope || (lock.mode === 'MIGRATION' ? 'repository' : 'worktree');
 }
 
+// A port number is a machine-wide singleton, so two claims naming the same port
+// contend for the same thing however they spell the resource: one session's
+// `firestore-emulator:8080` and another's `firebase-emulator:8080` are one
+// emulator. Matching only on identical strings made that collision invisible,
+// which is the most expensive place for a false negative -- it is how a running
+// suite gets its evidence pulled out from under it.
+function portOf(resource) {
+  const m = /:(\d{1,5})$/.exec(String(resource));
+  if (!m) return null;
+  const n = Number(m[1]);
+  return n >= 1 && n <= 65535 ? n : null;
+}
+function exclusiveOverlap(a = [], b = []) {
+  const hits = [];
+  for (const x of a) {
+    for (const y of b) {
+      if (x === y) { hits.push(String(x)); continue; }
+      const px = portOf(x);
+      if (px !== null && px === portOf(y)) hits.push(x + ' <-> ' + y + ' (same port ' + px + ')');
+    }
+  }
+  return [...new Set(hits)];
+}
+
 function conflictBetween(ex, req) {
-  const shared = (ex.exclusive || []).filter((r) => (req.exclusive || []).includes(r));
+  const shared = exclusiveOverlap(ex.exclusive, req.exclusive);
   if (shared.length) {
     return { kind: 'EXCLUSIVE_RESOURCE', detail: 'single-holder resource: ' + shared.join(', ') };
   }
@@ -522,5 +546,6 @@ module.exports = {
   acquireClaim, releaseClaim, lockIdFor, sameClaim,
   readJsonDir, loadState, ageMinutes, liveness,
   staticPrefix, prefixOverlap, pathsOverlap, modeConflict, conflictBetween, evaluateClaim, scopeOf,
+  portOf, exclusiveOverlap,
   discoverRepos, claudePids, git,
 };

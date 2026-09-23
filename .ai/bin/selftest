@@ -517,6 +517,136 @@ const claimCases = [
     },
   },
   {
+    id: 'AC', name: 'A claim records the process that will hold it, not the claim process itself',
+    run(root) {
+      // Without --pid the record stores the pid of the node process that ran
+      // `claim`, which is gone before anyone can ask whether it is alive. A
+      // dispatcher naming its own long-lived pid is the whole point.
+      const r = spawn('claim', root, ['--session', S1, '--work-order', 'WO-9999', '--repo', 'forged-coach',
+        '--path', 'src/booking/**', '--mode', 'WRITE', '--pid', String(process.pid), '--json']);
+      const rec = JSON.parse(fs.readFileSync(path.join(root, 'sessions', S1 + '.json'), 'utf8'));
+      const bad = spawn('claim', root, ['--session', S2, '--work-order', 'WO-9999', '--repo', 'agency-site',
+        '--path', '**', '--mode', 'WRITE', '--pid', 'not-a-pid', '--json']);
+      return {
+        pass: r.status === 0 && rec.pid === process.pid && bad.status === 2,
+        detail: 'recorded pid ' + rec.pid + ' (this process is ' + process.pid + '); a non-numeric --pid exits ' + bad.status + ' INVALID',
+      };
+    },
+  },
+  {
+    id: 'AD', name: 'A heartbeat can say what it is waiting on, and stops saying it on resume',
+    run(root) {
+      L.acquireClaim(req(S1, BOOKING));
+      const waiting = spawn('heartbeat', root, [S1, '--status', 'WAITING', '--waiting-reason', 'held by WO-1234',
+        '--waiting-locks', 'lock-a.json', '--waiting-sessions', S2, '--resume-when', 'the lock is gone', '--json']);
+      const w = JSON.parse(waiting.stdout);
+      const back = spawn('heartbeat', root, [S1, '--status', 'ACTIVE', '--json']);
+      const b = JSON.parse(back.stdout);
+      return {
+        pass: w.status === 'WAITING' && w.waitingOn.reason === 'held by WO-1234' &&
+          w.waitingOn.locks[0] === 'lock-a.json' && w.waitingOn.sessions[0] === S2 &&
+          b.status === 'ACTIVE' && b.waitingOn === null,
+        detail: 'WAITING records the cause and the resume condition; returning to ACTIVE clears it (waitingOn=' + JSON.stringify(b.waitingOn) + ')',
+      };
+    },
+  },
+  {
+    id: 'AE', name: 'Allocation refuses an id no schema would accept, and hands the mutex back',
+    run(root) {
+      // The fixture's WO-9999 is the top of the WO-NNNN space, so there is no
+      // number left to mint. The interesting part is what happens next: a
+      // failure inside the critical section must not strand the mutex, or every
+      // later caller waits out the timeout for a holder that no longer exists.
+      const exhausted = spawn('workorder', root, ['new', '--title', 'no room', '--json']);
+      fs.unlinkSync(path.join(root, 'work-orders', 'WO-9999.json'));
+      const after = spawn('workorder', root, ['new', '--title', 'room again', '--json']);
+      const bad = spawn('workorder', root, ['new', '--title', 'x', '--status', 'NONSENSE', '--json']);
+      const files = fs.readdirSync(path.join(root, 'work-orders')).filter((f) => f.endsWith('.json'));
+      return {
+        pass: exhausted.status === 3 && /exhausted/.test(exhausted.stdout) &&
+          after.status === 0 && JSON.parse(after.stdout).workOrder === 'WO-0001' &&
+          bad.status === 2 && files.length === 1,
+        detail: 'exhaustion exits ' + exhausted.status + ' and releases the mutex (the next call returns ' +
+          (after.status === 0 ? JSON.parse(after.stdout).workOrder : 'exit ' + after.status) +
+          '); a rejected status exits ' + bad.status + ' and gives the number back (' + files.length + ' record on file)',
+      };
+    },
+  },
+  {
+    id: 'AF', name: 'Concurrent allocation never hands two dispatchers the same number',
+    run(root) {
+      // Clear the fixture's WO-9999 so there is room, then race for numbers.
+      fs.unlinkSync(path.join(root, 'work-orders', 'WO-9999.json'));
+      const N = 12;
+      const script = 'const {execFileSync}=require("child_process");' +
+        'try{process.stdout.write(execFileSync(process.execPath,[' + JSON.stringify(path.join(__dirname, 'workorder')) +
+        ',"new","--title","race","--json"],{encoding:"utf8",env:process.env}));}catch(e){process.stdout.write(String(e.stdout||""));}';
+      const kids = [];
+      for (let i = 0; i < N; i++) {
+        kids.push(require('child_process').spawnSync(process.execPath, ['-e', script], {
+          encoding: 'utf8', env: { ...process.env, AI_DIR: root, AI_WORKSPACE_ROOT: L.ROOT },
+        }));
+      }
+      const ids = kids.map((k) => { try { return JSON.parse(k.stdout).workOrder; } catch { return null; } }).filter(Boolean);
+      const unique = new Set(ids);
+      return {
+        pass: ids.length === N && unique.size === N,
+        detail: N + ' allocations -> ' + ids.length + ' ids, ' + unique.size + ' distinct' +
+          (unique.size === N ? '' : '  DOUBLE-ALLOCATION: ' + ids.join(',')),
+      };
+    },
+  },
+  {
+    id: 'AG', name: 'Registering the same unit of work twice does not fork the register',
+    run(root) {
+      fs.unlinkSync(path.join(root, 'work-orders', 'WO-9999.json'));
+      const ext = 'forged-company:WO-0012:software-engineer';
+      const a = JSON.parse(spawn('workorder', root, ['new', '--title', 'dispatch SE', '--external', ext, '--json']).stdout);
+      const b = JSON.parse(spawn('workorder', root, ['new', '--title', 'dispatch SE', '--external', ext, '--json']).stdout);
+      // A different role of the same external work order IS a different unit.
+      const c = JSON.parse(spawn('workorder', root, ['new', '--title', 'dispatch QA', '--external', 'forged-company:WO-0012:qa-engineer', '--json']).stdout);
+      const found = JSON.parse(spawn('workorder', root, ['find', '--external', ext, '--json']).stdout);
+      return {
+        pass: a.result === 'CREATED' && b.result === 'EXISTING' && b.workOrder === a.workOrder &&
+          c.result === 'CREATED' && c.workOrder !== a.workOrder && found.workOrder === a.workOrder,
+        detail: 'same unit -> ' + a.workOrder + ' then ' + b.result + ' ' + b.workOrder +
+          '; the QA role of the same external order is its own unit (' + c.workOrder + ')',
+      };
+    },
+  },
+  {
+    id: 'AH', name: 'A finished unit is not resurrected by a later dispatch of the same name',
+    run(root) {
+      fs.unlinkSync(path.join(root, 'work-orders', 'WO-9999.json'));
+      const ext = 'forged-company:WO-0012:software-engineer';
+      const a = JSON.parse(spawn('workorder', root, ['new', '--title', 'round 1', '--external', ext, '--json']).stdout);
+      spawn('workorder', root, [a.workOrder, '--status', 'COMPLETE'].slice(0, 0).concat(['set', a.workOrder, '--status', 'COMPLETE', '--json']));
+      const b = JSON.parse(spawn('workorder', root, ['new', '--title', 'round 2', '--external', ext, '--json']).stdout);
+      const missing = spawn('workorder', root, ['show', 'WO-4242', '--json']);
+      return {
+        pass: b.result === 'CREATED' && b.workOrder !== a.workOrder && missing.status === 4,
+        detail: a.workOrder + ' COMPLETE -> a re-dispatch allocates ' + b.workOrder +
+          ' rather than reopening it; an unknown id exits ' + missing.status + ' NOT_FOUND',
+      };
+    },
+  },
+  {
+    id: 'AI', name: 'One port is one resource, whatever two sessions call it',
+    run(root) {
+      const a = L.acquireClaim(req(S1, [{ repo: 'forged-coach', mode: 'TEST', paths: ['qa/**'], exclusive: ['firestore-emulator:8080'] }]));
+      // A different repository, a different path set, a different spelling -- and
+      // the same TCP port, which only one process on this machine can bind.
+      const b = L.acquireClaim(req(S2, [{ repo: 'forged', mode: 'TEST', paths: ['company/**'], exclusive: ['firebase-emulator:8080'] }]));
+      // A different port is not a conflict.
+      const c = L.acquireClaim(req(S2, [{ repo: 'forged', mode: 'TEST', paths: ['company/**'], exclusive: ['firebase-emulator:9099'] }]));
+      const kind = b.blocked && b.blocked[0].conflicts[0].kind;
+      return {
+        pass: a.result === 'ACQUIRED' && b.result === 'BLOCKED' && kind === 'EXCLUSIVE_RESOURCE' && c.result === 'ACQUIRED',
+        detail: 'firestore-emulator:8080 vs firebase-emulator:8080 -> ' + b.result + ' (' + kind + '); port 9099 -> ' + c.result,
+      };
+    },
+  },
+  {
     id: 'V', name: 'Release removes only your own locks',
     run(root) {
       L.acquireClaim(req(S1, BOOKING));

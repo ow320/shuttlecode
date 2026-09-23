@@ -85,7 +85,7 @@ files you own, write `.ai/handoffs/<WO>-<sessionId>.md` from
 | `README.md` | this protocol | yes |
 | `schemas/` | JSON Schemas for the three record types | yes |
 | `templates/` | handoff template, example records | yes |
-| `bin/` | `claim` (the only way to acquire ownership), `status`, `claim-preview`, `claim-check` (deprecated alias), `heartbeat`, `selftest`, `racetest` | yes |
+| `bin/` | `claim` (the only way to acquire ownership), `status`, `claim-preview`, `claim-check` (deprecated alias), `heartbeat`, `workorder`, `selftest`, `racetest` | yes |
 | `work-orders/WO-XXXX.json` | what was asked, decided, and delivered | yes |
 | `handoffs/<WO>-<sid>.md` | what was actually done, for the next session | yes |
 | `sessions/<sid>.json` | who is working right now | **no** — ephemeral |
@@ -189,7 +189,12 @@ On top of that:
 - **Exclusive resources.** Any two locks listing the same string in `exclusive`
   conflict regardless of repo, mode or paths. Use this for genuine single-holder
   resources: `firestore-emulator:8080`, `hosting-emulator:5000`, a fixed dev port.
-  Two sessions must never run the same emulator at once.
+  Two sessions must never run the same emulator at once. **A resource ending in
+  `:<port>` also conflicts with any other resource on that port, whatever it is
+  called** — one session's `firestore-emulator:8080` and another's
+  `firebase-emulator:8080` are one emulator, and matching only identical strings
+  made that collision invisible. Name ports in your exclusives and the spelling
+  stops mattering.
 - **Linked worktrees.** A `MIGRATION` in one worktree conflicts with any claim in
   another worktree of the same repository.
 
@@ -310,7 +315,22 @@ Refresh while you work:
 ```bash
 .ai/bin/heartbeat <sessionId>                 # also refreshes your own locks
 .ai/bin/heartbeat <sessionId> --status TESTING
+.ai/bin/heartbeat <sessionId> --json          # for a dispatcher
 ```
+
+While you are waiting on someone else, say so and say what would end it — a
+reader of `status`, or a dispatcher deciding what to resume, should not have to
+infer it:
+
+```bash
+.ai/bin/heartbeat <sessionId> --status WAITING \
+  --waiting-reason 'forged:company/** is held by WO-0004' \
+  --waiting-sessions s-20260923-0246-3c1a --waiting-locks <lock file> \
+  --resume-when 'that lock is gone and .ai/bin/claim acquires'
+```
+
+Any status that is not `WAITING` or `BLOCKED` clears `waitingOn`, so a record
+cannot go on claiming to be stuck after the session went back to work.
 
 A heartbeat older than `AI_STALE_MINUTES` (default 20) marks a session
 `STALE_UNVERIFIED`; `claim` returns `BLOCKED_STALE_UNVERIFIED` and
@@ -333,6 +353,67 @@ its locks automatically — that is the session's own positive statement about
 itself. Everything else blocks until a human decides. If the evidence stays
 ambiguous, report `UNKNOWN`/stalled and work elsewhere. **Unknown work is
 preserved by default.**
+
+---
+
+## The work-order register
+
+Work orders live in `.ai/work-orders/WO-NNNN.json` and are versioned. Writing one
+by hand is fine — it describes work, it does not grant ownership. What is *not*
+safe by hand is choosing the number: "read the directory, take the next one" is
+read-decide-write, and two agents doing it at the same instant both pick
+`WO-0009`. `bin/workorder` allocates under the coordination mutex and creates the
+file with `O_EXCL`, so a number is taken by creating it, never by deciding it is
+free.
+
+```bash
+.ai/bin/workorder new --title 'Thing to do' [--external forged-company:WO-0012:software-engineer]
+.ai/bin/workorder find --external forged-company:WO-0012:software-engineer
+.ai/bin/workorder list [--status BLOCKED]
+.ai/bin/workorder show WO-0008
+.ai/bin/workorder set WO-0008 --status BLOCKED --waiting-json - [--clear-waiting]
+```
+
+`--external system:id[:role]` is for a system with its own numbering — the Forged
+company's `company/state/work-orders/` is a separate `WO-NNNN` space. `new
+--external` is **idempotent per unit of work**: a retried dispatch finds the
+record it already made instead of taking a second number. A unit that reached
+`COMPLETE` or `CANCELLED` is not reopened; a later dispatch of the same name is
+new work and gets a new number.
+
+Exit codes: `0` ok · `4` no such record · `12` mutex busy, retry · `2` malformed
+· `3` internal.
+
+## Using this layer from a dispatcher
+
+An orchestrator that launches workers must obtain ownership *for* them, rather
+than instructing them to remember to claim. The contract:
+
+1. **Register the unit** — `workorder new --external <your system>:<your id>:<role>`.
+   Idempotent, so a retry does not fork the register.
+2. **Claim before launching**, with `--pid <the long-lived process>`. Without
+   `--pid` the session record stores the pid of the `claim` process, which is
+   gone a millisecond later, and every later liveness check on it is meaningless.
+3. **Read the exit code, not the prose.** `0` acquired · `10` blocked · `11`
+   blocked by a stale claim · `12` mutex busy · `2` malformed · `3` internal.
+   `--json` gives the same information as an object.
+4. **A conflict is a wait, not a failure.** Record it on the work order with
+   `workorder set --status BLOCKED --waiting-json -`, including `resumeWhen`, and
+   launch nothing. `10`, `11` and `12` all mean "not now"; only `2` and `3` are
+   the orchestrator's own fault.
+5. **Heartbeat while a worker runs**, well inside `AI_STALE_MINUTES`.
+6. **Declare a stable tree** for a suite that needs one: a second `TEST` claim
+   with `stableTree: true` for the duration, released when it ends.
+7. **Release on every ordinary end.** A claim held by a process that is gone
+   blocks the next session for the whole stale window, and then blocks it again,
+   because stale never means free. The one case worth holding is a crash that may
+   have left unjudged work in the tree — and then a *person* releases it.
+8. **Never steal.** There is no supported path that reaps, clears or takes over
+   another session's claim, and an orchestrator must not invent one.
+
+Re-attempting is how a wait ends: eligibility checks (is the lock gone? has the
+dependency reached handoff?) say when it is worth trying, and the atomic claim
+decides. Nothing may conclude "it is free" from the absence of a lock file.
 
 ---
 

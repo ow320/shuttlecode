@@ -23,6 +23,54 @@
     "blockers": { "type": "array", "items": { "type": "string" } },
     "createdAt": { "type": "string", "format": "date-time" },
     "updatedAt": { "type": "string", "format": "date-time" },
+    "externalRef": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["system", "id"],
+      "description": "The record this workspace work order stands for in another system's own numbering -- the Forged company's company/state/work-orders/, for instance, whose WO-NNNN space is separate from this one. Present so a dispatcher can find the workspace record for a unit of work it already has an id for, instead of allocating a second one.",
+      "properties": {
+        "system": { "type": "string", "description": "e.g. 'forged-company'." },
+        "id": { "type": "string", "description": "The id in that system, e.g. 'WO-0012'." },
+        "role": { "type": ["string", "null"], "description": "The role it was dispatched to, when that system dispatches per role." }
+      }
+    },
+    "waiting": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["reason", "since"],
+      "description": "Why this work is not running. Set with status BLOCKED when the cause is concurrent work rather than failure: nothing is wrong, and it becomes eligible again when resumeWhen holds. Cleared when the work resumes.",
+      "properties": {
+        "reason": { "type": "string" },
+        "since": { "type": "string", "format": "date-time" },
+        "requestedClaim": { "type": "array", "items": { "type": "string" }, "description": "'repoKey:glob' entries the claim asked for." },
+        "blockedBy": {
+          "type": "array",
+          "description": "The conflicting claims, as the claim tool reported them.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "sessionId": { "type": ["string", "null"] },
+              "workOrder": { "type": ["string", "null"] },
+              "lock": { "type": ["string", "null"] },
+              "kind": { "type": ["string", "null"] },
+              "detail": { "type": ["string", "null"] },
+              "live": { "type": ["string", "null"] }
+            }
+          }
+        },
+        "resumeWhen": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "The concrete, checkable condition. Every part of it must hold -- and none of it is authority: only a successful claim is.",
+          "properties": {
+            "locksReleased": { "type": "array", "items": { "type": "string" }, "description": "Lock file names that must no longer exist." },
+            "workOrders": { "type": "array", "items": { "type": "string" }, "description": "'WO-0037:READY_FOR_HANDOFF|COMPLETE' -- that work order must have reached one of those statuses." },
+            "claimAvailable": { "type": "boolean", "description": "The requested claim must actually acquire. Always re-attempted atomically; never inferred from the absence of a lock file." }
+          }
+        }
+      }
+    },
     "results": {
       "type": "object",
       "additionalProperties": false,
