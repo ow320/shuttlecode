@@ -137,9 +137,11 @@ function normalizePattern(g) {
     }
     out.push(seg);
   }
-  const hidden = hiddenDotDot(s);
+  const path_ = out.join('/');
+  const wi = path_.search(WILDCARD);
+  const hidden = hiddenDotDot(s, wi === -1 ? path_ : path_.slice(0, wi));
   if (hidden) return { path: null, error: hidden };
-  return { path: out.join('/'), error: null };
+  return { path: path_, error: null };
 }
 
 // ---- '..' that only appears after expansion ------------------------------
@@ -217,6 +219,55 @@ function expandBraces(str, a = 0, b = str.length, inBrace = false) {
   return out;
 }
 
+/** Index of the ']' closing the bracket class opened at str[i], or -1. POSIX-class aware; never crosses '/'. */
+function classClose(str, i) {
+  let j = i + 1;
+  if (str[j] === '!' || str[j] === '^') j++;
+  if (str[j] === ']') j++; // a leading ']' is a member
+  while (j < str.length) {
+    const c = str[j];
+    if (c === '[' && ':.='.includes(str[j + 1])) {
+      const end = str.indexOf(str[j + 1] + ']', j + 2);
+      if (end === -1) return -1;
+      j = end + 2;
+      continue;
+    }
+    if (c === '\\') { j += 2; continue; }
+    if (c === ']') return j;
+    if (c === '/') return -1;
+    j++;
+  }
+  return -1;
+}
+
+/**
+ * Structural check for claim time: every '{' closes, every '[' closes, no stray
+ * '}' or ']'. Returns null or the problem, plus the text with bracket-class
+ * bodies blanked out (for the '..' substring rule).
+ */
+function patternStructure(str) {
+  let d = 0;
+  let blanked = '';
+  for (let j = 0; j < str.length;) {
+    const c = str[j];
+    if (c === '\\') { blanked += str.slice(j, j + 2); j += 2; continue; }
+    if (c === '[') {
+      const k = classClose(str, j);
+      if (k === -1) return { error: 'unbalanced "[" in "' + str + '"' };
+      blanked += '[' + '_'.repeat(k - j - 1) + ']';
+      j = k + 1;
+      continue;
+    }
+    if (c === ']') return { error: 'stray "]" in "' + str + '"' };
+    if (c === '{') d++;
+    else if (c === '}' && --d < 0) return { error: 'stray "}" in "' + str + '"' };
+    blanked += c;
+    j++;
+  }
+  if (d !== 0) return { error: 'unbalanced "{" in "' + str + '"' };
+  return { error: null, blanked };
+}
+
 /** Could this brace-free glob segment match exactly '..'? */
 function segmentCouldBeDotDot(seg) {
   let sums = new Set([0]);
@@ -233,19 +284,19 @@ function segmentCouldBeDotDot(seg) {
       add([1]); i += 2; continue;
     }
     if (c === '[') {
-      let j = i + 1;
-      if (seg[j] === '!' || seg[j] === '^') j++;
-      if (seg[j] === ']') j++; // a leading ']' is a member
-      const close = seg.indexOf(']', j);
-      if (close === -1) return false; // unterminated: a literal '['
+      const close = classClose(seg, i);
+      if (close === -1) return false; // unterminated: a literal '[' (and refused at claim time anyway)
       const body = seg.slice(i + 1, close);
+      // Dot-capable, conservatively: a negated class, any POSIX/collating
+      // class ([:punct:], [:graph:], [.x.], [=x=] ...), a listed '.', or a
+      // range spanning it. Deciding which of those really exclude '.' is
+      // dialect-modelling this deliberately does not do.
       const negated = body[0] === '!' || body[0] === '^';
-      const members = negated ? body.slice(1) : body;
-      let hasDot = members.includes('.');
-      for (let r = 0; r + 2 < members.length; r++) {
-        if (members[r + 1] === '-' && members[r] <= '.' && members[r + 2] >= '.') hasDot = true;
+      let dotty = negated || body.includes('.') || /\[[:.=]/.test(body);
+      for (let r = 0; r + 2 < body.length; r++) {
+        if (body[r + 1] === '-' && body[r] <= '.' && body[r + 2] >= '.') dotty = true;
       }
-      if (negated ? hasDot : !hasDot) return false; // this position cannot be a dot
+      if (!dotty) return false; // this position cannot be a dot
       add([1]); i = close + 1; continue;
     }
     if ('?*+@!'.includes(c) && seg[i + 1] === '(') {
@@ -270,21 +321,36 @@ function segmentCouldBeDotDot(seg) {
   return sums.has(2);
 }
 
-/** null, or why `pattern` can expand to a path containing a '..' segment. */
-function hiddenDotDot(pattern) {
+/**
+ * null, or why some brace expansion of `pattern` escapes from under `head`
+ * (the literal head of the pattern as normalizePattern resolved it). Each
+ * alternative is resolved like normalizePattern -- '.' dropped, '..' popped --
+ * and must still begin with `head`. A '..' after a wildcard segment, or a
+ * segment that could match '..' through a class, extglob or escape, cannot be
+ * resolved at all and is refused.
+ */
+function hiddenDotDot(pattern, head) {
   let alts;
   try { alts = expandBraces(pattern); }
   catch { return '"' + pattern + '" expands to more than ' + BRACE_CAP + ' alternatives; split it into several claims'; }
+  const lhead = String(head || '').toLowerCase();
+  const why = (alt) => '"' + pattern + '" can expand to ' + JSON.stringify(alt) + ', which climbs out from under its literal head "' + head + '"; claim its directory instead';
   for (const alt of alts) {
-    let pos = 0;
+    const out = [];
+    let wild = false;
     for (const seg of alt.str.split('/')) {
-      const fromBrace = alt.mask.slice(pos, pos + seg.length).some(Boolean);
-      pos += seg.length + 1;
-      if (seg === '..' && !fromBrace) continue; // written out: resolved (or refused) by normalizePattern itself
-      if (seg === '..' || segmentCouldBeDotDot(seg)) {
-        return '"' + pattern + '" can expand to a ".." segment (' + JSON.stringify(alt.str) + ') that climbs out from under its literal head; claim its directory instead';
+      if (seg === '' || seg === '.') continue;
+      if (seg === '..') {
+        if (wild || !out.length) return why(alt.str);
+        out.pop();
+        continue;
       }
+      if (segmentCouldBeDotDot(seg)) return why(alt.str);
+      if (WILDCARD.test(seg)) wild = true;
+      out.push(seg);
     }
+    const resolved = out.join('/').toLowerCase();
+    if (!(resolved.startsWith(lhead) || (resolved + '/').startsWith(lhead))) return why(alt.str);
   }
   return null;
 }
@@ -311,6 +377,18 @@ function resolveClaimPaths(rawPaths, repoPath, repoKey) {
       return { error: 'path pattern for ' + repoKey + ': "' + paths[i] + '" is absolute and not inside ' + (repoPath || 'a known repository') + '; patterns are relative to the repository' };
     }
     paths[i] = rel;
+    // Structure first: an unbalanced brace or bracket is a typo or a split
+    // list gone wrong (`a{,company/lib/**`), never something to guess at.
+    const st = patternStructure(rel);
+    if (st.error) return { error: 'path pattern for ' + repoKey + ': ' + st.error };
+    // No '..' anywhere in the text, outside a bracket class -- written out,
+    // half-written (`z{/,}../x`), or part of a name (`v1..2`, `..?*`). Simple
+    // beats clever here: every cleverer rule so far had a bypass. Dots inside a
+    // class (`[...slug]`) are single characters, and the expansion check
+    // below judges whether a class can be one.
+    if (st.blanked.includes('..')) {
+      return { error: 'path pattern for ' + repoKey + ': "' + rel + '" contains ".."; name the path without it, or claim the directory instead' };
+    }
     const n = normalizePattern(paths[i]);
     if (n.error) return { error: 'path pattern for ' + repoKey + ': ' + n.error };
   }
@@ -1231,7 +1309,7 @@ module.exports = {
   OWNERSHIP_RULE, acquireClaim, releaseClaim, lockIdFor, sameClaim, rollback, sessionOwnership, tokenHash,
   processTable, ancestryOf, parseEtime,
   readJsonDir, loadState, ageMinutes, liveness,
-  normGlob, normalizePattern, repoRelative, resolveClaimPaths, splitPathList, expandBraces, segmentCouldBeDotDot, hiddenDotDot, BRACE_CAP, WILDCARD, literalHead, headsOverlap, overlaps, pathsOverlap, modeConflict, conflictBetween, evaluateClaim, scopeOf,
+  normGlob, normalizePattern, repoRelative, resolveClaimPaths, splitPathList, expandBraces, segmentCouldBeDotDot, hiddenDotDot, classClose, patternStructure, BRACE_CAP, WILDCARD, literalHead, headsOverlap, overlaps, pathsOverlap, modeConflict, conflictBetween, evaluateClaim, scopeOf,
   portOf, exclusiveOverlap, globCovers, claimCovers,
   HANDOFF_DIR, handoffIdentity, updateWorkOrder,
   discoverRepos, claudePids, git,

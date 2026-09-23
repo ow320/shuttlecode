@@ -1046,13 +1046,16 @@ const claimCases = [
     run(root) {
       L.acquireClaim(req(S1, [{ repo: 'forged', mode: 'WRITE', paths: ['company/lib/**'] }]));
       const ask = (p) => L.acquireClaim(req(S2, [{ repo: 'forged', mode: 'WRITE', paths: [p] }]));
-      const SAME = ['Company/lib/x.mjs', 'docs/../company/lib/x.mjs', 'company//lib/x.mjs', './company/./lib/x.mjs',
-        'COMPANY/LIB/**', 'company/lib/../lib/x.mjs', 'company/{lib,other}/x.mjs'];
+      const SAME = ['Company/lib/x.mjs', 'company//lib/x.mjs', './company/./lib/x.mjs',
+        'COMPANY/LIB/**', 'company/{lib,other}/x.mjs'];
       const same = SAME.map((p) => [p, ask(p).result]);
-      const ESCAPE = ['../forged-coach/src/x.ts', 'company/../../x', 'company/*/../x'];
+      // Any '..' is refused at claim time now, even one that would resolve
+      // harmlessly: every cleverer rule had a bypass (QA R4-1).
+      const ESCAPE = ['../forged-coach/src/x.ts', 'company/../../x', 'company/*/../x',
+        'docs/../company/lib/x.mjs', 'company/lib/../lib/x.mjs'];
       const escape = ESCAPE.map((p) => [p, ask(p)]);
       // ...and the fix does not over-block what is genuinely elsewhere.
-      const FREE = ['company/other/x.mjs', 'docs/../company/libx.mjs'];
+      const FREE = ['company/other/x.mjs', 'company/libx.mjs'];
       const free = FREE.map((p) => [p, ask(p).result]);
       const routeGroups = !L.pathsOverlap(['app/(marketing)/**'], ['app/(admin)/**']);
       const bad = [
@@ -1063,8 +1066,8 @@ const claimCases = [
       return {
         pass: bad.length === 0 && routeGroups,
         detail: bad.length ? 'wrong: ' + bad.join(', ')
-          : SAME.length + ' respellings of company/lib/x.mjs (case, //, ./, .., braces) all BLOCKED; ' +
-            ESCAPE.length + ' escaping or unresolvable ".." patterns INVALID; ' + FREE.length +
+          : SAME.length + ' respellings of company/lib/x.mjs (case, //, ./, braces) all BLOCKED; ' +
+            ESCAPE.length + ' patterns with ".." INVALID; ' + FREE.length +
             ' genuinely different paths still ACQUIRED; route groups app/(a) vs app/(b) independent: ' + routeGroups,
       };
     },
@@ -1088,10 +1091,25 @@ const claimCases = [
         'a/{x/..,y}/company/lib/x', 'a/*/../company/lib/x', 'a/{..}/company/lib/x', 'a/b/{../..,x}/company/lib/x',
         'a/[!x][!x]/company/lib/x', 'a/*(.)/company/lib/x', 'a/[.].{x,}/company/lib/x',
         // and more alternatives than anyone should be reasoning about
-        'x/{a,b}{c,d}{e,f}{g,h}{i,j}{k,l}{m,n}'];
+        'x/{a,b}{c,d}{e,f}{g,h}{i,j}{k,l}{m,n}',
+        // QA round 4 (p_r4): a brace supplying the separator before a written '..'
+        'z{/,}../company/lib/x', 'z/{/,b}../company/lib/x', 'zz{/x/,/}../company/lib/x',
+        'a/{-../}{-../}/company/lib/x', 'a/.{-../}/company/lib/x',
+        // POSIX classes, nested braces, escapes and extglobs inside braces
+        'a/[[:punct:]][[:punct:]]/company/lib/x', 'a/.[[:punct:]]/company/lib/x', 'a/[[:graph:]][[:graph:]]/company/lib/x',
+        'a/{{.,x},y}{.,z}/company/lib/x', 'a/{\\.\\.,x}/company/lib/x', 'a/{@(.),x}{@(.),x}/company/lib/x', 'a/.{.}/company/lib/x',
+        'a/{.,x}\\./company/lib/x', 'a/[.-.][.-.]/company/lib/x', 'a/[^]][^]]/company/lib/x',
+        'a/' + '{x,y}'.repeat(7) + '/company/lib/x', 'a/{' + Array.from({ length: 70 }, (_, k) => 'n' + k).join(',') + '}/x',
+        // unbalanced: a typo, or a list split in the wrong place
+        'a{,company/lib/**', 'x/}', 'a/[bc/company/lib/x', 'a/b]/c'];
       const bad = BAD.map((p) => [p, ask(p)]);
       // An absolute path to something free is acquired, and stored relative.
       const free = ask(repoDir + '/docs/readme.md');
+      // The second belt, on its own: the expansion check that also judges
+      // locks already on disk (which never passed the claim-time '..' rule).
+      const BELT = ['z{/,}../company/lib/x', 'z/{/,b}../company/lib/x', 'zz{/x/,/}../company/lib/x', 'a/.{.,x}/company/lib/x',
+        'a/[[:punct:]][[:punct:]]/company/lib/x', 'a/b/**/{..,x}/c'];
+      const beltMissed = BELT.filter((p) => !L.normalizePattern(p).error);
       // Everyday patterns -- brace lists, classes, extglobs, route folders --
       // stay usable (QA p_f1reg: every one of these was refused by the blunter
       // rule this replaced). Claimed in another repository, so the held
@@ -1101,13 +1119,16 @@ const claimCases = [
         'apps/web/app/(marketing)/**', 'apps/web/app/[id]/page.tsx', 'apps/web/app/[id].tsx', 'apps/web/app/[...slug]/**',
         'docs/{a,b}/**', 'docs/{a,b}.md', 'functions/src/**/*.test.[jt]s', 'public/logo@(2x|3x).png', 'notes/file(1).txt',
         '.github/**', '.env.{local,staging}', '*.test.ts', 'src/?.ts', 'package{,-lock}.json', '{apps,packages}/**',
-        '.ai-protected.json', 'x/.{a,b}rc', 'docs/*.md', 'a/?/b', 'src/.*'];
+        '.ai-protected.json', 'x/.{a,b}rc', 'docs/*.md', 'a/?/b', 'src/.*',
+        // exactly at the alternative cap, and look-alike dots that are just names
+        'a/' + '{x,y}'.repeat(6) + '/y', 'a/\uFF0E\uFF0E/y', 'a/\u2025/y'];
       const ordinary = ORDINARY.map((p) => [p, L.acquireClaim(req(S3, [{ repo: 'agency-site', mode: 'WRITE', paths: [p] }])).result]);
       const stored = free.result === 'ACQUIRED' ? free.locks[0].paths[0] : null;
       const wrong = [
         ...abs.filter(([, r]) => r !== 'BLOCKED').map(([p, r]) => p + '=' + r),
         ...bad.filter(([, r]) => r.result !== 'INVALID' || r.exitCode !== 2).map(([p, r]) => p + '=' + r.result),
         ...ordinary.filter(([, r]) => r !== 'ACQUIRED' && r !== 'ALREADY_OWNED').map(([p, r]) => p + '=' + r),
+        ...beltMissed.map((p) => 'expansion check alone missed ' + p),
       ];
       return {
         pass: wrong.length === 0 && free.result === 'ACQUIRED' && stored === 'docs/readme.md',
@@ -1253,7 +1274,9 @@ const claimCases = [
     id: 'CB', name: 'claim-preview refuses exactly what claim refuses, and reads brace lists whole',
     run(root) {
       const inputs = ['a/.{.,x}/company/lib/x', '../x', '/etc/passwd', path.join(L.ROOT, 'forged') + '/company/lib/x.mjs',
-        '*.{json,md}', 'a/[.][.]/x', 'src/**/*.{js,mjs,cjs}'];
+        '*.{json,md}', 'a/[.][.]/x', 'src/**/*.{js,mjs,cjs}',
+        // a --paths list whose brace never closes must not swallow the next pattern
+        'a{,company/lib/**', 'x/},company/lib/**', 'z{/,}../company/lib/x'];
       const rows = inputs.map((p) => {
         const pv = preview(root, ['--repo', 'forged', '--paths', p, '--mode', 'WRITE']);
         const cl = spawn('claim', root, ['--session', S1, '--work-order', 'WO-9999', '--repo', 'forged', '--paths', p, '--mode', 'WRITE', '--json']);
@@ -1265,7 +1288,7 @@ const claimCases = [
       const agree = rows.every((r) => (r.preview === 'INVALID') === (r.claim === 'INVALID'));
       const braces = rows.find((r) => r.p === '*.{json,md}');
       return {
-        pass: agree && rows.filter((r) => r.claim === 'INVALID').length === 4 && braces.locks === '*.{json,md}',
+        pass: agree && rows.filter((r) => r.claim === 'INVALID').length === 7 && braces.locks === '*.{json,md}',
         detail: rows.map((r) => r.p.replace(L.ROOT, '<ws>') + ': preview ' + r.preview + ' / claim ' + r.claim).join('; ') +
           ' | "*.{json,md}" via --paths is one pattern: ' + braces.locks,
       };

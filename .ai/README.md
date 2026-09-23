@@ -255,29 +255,39 @@ work. Claim the narrowest paths you actually need.
 That argument only holds if one file cannot be spelled two ways, so before the
 head is taken every pattern is **normalised**:
 
-- `//` collapses, `.` segments and a leading `./` drop, and `..` is resolved
-  against the literal segment before it — `docs/../company/lib/x` *is*
-  `company/lib/x`;
+- `//` collapses, and `.` segments and a leading `./` drop;
 - an **absolute** pattern is rewritten relative to the claimed repository when
   it spells a path inside it (`<workspace>/forged/company/lib/x.mjs` with
   `--repo forged` *is* `company/lib/x.mjs`, and is stored that way); any other
   absolute pattern — including `/company/...`, which is not a repo-relative
   spelling — is refused as `INVALID`;
-- a `..` that climbs out of the repository is refused as `INVALID`, and so is
-  **any** `..` at or after the first wildcard or brace segment — a bare `..`
-  after `*`, or one hidden inside a brace list like `{b,..}` or `{a/..,b}`,
-  climbs by an amount that depends on what matched, so no head can be stated;
-- a `..` that is not written out but **assembled** is refused as `INVALID`:
-  braces are expanded (nested, single-item `{x}` included, at most 64
-  alternatives — more is `INVALID`, split the claim), and the pattern is
-  refused if any alternative has a segment that is `..` built partly from a
-  brace (`a/{b,..}`, `.{.,x}`, `{.}{.}`, `{a/.,.}.`), or a segment that could
-  match exactly `..` through a class, extglob or escape (`[.][.]`, `[!x][!x]`,
-  `@(.)@(.)`, `*(.)`, `.\.`). `*` and `?` are taken never to match the special
-  `.`/`..` entries, as in git pathspecs, zsh, minimatch and bash with
-  `globskipdots`. Everyday patterns are unaffected: `**/*.{ts,tsx}`,
-  `package{,-lock}.json`, `.env.{local,staging}`, `*.test.[jt]s`,
-  `app/[id].tsx`, `app/[...slug]/**`, `logo@(2x|3x).png`, `src/.*`;
+- **any `..` in the pattern text is refused** as `INVALID` — written out
+  (`docs/../company/lib/x`), half-written with a brace supplying the separator
+  (`z{/,}../x`), or part of a name (`v1..2`, the `..?*` idiom). Name the path
+  without it, or claim the directory. Dots inside a bracket class are exempt
+  (`app/[...slug]/**` is fine): each class is one character, judged below.
+  Every narrower rule tried before this one had a bypass, so the rule is the
+  blunt one;
+- **unbalanced** braces or brackets — a `{` or `[` that never closes, a stray
+  `}` or `]` — are refused as `INVALID`. This is also what stops a `--paths`
+  list with an unclosed brace (`a{,company/lib/**`) from being read as one
+  pattern;
+- as a second belt, braces are **expanded** (nested, single-item `{x}`
+  included, at most 64 alternatives — more is `INVALID`, split the claim), each
+  alternative is resolved (`.` dropped, `..` popped), and it must still begin
+  with the pattern's literal head; a segment that could match exactly `..`
+  through a class, extglob or escape is refused outright. A class counts as able
+  to produce a `.` if it lists one, spans one in a range, is negated
+  (`[!x]`, `[^]]`), or uses any POSIX/collating class (`[[:punct:]]`,
+  `[[:graph:]]`, `[[.x.]]`) — deciding which of those truly exclude `.` is
+  dialect-modelling this deliberately avoids. This belt also judges locks
+  already on disk, which never passed the claim-time rules. `*` and `?` are
+  taken never to match the special `.`/`..` entries, as in git pathspecs, zsh,
+  minimatch and bash with `globskipdots`. Everyday patterns are unaffected:
+  `**/*.{ts,tsx}`, `package{,-lock}.json`, `.env.{local,staging}`,
+  `*.test.[jt]s`, `app/[id].tsx`, `app/[...slug]/**`, `logo@(2x|3x).png`,
+  `src/.*`. Look-alike dots (fullwidth `．．`, `‥`) are ordinary names, not
+  `..`, on this volume;
 - heads are compared **case-insensitively**, and in Unicode NFC, because the
   workspace volume is APFS with default options, which is case- and
   normalisation-insensitive: `Company/lib/x` and `company/lib/x` are one file.
