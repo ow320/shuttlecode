@@ -8,6 +8,12 @@
 //   .ai/bin/heartbeat <sessionId> --status TESTING
 //   .ai/bin/heartbeat <sessionId> --status COMPLETE --release   (delete own locks)
 //   .ai/bin/heartbeat <sessionId> --json                        (machine-readable)
+//   .ai/bin/heartbeat <sessionId> --notes '<why>'               (append to the record)
+//
+// ABANDONED is written by the session itself, or by the human owner after
+// investigation -- never by an agent deciding for another session. When an owner
+// does authorise it, say so with --notes: a released claim with no account of
+// who released it or why is indistinguishable from one that was stolen.
 //
 // While waiting on someone else, say so and say what would end the wait, so a
 // reader of `status` -- or a dispatcher deciding what to resume -- does not have
@@ -41,7 +47,7 @@ function die(code, message) {
 }
 
 if (!sid) {
-  console.error('usage: heartbeat <sessionId> [--status <' + STATUSES.join('|') + '>] [--release] [--json]\n' +
+  console.error('usage: heartbeat <sessionId> [--status <' + STATUSES.join('|') + '>] [--release] [--json] [--notes <text>]\n' +
     '       [--waiting-reason <text>] [--waiting-locks a,b] [--waiting-sessions a,b] [--resume-when <text>]');
   process.exit(2);
 }
@@ -57,6 +63,7 @@ if (status) {
   s.status = status;
   if (L.TERMINAL_SESSION_STATUS.has(status)) s.endedAt = now;
 }
+if (opt('notes')) s.notes = (s.notes ? s.notes + '\n' : '') + opt('notes');
 
 // waitingOn belongs to WAITING and BLOCKED and to nothing else. A record that
 // still says "waiting on X" after the session went back to work misleads the
