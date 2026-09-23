@@ -35,9 +35,18 @@ replacing it. Claude Code does **not** load `AGENTS.md` — also verified.)
 7. Heartbeat while active: `.ai/bin/heartbeat <id>`.
 8. Re-check before anything sensitive — a deploy, a migration, a long test, a
    commit. State moves under you.
-9. Release and hand off when finished:
-   `.ai/bin/heartbeat <id> --status COMPLETE --release`, plus a handoff in
-   `.ai/handoffs/`.
+9. File your handoff, then release:
+
+   ```bash
+   .ai/bin/handoff write --work-order WO-XXXX --session <id> --file handoff.md
+   .ai/bin/heartbeat <id> --status COMPLETE --release
+   ```
+
+   `handoff write` claims the one file it is about to create, writes it
+   atomically, records it on the work order and hands that claim straight back.
+   Do **not** claim `.ai/handoffs/WO-XXXX-*` or the directory: a pattern
+   reserves other sessions' handoffs along with your own, and holds up work it
+   has no reason to touch.
 
 ### What does *not* grant permission to write
 

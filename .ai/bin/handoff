@@ -1,0 +1,173 @@
+#!/usr/bin/env node
+'use strict';
+// File a workspace handoff as its own resource.
+//
+//   handoff path  --work-order WO-0016 --session s-20260923-0619-3540 [--attempt 2]
+//   handoff claim --work-order WO-0016 --session <id> [--attempt N] [--json]
+//   handoff write --work-order WO-0016 --session <id> [--attempt N]
+//                 [--file handoff.md | -] [--replace] [--no-register] [--json]
+//
+// A handoff's filename is derived from the work order and the session, both
+// known from the moment the work starts, so the writer can claim the exact file
+// it will create. The old shape reserved `.ai/handoffs/WO-XXXX-*`, which the
+// conflict engine compared at the directory, so one session filing its handoff
+// blocked every unrelated session filing theirs. Nothing here weakens the
+// protection that matters: two writers aiming at the SAME handoff still
+// contend, because they claim the same path.
+//
+// `write` is the whole lifecycle in one call: claim the exact file, write it
+// through a temp file and a rename so no reader sees half of it, record it on
+// the work order under the coordination mutex, then release only that claim --
+// the rest of the session's ownership is untouched.
+//
+// Exit codes:
+//   0   OK
+//   10  BLOCKED                    someone else holds this exact handoff
+//   11  BLOCKED_STALE_UNVERIFIED   investigate, never steal
+//   12  MUTEX_BUSY                 retry shortly
+//   5   EXISTS                     the handoff is already on disk; use --replace
+//   2   INVALID
+//   3   INTERNAL_ERROR
+
+const fs = require('fs');
+const path = require('path');
+const L = require('./_lib.cjs');
+
+const argv = process.argv.slice(2);
+const cmd = argv[0];
+const has = (n) => argv.includes('--' + n);
+const opt = (n, d = null) => { const i = argv.indexOf('--' + n); return i === -1 ? d : argv[i + 1]; };
+const asJson = has('json');
+
+function out(obj, human) {
+  if (asJson) console.log(JSON.stringify(obj, null, 2));
+  else console.log(human);
+}
+function die(code, result, message) {
+  if (asJson) console.log(JSON.stringify({ result, error: message }, null, 2));
+  else console.error('handoff: ' + message);
+  process.exit(code);
+}
+function usage(code) {
+  const lines = fs.readFileSync(__filename, 'utf8').split('\n').slice(2);
+  const help = [];
+  for (const l of lines) { if (!l.startsWith('//')) break; help.push(l.replace(/^\/\/ ?/, '')); }
+  console.error(help.join('\n'));
+  process.exit(code);
+}
+
+function identity() {
+  const workOrder = opt('work-order');
+  const session = opt('session');
+  if (!workOrder) die(2, 'INVALID', 'needs --work-order');
+  if (!session) die(2, 'INVALID', 'needs --session');
+  try { return L.handoffIdentity({ workOrder, sessionId: session, attempt: opt('attempt', null) }); }
+  catch (e) { die(2, 'INVALID', e.message); }
+}
+
+/** The exact claim this handoff needs: one file, WRITE, nothing wider. */
+function claimFor(id) {
+  return { repo: id.repo, mode: 'WRITE', paths: [id.path], reason: 'filing the ' + id.workOrder + ' handoff' };
+}
+
+function acquire(id) {
+  const res = L.acquireClaim({
+    sessionId: id.sessionId,
+    workOrder: id.workOrder,
+    agent: process.env.AI_AGENT || 'unidentified agent',
+    claims: [claimFor(id)],
+  });
+  return res;
+}
+
+function reportBlocked(id, res) {
+  const detail = (res.blocked || []).flatMap((b) => (b.conflicts || []).map(
+    (c) => (c.sessionId || '?') + ' (' + (c.workOrder || 'no work order') + ', ' + c.live + '): ' + c.detail));
+  if (asJson) console.log(JSON.stringify({ result: res.result, handoff: id.path, blocked: res.blocked }, null, 2));
+  else {
+    console.error(res.result + '  ' + id.path + '  -- nothing was written');
+    detail.forEach((d) => console.error('  held by ' + d));
+    if (res.result === 'BLOCKED_STALE_UNVERIFIED') {
+      console.error('  A stale claim is not an abandoned claim. Investigate; never steal.');
+    }
+  }
+  process.exit(res.exitCode);
+}
+
+switch (cmd) {
+  case 'path': {
+    const id = identity();
+    out({ result: 'OK', ...id, claim: claimFor(id) }, id.path);
+    break;
+  }
+
+  case 'claim': {
+    const id = identity();
+    const res = acquire(id);
+    if (res.result === 'BLOCKED' || res.result === 'BLOCKED_STALE_UNVERIFIED') reportBlocked(id, res);
+    if (res.exitCode !== 0) die(res.exitCode, res.result, res.error || res.result);
+    out({ result: res.result, handoff: id.path, sessionId: res.sessionId, locks: res.locks },
+      res.result + '  ' + id.path + '  lockId=' + res.locks.map((l) => l.lockId).join(','));
+    break;
+  }
+
+  case 'write': {
+    const id = identity();
+    let body;
+    const src = opt('file', '-');
+    try { body = fs.readFileSync(src === '-' ? 0 : src, 'utf8'); }
+    catch (e) { die(2, 'INVALID', 'could not read handoff content: ' + e.message); }
+    if (!body.trim()) die(2, 'INVALID', 'refusing to file an empty handoff');
+
+    const res = acquire(id);
+    if (res.result === 'BLOCKED' || res.result === 'BLOCKED_STALE_UNVERIFIED') reportBlocked(id, res);
+    if (res.exitCode !== 0) die(res.exitCode, res.result, res.error || res.result);
+    const lockIds = res.locks.map((l) => l.lockId);
+
+    // From here the exact file is owned, so an existence check is a decision
+    // rather than a race. A handoff is historical evidence: replacing one is a
+    // deliberate act, and a correction is normally a new record.
+    let wrote = null;
+    let problem = null;
+    try {
+      fs.mkdirSync(path.dirname(id.absolute), { recursive: true });
+      if (fs.existsSync(id.absolute) && !has('replace')) {
+        problem = { code: 5, result: 'EXISTS', message: id.path + ' already exists; a correction is normally a new handoff, or pass --replace' };
+      } else {
+        const tmp = id.absolute + '.' + process.pid + '.tmp';
+        fs.writeFileSync(tmp, body);
+        fs.renameSync(tmp, id.absolute); // atomic: no reader ever sees a partial handoff
+        wrote = id.path;
+      }
+    } catch (e) {
+      problem = { code: 3, result: 'INTERNAL_ERROR', message: 'could not write the handoff: ' + e.message };
+    }
+
+    // Shared metadata is a separate, much narrower critical section: the record
+    // is read, appended to and rewritten inside the coordination mutex, so two
+    // sessions recording their own handoffs cannot lose each other's entry.
+    let registered = null;
+    if (wrote && !has('no-register')) {
+      const upd = L.updateWorkOrder(id.workOrder, (rec) => {
+        rec.results = rec.results || {};
+        rec.results.handoffs = [...new Set([...(rec.results.handoffs || []), id.path])];
+        return rec;
+      }, 'handoff-' + process.pid);
+      registered = upd.ok ? { workOrder: id.workOrder, handoffs: upd.record.results.handoffs }
+        : { workOrder: id.workOrder, failed: upd.result + ': ' + upd.message };
+    }
+
+    L.releaseClaim(id.sessionId, lockIds); // only this claim; the session keeps the rest
+
+    if (problem) die(problem.code, problem.result, problem.message);
+    out({ result: 'WRITTEN', handoff: wrote, bytes: body.length, released: lockIds, registered },
+      'WRITTEN  ' + wrote + '  (' + body.length + ' bytes)' +
+      (registered && registered.failed ? '\n  NOT recorded on ' + id.workOrder + ': ' + registered.failed
+        : registered ? '\n  recorded on ' + id.workOrder : '') +
+      '\n  released ' + lockIds.join(', ') + '; the rest of this session\'s ownership is untouched');
+    break;
+  }
+
+  default:
+    usage(cmd ? 2 : 2);
+}

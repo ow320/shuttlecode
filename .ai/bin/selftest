@@ -208,6 +208,10 @@ function freshRoot() {
   return d;
 }
 const lockFiles = (root) => fs.readdirSync(path.join(root, 'locks')).filter((f) => f.endsWith('.json'));
+// A claim names a work order and the register is checked, so a handoff case
+// needs its work orders on file before it can claim their handoffs.
+const wo = (root, ...ids) => ids.forEach((id) => fs.writeFileSync(path.join(root, 'work-orders', id + '.json'),
+  JSON.stringify({ id, title: 'fixture', status: 'ACTIVE', createdAt: iso(10), updatedAt: iso(10) })));
 const req = (sessionId, claims, extra) => ({
   sessionId, agent: 'selftest', role: 'engineer', workOrder: 'WO-9999',
   task: 'fixture claim', claims, ...(extra || {}),
@@ -219,6 +223,14 @@ const BOOKING = [{ repo: 'forged-coach', mode: 'WRITE', paths: ['src/booking/**'
 function spawn(cmd, root, args) {
   const r = require('child_process').spawnSync(process.execPath, [path.join(__dirname, cmd), ...args], {
     encoding: 'utf8', env: { ...process.env, AI_DIR: root, AI_WORKSPACE_ROOT: L.ROOT, AI_STALE_MINUTES: '20' },
+  });
+  return { stdout: r.stdout || '', stderr: r.stderr || '', status: r.status };
+}
+
+// spawn with content on stdin, for the tools that read a document.
+function spawn2(cmd, root, args, input) {
+  const r = require('child_process').spawnSync(process.execPath, [path.join(__dirname, cmd), ...args], {
+    encoding: 'utf8', input, env: { ...process.env, AI_DIR: root, AI_WORKSPACE_ROOT: L.ROOT, AI_STALE_MINUTES: '20' },
   });
   return { stdout: r.stdout || '', stderr: r.stderr || '', status: r.status };
 }
@@ -643,6 +655,212 @@ const claimCases = [
       return {
         pass: a.result === 'ACQUIRED' && b.result === 'BLOCKED' && kind === 'EXCLUSIVE_RESOURCE' && c.result === 'ACQUIRED',
         detail: 'firestore-emulator:8080 vs firebase-emulator:8080 -> ' + b.result + ' (' + kind + '); port 9099 -> ' + c.result,
+      };
+    },
+  },
+  {
+    id: 'AJ', name: 'Two sessions filing handoffs for DIFFERENT work orders both acquire',
+    run(root) {
+      wo(root, 'WO-9990', 'WO-9991');
+      const a = spawn('handoff', root, ['claim', '--work-order', 'WO-9990', '--session', S1, '--json']);
+      const b = spawn('handoff', root, ['claim', '--work-order', 'WO-9991', '--session', S2, '--json']);
+      const ja = JSON.parse(a.stdout), jb = JSON.parse(b.stdout);
+      return {
+        pass: a.status === 0 && b.status === 0 && ja.handoff !== jb.handoff && lockFiles(root).length === 2,
+        detail: ja.handoff + ' -> ' + ja.result + ' | ' + jb.handoff + ' -> ' + jb.result +
+          '  (each owns its own file; ' + lockFiles(root).length + ' locks)',
+      };
+    },
+  },
+  {
+    id: 'AK', name: 'Same work order, different sessions: two handoffs, no serialisation',
+    run(root) {
+      wo(root, 'WO-9990', 'WO-9991');
+      // A work order can be handed off more than once -- a second session
+      // resumes it, or a run has a second attempt. Those are different records
+      // of different work, so they are different resources.
+      const a = spawn('handoff', root, ['claim', '--work-order', 'WO-9990', '--session', S1, '--json']);
+      const b = spawn('handoff', root, ['claim', '--work-order', 'WO-9990', '--session', S2, '--json']);
+      const c = spawn('handoff', root, ['claim', '--work-order', 'WO-9990', '--session', S1, '--attempt', '2', '--json']);
+      const ok = [a, b, c].every((r) => r.status === 0);
+      return {
+        pass: ok && new Set([a, b, c].map((r) => JSON.parse(r.stdout).handoff)).size === 3,
+        detail: [a, b, c].map((r) => JSON.parse(r.stdout).handoff.replace('.ai/handoffs/', '')).join(' + ') +
+          ' -> ' + (ok ? 'all acquired' : 'one was blocked'),
+      };
+    },
+  },
+    {
+    id: 'AL', name: 'The SAME handoff file is still exclusive, however it is asked for',
+    run(root) {
+      wo(root, 'WO-9990');
+      const held = spawn('handoff', root, ['claim', '--work-order', 'WO-9990', '--session', S1, '--json']);
+      const target = JSON.parse(held.stdout).handoff;
+      // Another session going after that exact file -- by hand, the way an agent
+      // writing a handoff without the tool would -- is refused. The identity
+      // model alone would not prove this: two sessions can never DERIVE the same
+      // name, so the guarantee has to be shown at the resource.
+      const direct = spawn('claim', root, ['--session', S2, '--work-order', 'WO-9990',
+        '--repo', '.', '--paths', target, '--mode', 'WRITE', '--json']);
+      // A whole-directory claim is refused for the same reason: it contains it.
+      const wide = spawn('claim', root, ['--session', S2, '--work-order', 'WO-9990',
+        '--repo', '.', '--paths', '.ai/handoffs/**', '--mode', 'WRITE', '--json']);
+      // The owner asking again is idempotent, not a second lock.
+      const again = spawn('handoff', root, ['claim', '--work-order', 'WO-9990', '--session', S1, '--json']);
+      return {
+        pass: held.status === 0 && direct.status === 10 && wide.status === 10 &&
+          again.status === 0 && JSON.parse(again.stdout).result === 'ALREADY_OWNED' && lockFiles(root).length === 1,
+        detail: target.replace('.ai/handoffs/', '') + ' held by S1; S2 asking for that exact file exits ' +
+          direct.status + ', asking for the whole directory exits ' + wide.status +
+          ', the owner re-asking is ' + JSON.parse(again.stdout).result + ' with ' + lockFiles(root).length + ' lock',
+      };
+    },
+  },
+  {
+    id: 'AM', name: 'Filing a handoff does not block unrelated .ai work',
+    run(root) {
+      wo(root, 'WO-9990', 'WO-9991');
+      const held = spawn('handoff', root, ['claim', '--work-order', 'WO-9990', '--session', S1, '--json']);
+      // an unrelated session's own handoff, an unrelated repo claim, and a
+      // heartbeat from the session whose handoff is in flight
+      const other = spawn('handoff', root, ['claim', '--work-order', 'WO-9991', '--session', S2, '--json']);
+      const repo = L.acquireClaim(req(S2, BOOKING));
+      const beat = spawn('heartbeat', root, [S1, '--json']);
+      return {
+        pass: held.status === 0 && other.status === 0 && repo.result === 'ACQUIRED' && beat.status === 0,
+        detail: 'handoff held; unrelated handoff ' + JSON.parse(other.stdout).result +
+          ', unrelated repo claim ' + repo.result + ', heartbeat exits ' + beat.status,
+      };
+    },
+  },
+  {
+    id: 'AN', name: 'Concurrent updates to ONE work-order record do not lose each other',
+    run(root) {
+      // Eight real processes append a different scope entry to the same record
+      // at the same time. Read-modify-write outside the mutex loses all but the
+      // last: each reads the same record and writes its own copy back.
+      const N = 8;
+      const wo = JSON.stringify(path.join(__dirname, 'workorder'));
+      const driver =
+        'const {execFile}=require("child_process");let done=0;' +
+        'for(let i=0;i<' + N + ';i++){execFile(process.execPath,[' + wo +
+        ',"set","WO-9999","--scope","repo"+i+":p"+i],{env:process.env},()=>{if(++done===' + N + ')process.exit(0);});}';
+      require('child_process').spawnSync(process.execPath, ['-e', driver], {
+        encoding: 'utf8', env: { ...process.env, AI_DIR: root, AI_WORKSPACE_ROOT: L.ROOT },
+      });
+      const rec = JSON.parse(fs.readFileSync(path.join(root, 'work-orders', 'WO-9999.json'), 'utf8'));
+      const kept = (rec.scope || []).length;
+      return {
+        pass: kept === N,
+        detail: N + ' concurrent updates -> ' + kept + ' of ' + N + ' survived' +
+          (kept === N ? '' : '  LOST UPDATES: ' + (rec.scope || []).join(',')),
+      };
+    },
+  },
+  {
+    id: 'AO', name: 'FALSIFICATION: the old claim shape over-blocks, and this suite sees it',
+    run(root) {
+      // A control has to be able to fail. Run the REAL claim through the rule
+      // this work order replaced (AI_PATH_OVERLAP=legacy) and through the old
+      // caller shape, and watch the unnecessary block appear.
+      wo(root, 'WO-9990', 'WO-9991');
+      const legacy = (sid, paths) => require('child_process').spawnSync(process.execPath,
+        [path.join(__dirname, 'claim'), '--session', sid, '--work-order', 'WO-9999',
+          '--repo', '.', '--paths', paths, '--mode', 'WRITE', '--json'],
+        { encoding: 'utf8', env: { ...process.env, AI_DIR: root, AI_WORKSPACE_ROOT: L.ROOT, AI_PATH_OVERLAP: 'legacy' } }).status;
+      // OLD caller shape (a pattern per work order) under the OLD engine.
+      const oldA = legacy(S1, '.ai/handoffs/WO-9990-*');
+      const oldB = legacy(S2, '.ai/handoffs/WO-9991-*');
+      // The same two logical handoffs, current shape and current engine.
+      const rootB = freshRoot();
+      wo(rootB, 'WO-9990', 'WO-9991');
+      const newA = spawn('handoff', rootB, ['claim', '--work-order', 'WO-9990', '--session', S1, '--json']).status;
+      const newB = spawn('handoff', rootB, ['claim', '--work-order', 'WO-9991', '--session', S2, '--json']).status;
+      fs.rmSync(rootB, { recursive: true, force: true });
+      L.setAiDir(root);
+      return {
+        pass: oldA === 0 && oldB === 10 && newA === 0 && newB === 0,
+        detail: 'old shape + old rule: the second, unrelated handoff exits ' + oldB + ' BLOCKED | ' +
+          'current shape + current rule: ' + newA + ' and ' + newB +
+          '. The control fails against the old behaviour, so the case means something.',
+      };
+    },
+  },
+  {
+    id: 'AP', name: 'A handoff is written whole, recorded once, and clobbers nothing',
+    run(root) {
+      wo(root, 'WO-9990');
+      const body = '# handoff\n' + 'x'.repeat(4000) + '\n';
+      const w = spawn2('handoff', root, ['write', '--work-order', 'WO-9990', '--session', S1, '--json'], body);
+      const file = path.join(root, 'handoffs', 'WO-9990-' + S1 + '.md');
+      const onDisk = fs.readFileSync(file, 'utf8');
+      const rec = JSON.parse(fs.readFileSync(path.join(root, 'work-orders', 'WO-9990.json'), 'utf8'));
+      // The claim is handed back once the file exists, and no temp file survives.
+      const stray = fs.readdirSync(path.join(root, 'handoffs')).filter((f) => f.includes('.tmp'));
+      // A second write refuses rather than overwriting historical evidence.
+      const again = spawn2('handoff', root, ['write', '--work-order', 'WO-9990', '--session', S1, '--json'], 'different\n');
+      return {
+        pass: w.status === 0 && onDisk === body && lockFiles(root).length === 0 && stray.length === 0 &&
+          JSON.stringify(rec.results.handoffs) === JSON.stringify(['.ai/handoffs/WO-9990-' + S1 + '.md']) &&
+          again.status === 5 && fs.readFileSync(file, 'utf8') === body,
+        detail: 'written whole (' + onDisk.length + ' bytes), recorded once on WO-9990, ' +
+          lockFiles(root).length + ' locks left, ' + stray.length + ' temp files left; ' +
+          'a second write exits ' + again.status + ' EXISTS and the file is unchanged',
+      };
+    },
+  },
+  {
+    id: 'AQ', name: 'Where the engine says independent, no path can match both patterns',
+    run() {
+      // The soundness claim behind the narrower rule: two patterns whose literal
+      // heads diverge cannot both match any string. Check it against an actual
+      // matcher, not against the rule that produced the answer.
+      const PATTERNS = [
+        '.ai/handoffs/WO-0010-*', '.ai/handoffs/WO-0011-*', '.ai/handoffs/**',
+        '.ai/handoffs/WO-0010-s-a.md', '.ai/handoffs/WO-0010-s-b.md', '.ai/work-orders/WO-0010.json',
+        'src/**', 'src/booking/**', 'src/*.ts', 'srcgen/**', 'app/foo', 'app/foobar.ts', 'app/foo*',
+        'company/state/handoffs/WO-1/qa-*.json', 'company/state/handoffs/WO-1/engineering-*.json',
+        'company/state/handoffs/**/ux-*.json', '**', 'a/b/c/d.txt',
+      ];
+      const re = (g) => new RegExp('^' + L.normGlob(g).split('**').map(
+        (seg) => seg.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]'),
+      ).join('.*') + '$');
+      const covers = (g, p) => (/[*?[]/.test(L.normGlob(g))
+        ? re(g).test(p)
+        : p === L.normGlob(g) || p.startsWith(L.normGlob(g) + '/'));
+      // A universe built out of the patterns themselves, so a real overlap has
+      // somewhere to show up.
+      const universe = new Set();
+      const FILLS = ['x', 'x/y', 's-a.md', 's-b.md', 'qa-1.json', 'engineering-1.json', 'ux-1.json', 'foo', 'foobar.ts', 'a.ts'];
+      for (const g of PATTERNS) {
+        const base = L.normGlob(g);
+        for (const fill of FILLS) {
+          const filled = base.split('**').join(fill).split('*').join(fill);
+          universe.add(filled);
+          universe.add(filled + '/' + fill);
+        }
+        const head = L.literalHead(g).head;
+        if (head) { universe.add(head); universe.add(head + 'z'); universe.add(head + '/z'); }
+      }
+      const paths = [...universe].filter((u) => u && !/[*?]/.test(u));
+      const unsound = [];
+      let independent = 0;
+      for (const a of PATTERNS) {
+        for (const b of PATTERNS) {
+          if (L.pathsOverlap([a], [b])) continue;
+          independent++;
+          const witness = paths.find((p) => covers(a, p) && covers(b, p));
+          if (witness) unsound.push(a + ' vs ' + b + ' both match ' + witness);
+        }
+      }
+      // ... and the pair that must never be called independent.
+      const catastrophic = !L.pathsOverlap(['src/**'], ['src/booking/**']);
+      return {
+        pass: unsound.length === 0 && !catastrophic,
+        detail: independent + ' pattern pairs called independent, checked against ' + paths.length +
+          ' candidate paths, ' + unsound.length + ' of them wrong' +
+          (unsound.length ? ': ' + unsound.slice(0, 3).join('; ') : '') +
+          '; src/** vs src/booking/** still conflicts: ' + !catastrophic,
       };
     },
   },

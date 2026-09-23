@@ -65,15 +65,59 @@ function liveness(session) {
 }
 
 // ---- path overlap -------------------------------------------------------
-// Deliberately CONSERVATIVE: compares the static prefix before the first
-// wildcard, at directory boundaries. It can report an overlap that a full
-// glob match would not (e.g. 'src/*.ts' vs 'src/booking/**'). It must never
-// miss a real overlap. Over-blocking is a delay; under-blocking is data loss.
+// Deliberately CONSERVATIVE. It may report an overlap that a full glob match
+// would not (e.g. 'src/*.ts' vs 'src/booking/**'); it must never miss a real
+// one. Over-blocking is a delay; under-blocking is data loss.
+//
+// The comparison rests on one fact that holds under ANY glob dialect: every
+// path a glob can match begins with the literal text before its first wildcard.
+// Call that the glob's HEAD. If two heads diverge at some character, then no
+// string begins with both, so no path can be matched by both globs -- they are
+// disjoint, and that is a proof rather than a guess about matching rules.
+//
+// This used to truncate the head back to the last directory separator, so
+// 'a/b/WO-0010-*' was compared as 'a/b'. That discarded the filename fragment
+// and made every glob in one directory conflict with every other -- one session
+// filing .ai/handoffs/WO-0010-*.md blocked an unrelated session filing
+// .ai/handoffs/WO-0011-*.md. Keeping the whole head removes that false
+// conflict without weakening any true one: heads only ever grow, so a pair the
+// old rule called disjoint stays disjoint.
 function normGlob(g) {
   return String(g).replace(/^\.\//, '').replace(/^\/+/, '').replace(/\/+$/, '');
 }
 
-function staticPrefix(glob) {
+/**
+ * { head, exact } -- the literal prefix, and whether the pattern is a plain
+ * path with no wildcard at all. The distinction matters: a literal path claims
+ * that file and, if it is a directory, its subtree, so another pattern must
+ * continue at a '/' to be inside it. 'app/foo' does not cover 'app/foobar.ts'.
+ */
+function literalHead(glob) {
+  const g = normGlob(glob);
+  const i = g.search(/[*?[]/);
+  return i === -1 ? { head: g, exact: true } : { head: g.slice(0, i), exact: false };
+}
+
+function headsOverlap(a, b) {
+  // A pattern whose first character is a wildcard can reach anywhere.
+  if (a.head === '' || b.head === '') return true;
+  const short = a.head.length <= b.head.length ? a : b;
+  const long = short === a ? b : a;
+  if (!long.head.startsWith(short.head)) return false; // diverge -> disjoint
+  if (short.exact && long.head.length > short.head.length) {
+    // The shorter side is a literal path: the longer one is only inside it if
+    // it continues at a directory boundary.
+    return long.head.startsWith(short.head + '/');
+  }
+  return true;
+}
+
+// The rule this replaced, kept verbatim and reachable only through
+// AI_PATH_OVERLAP=legacy. It is a FALSIFICATION AFFORDANCE: a test that claims
+// to detect the handoff over-block has to be shown failing against the
+// behaviour it fixes, and re-implementing the old rule inside the test would
+// only prove the test agrees with itself. Nothing in normal operation sets it.
+function legacyStaticPrefix(glob) {
   const g = normGlob(glob);
   const i = g.search(/[*?[]/);
   if (i === -1) return g;
@@ -81,17 +125,22 @@ function staticPrefix(glob) {
   const j = head.lastIndexOf('/');
   return j === -1 ? '' : head.slice(0, j);
 }
-
-function prefixOverlap(a, b) {
+function legacyPrefixOverlap(a, b) {
   if (a === '' || b === '') return true;
   if (a === b) return true;
   return a.startsWith(b + '/') || b.startsWith(a + '/');
 }
 
+function overlaps(a, b) {
+  return process.env.AI_PATH_OVERLAP === 'legacy'
+    ? legacyPrefixOverlap(legacyStaticPrefix(a), legacyStaticPrefix(b))
+    : headsOverlap(literalHead(a), literalHead(b));
+}
+
 function pathsOverlap(globsA, globsB) {
   for (const a of globsA || []) {
     for (const b of globsB || []) {
-      if (prefixOverlap(staticPrefix(a), staticPrefix(b))) return { a, b };
+      if (overlaps(a, b)) return { a, b };
     }
   }
   return null;
@@ -539,13 +588,86 @@ function releaseClaim(sessionId, lockIds) {
   return removed;
 }
 
+// ---- handoff identity ---------------------------------------------------
+// A handoff is a distinct resource, not a share of a directory. Its filename is
+// derived from the work order and the session that produced it, both of which
+// are known long before the work finishes -- so the writer can claim the exact
+// file it will create instead of reserving a pattern and hoping.
+//
+// The old shape, `.ai/handoffs/WO-0010-*`, reserved a pattern, and under the
+// previous path-overlap rule that pattern was compared as the whole directory:
+// one session filing its handoff blocked every other session filing theirs.
+const HANDOFF_DIR = '.ai/handoffs';
+const HANDOFF_TOKEN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+/**
+ * The deterministic identity of one handoff. Throws on anything that would
+ * escape the directory or collide by normalisation -- a handoff path is a
+ * resource name, and a resource name that can be spelled two ways is not one.
+ */
+function handoffIdentity({ workOrder, sessionId, attempt = null }) {
+  for (const [what, v] of [['work order', workOrder], ['session id', sessionId]]) {
+    if (!v || !HANDOFF_TOKEN.test(String(v))) {
+      throw new Error('handoff ' + what + ' must match ' + HANDOFF_TOKEN + ', got "' + v + '"');
+    }
+  }
+  if (attempt !== null && attempt !== undefined && !/^[0-9]+$/.test(String(attempt))) {
+    throw new Error('handoff attempt must be a non-negative integer, got "' + attempt + '"');
+  }
+  const name = workOrder + '-' + sessionId + (attempt === null || attempt === undefined ? '' : '-' + attempt) + '.md';
+  return {
+    workOrder, sessionId,
+    attempt: attempt === null || attempt === undefined ? null : Number(attempt),
+    name,
+    repo: '.',
+    path: HANDOFF_DIR + '/' + name,
+    // The claim path is the name the conflict engine reasons about, relative to
+    // the workspace repo. The file itself lives under AI_DIR, which a test
+    // fixture relocates.
+    absolute: path.join(AI_DIR, 'handoffs', name),
+  };
+}
+
+/**
+ * Read-modify-write one work-order record inside the coordination mutex, so two
+ * sessions recording their own results cannot lose each other's update. The
+ * critical section is one file read and one atomic rename -- milliseconds --
+ * which is why the register uses the mutex rather than a claim: a claim on a
+ * record would be held for the length of a session, and every other session
+ * wanting to touch a different field of it would wait that long.
+ *
+ * `mutate` receives the record and returns it (or a replacement). It must not
+ * exit the process: that would skip the release below and strand the mutex.
+ */
+function updateWorkOrder(id, mutate, ownerTag) {
+  const file = path.join(AI_DIR, 'work-orders', id + '.json');
+  const mutex = acquireMutex(ownerTag || ('workorder-' + process.pid));
+  if (!mutex.held) return { ok: false, code: 12, result: 'MUTEX_BUSY', message: 'coordination mutex unavailable: ' + mutex.reason };
+  try {
+    let record;
+    try { record = JSON.parse(fs.readFileSync(file, 'utf8')); }
+    catch { return { ok: false, code: 4, result: 'NOT_FOUND', message: 'no work order ' + id }; }
+    let next;
+    try { next = mutate(record) || record; }
+    catch (e) { return { ok: false, code: 2, result: 'INVALID', message: e.message }; }
+    next.updatedAt = new Date().toISOString();
+    atomicWriteJson(file, next);
+    return { ok: true, record: next };
+  } catch (e) {
+    return { ok: false, code: 3, result: 'INTERNAL_ERROR', message: String((e && e.stack) || e) };
+  } finally {
+    releaseMutex(mutex);
+  }
+}
+
 module.exports = {
   get AI_DIR() { return AI_DIR; }, setAiDir, ROOT, STALE_MINUTES, MUTATING, MODES, TERMINAL_SESSION_STATUS,
   MUTEX_TIMEOUT_MS, MUTEX_STALE_SECONDS,
   atomicWriteJson, acquireMutex, releaseMutex, tryRecoverMutex, mutexDir, processAlive, sleepSync,
   acquireClaim, releaseClaim, lockIdFor, sameClaim,
   readJsonDir, loadState, ageMinutes, liveness,
-  staticPrefix, prefixOverlap, pathsOverlap, modeConflict, conflictBetween, evaluateClaim, scopeOf,
+  normGlob, literalHead, headsOverlap, overlaps, pathsOverlap, modeConflict, conflictBetween, evaluateClaim, scopeOf,
   portOf, exclusiveOverlap,
+  HANDOFF_DIR, handoffIdentity, updateWorkOrder,
   discoverRepos, claudePids, git,
 };

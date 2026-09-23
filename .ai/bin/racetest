@@ -13,6 +13,9 @@
 //   .ai/bin/racetest --sabotage          FALSIFICATION CONTROL: swap in a
 //                                        deliberately non-atomic acquirer and
 //                                        prove the harness reports failure
+//   .ai/bin/racetest --legacy-overlap    FALSIFICATION CONTROL: run the real
+//                                        acquirer through the path-overlap rule
+//                                        WO-0016 replaced; scenario L must fail
 //   .ai/bin/racetest --json
 //
 // Nothing here touches live coordination state or any application repository.
@@ -107,6 +110,35 @@ const SCENARIOS = [
     ],
   },
   {
+    key: 'handoff-same', races: 120,
+    name: 'J. Two sessions racing for the SAME handoff file',
+    expect: 'one',
+    contenders: [
+      { claims: [{ repo: '.', mode: 'WRITE', paths: ['.ai/handoffs/WO-9999-shared.md'] }] },
+      { claims: [{ repo: '.', mode: 'WRITE', paths: ['.ai/handoffs/WO-9999-shared.md'] }] },
+    ],
+  },
+  {
+    key: 'handoff-different', races: 120,
+    name: 'K. Two sessions racing to file DIFFERENT handoffs',
+    expect: 'all',
+    contenders: [
+      { claims: [{ repo: '.', mode: 'WRITE', paths: ['.ai/handoffs/WO-9990-s-20260923-0101-0001.md'] }] },
+      { claims: [{ repo: '.', mode: 'WRITE', paths: ['.ai/handoffs/WO-9991-s-20260923-0101-0002.md'] }] },
+    ],
+  },
+  {
+    key: 'handoff-broad-shape', races: 40,
+    name: 'L. The superseded per-work-order pattern, on two different work orders',
+    expect: 'all',
+    // Kept because --legacy-overlap must have something to break: under the rule
+    // this replaced, these two serialise, and the harness has to say so.
+    contenders: [
+      { claims: [{ repo: '.', mode: 'WRITE', paths: ['.ai/handoffs/WO-9990-*'] }] },
+      { claims: [{ repo: '.', mode: 'WRITE', paths: ['.ai/handoffs/WO-9991-*'] }] },
+    ],
+  },
+  {
     key: 'worktree-migration',
     name: 'I. Repository-scoped MIGRATION against a write in a linked worktree',
     expect: 'one',
@@ -189,6 +221,13 @@ if (has('worker')) {
 const headlineRaces = Number(opt('races', 500));
 const otherRaces = Number(opt('scenario-races', Math.max(20, Math.round(headlineRaces / 20))));
 const sabotage = has('sabotage');
+// Second falsification control: run the real acquirer through the path-overlap
+// rule WO-0016 replaced. Scenario L must then fail -- two unrelated handoffs
+// serialising is exactly the defect, and a harness that cannot see it is not
+// evidence of anything.
+const legacyOverlap = has('legacy-overlap');
+if (legacyOverlap) process.env.AI_PATH_OVERLAP = 'legacy';
+const control = sabotage || legacyOverlap;
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-racetest-'));
 const maxContenders = Math.max(...SCENARIOS.map((s) => s.contenders.length));
 
@@ -225,7 +264,7 @@ const results = [];
 let hardFail = false;
 
 for (const sc of SCENARIOS) {
-  const n = sc.headline ? headlineRaces : otherRaces;
+  const n = sc.races || (sc.headline ? headlineRaces : otherRaces);
   const tally = { races: n, winners: {}, doubleWinners: 0, zeroWinners: 0, partialOwnership: 0, errors: [] };
   for (let race = 0; race < n; race++) {
     const key = sc.key + '-' + race;
@@ -276,9 +315,11 @@ for (const w of workers) w.kill();
 fs.rmSync(dir, { recursive: true, force: true });
 
 if (has('json')) {
-  console.log(JSON.stringify({ sabotage, results: results.map((r) => ({ key: r.key, expect: r.expect, ok: r.ok, ...r.tally })) }, null, 2));
+  console.log(JSON.stringify({ sabotage, legacyOverlap, results: results.map((r) => ({ key: r.key, expect: r.expect, ok: r.ok, ...r.tally })) }, null, 2));
 } else {
-  console.log('MULTI-PROCESS RACE TEST' + (sabotage ? '   [SABOTAGE CONTROL: non-atomic acquirer]' : ''));
+  console.log('MULTI-PROCESS RACE TEST' +
+    (sabotage ? '   [SABOTAGE CONTROL: non-atomic acquirer]' : '') +
+    (legacyOverlap ? '   [CONTROL: superseded path-overlap rule]' : ''));
   console.log('');
   for (const r of results) {
     const dist = Object.entries(r.tally.winners).sort().map(([k, v]) => k + ' winner(s) x' + v).join(', ');
@@ -292,11 +333,12 @@ if (has('json')) {
   const total = results.reduce((a, r) => a + r.tally.races, 0);
   console.log('');
   console.log(total + ' races across ' + results.length + ' scenarios -- ' + (hardFail ? 'FAILURES PRESENT' : 'all behaved'));
-  if (sabotage) {
+  if (control) {
+    const what = sabotage ? 'sabotage control' : 'superseded-rule control';
     console.log('');
     console.log(hardFail
-      ? 'Expected: the sabotage control FAILED, so this harness can detect a broken acquirer.'
-      : 'UNEXPECTED: the sabotage control passed. The harness is not proving anything -- fix it.');
+      ? 'Expected: the ' + what + ' FAILED, so this harness can detect the behaviour it rules out.'
+      : 'UNEXPECTED: the ' + what + ' passed. The harness is not proving anything -- fix it.');
   }
 }
-process.exit(sabotage ? (hardFail ? 0 : 1) : (hardFail ? 1 : 0));
+process.exit(control ? (hardFail ? 0 : 1) : (hardFail ? 1 : 0));

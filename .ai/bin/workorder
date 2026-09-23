@@ -8,6 +8,7 @@
 //   workorder show WO-0008
 //   workorder list [--status ACTIVE]
 //   workorder set WO-0008 --status BLOCKED --waiting-json - [--owner s-...] [--clear-waiting]
+//                         [--handoff .ai/handoffs/WO-0008-s-....md]
 //
 // Why this exists rather than an agent writing the JSON by hand: allocating
 // "the next free number" is read-decide-write, and two dispatchers doing it at
@@ -16,6 +17,9 @@
 // number. `new --external` is idempotent under that same mutex: a unit of work
 // the caller already registered returns its existing record instead of taking a
 // second number, which is what stops a retry from forking the register.
+//
+// `set` runs its read-modify-write inside that same mutex, so two sessions
+// updating different fields of one record cannot lose each other's update.
 //
 // A work-order record is NOT ownership. It says what the work is; only
 // .ai/bin/claim says who may write.
@@ -184,29 +188,39 @@ switch (cmd) {
 
   case 'set': {
     if (!arg) die(2, 'INVALID', 'set needs a work order id');
-    const w = read(arg);
-    if (!w) die(4, 'NOT_FOUND', 'no work order ' + arg);
-    if (opt('status')) {
-      if (!STATUSES.includes(opt('status'))) die(2, 'INVALID', 'unknown status ' + opt('status'));
-      w.status = opt('status');
-    }
-    if (opt('owner') !== null) w.owner = opt('owner') === 'none' ? null : opt('owner');
-    if (opt('title')) w.title = opt('title');
-    if (list('depends').length) w.dependencies = [...new Set([...(w.dependencies || []), ...list('depends')])];
-    if (list('scope').length) w.scope = [...new Set([...(w.scope || []), ...list('scope')])];
-    if (list('repos').length) w.repos = [...new Set([...(w.repos || []), ...list('repos')])];
-    if (has('clear-waiting')) delete w.waiting;
+    // Everything that can be rejected is rejected BEFORE the record is opened:
+    // the critical section below must not exit the process.
+    if (opt('status') && !STATUSES.includes(opt('status'))) die(2, 'INVALID', 'unknown status ' + opt('status'));
+    let waiting;
     const waitingSrc = opt('waiting-json');
     if (waitingSrc) {
       let raw;
       try { raw = fs.readFileSync(waitingSrc === '-' ? 0 : waitingSrc, 'utf8'); } catch (e) { die(2, 'INVALID', 'could not read --waiting-json: ' + e.message); }
-      try { w.waiting = JSON.parse(raw); } catch (e) { die(2, 'INVALID', '--waiting-json is not valid JSON: ' + e.message); }
-      if (!w.waiting || typeof w.waiting !== 'object') die(2, 'INVALID', '--waiting-json must be an object');
-      if (!w.waiting.since) w.waiting.since = new Date().toISOString();
+      try { waiting = JSON.parse(raw); } catch (e) { die(2, 'INVALID', '--waiting-json is not valid JSON: ' + e.message); }
+      if (!waiting || typeof waiting !== 'object') die(2, 'INVALID', '--waiting-json must be an object');
+      if (!waiting.since) waiting.since = new Date().toISOString();
     }
-    w.updatedAt = new Date().toISOString();
-    L.atomicWriteJson(fileFor(w.id), w);
-    out({ result: 'UPDATED', workOrder: w.id, record: w }, 'UPDATED  ' + w.id + '  [' + w.status + ']');
+    // The record is re-read inside the coordination mutex and written from what
+    // was read there. Read-modify-write outside it loses the other session's
+    // field: both read the same record, both write, and the first update is gone.
+    const upd = L.updateWorkOrder(arg, (w) => {
+      if (opt('status')) w.status = opt('status');
+      if (opt('owner') !== null) w.owner = opt('owner') === 'none' ? null : opt('owner');
+      if (opt('title')) w.title = opt('title');
+      if (list('depends').length) w.dependencies = [...new Set([...(w.dependencies || []), ...list('depends')])];
+      if (list('scope').length) w.scope = [...new Set([...(w.scope || []), ...list('scope')])];
+      if (list('repos').length) w.repos = [...new Set([...(w.repos || []), ...list('repos')])];
+      if (list('handoff').length) {
+        w.results = w.results || {};
+        w.results.handoffs = [...new Set([...(w.results.handoffs || []), ...list('handoff')])];
+      }
+      if (has('clear-waiting')) delete w.waiting;
+      if (waiting) w.waiting = waiting;
+      return w;
+    }, 'workorder-' + process.pid);
+    if (!upd.ok) die(upd.code, upd.result, upd.message);
+    out({ result: 'UPDATED', workOrder: upd.record.id, record: upd.record },
+      'UPDATED  ' + upd.record.id + '  [' + upd.record.status + ']');
     break;
   }
 

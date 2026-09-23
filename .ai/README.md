@@ -73,8 +73,40 @@ find inside it. If a file there changed unexpectedly, find out whose it is first
 ```
 
 Before that: verify no foreign work got staged, run the scoped tests, commit only
-files you own, write `.ai/handoffs/<WO>-<sessionId>.md` from
-`templates/handoff.template.md`, and record the commits on the work order.
+files you own, file your handoff, and record the commits on the work order.
+
+### Handoffs are a resource each, not a shared directory
+
+A handoff's name is derived from the work order and the session, both known
+from the start, so the writer can claim the exact file it is going to create:
+
+```bash
+.ai/bin/handoff path  --work-order WO-0016 --session <id>   # .ai/handoffs/WO-0016-<id>.md
+.ai/bin/handoff write --work-order WO-0016 --session <id> --file handoff.md
+```
+
+`write` is the whole lifecycle: claim that one file, write it through a temp
+file and a rename so no reader sees half of it, record it on the work order,
+and hand the claim straight back. Everything else the session owns is
+untouched. A second write of the same handoff is refused (exit `5`) rather than
+overwriting evidence — a correction is a new record, `--attempt N` if it belongs
+to the same work and session. Content comes from `--file`, or on stdin, and
+`templates/handoff.template.md` is the shape.
+
+**Do not claim `.ai/handoffs/WO-XXXX-*`, and never the directory.** A pattern
+reserves other sessions' handoffs along with yours. Two sessions filing
+different handoffs must not wait for each other; two aiming at the same file
+still must, and do, because they claim the same path. A work order can have
+more than one handoff — a second session resumed it, or a run had a second
+attempt — and those are different records of different work, so they do not
+contend either.
+
+The work-order record itself *is* shared. `handoff write` and `workorder set`
+update it inside the coordination mutex: the record is re-read and rewritten in
+one critical section a few milliseconds long, so two sessions recording their
+own results cannot lose each other's. That is deliberately not a claim — a
+claim on a record would be held for the length of a session, and everything
+else wanting a different field of it would wait that long.
 
 ---
 
@@ -85,7 +117,7 @@ files you own, write `.ai/handoffs/<WO>-<sessionId>.md` from
 | `README.md` | this protocol | yes |
 | `schemas/` | JSON Schemas for the three record types | yes |
 | `templates/` | handoff template, example records | yes |
-| `bin/` | `claim` (the only way to acquire ownership), `status`, `claim-preview`, `claim-check` (deprecated alias), `heartbeat`, `workorder`, `selftest`, `racetest` | yes |
+| `bin/` | `claim` (the only way to acquire ownership), `status`, `claim-preview`, `claim-check` (deprecated alias), `heartbeat`, `workorder`, `handoff`, `selftest`, `racetest` | yes |
 | `work-orders/WO-XXXX.json` | what was asked, decided, and delivered | yes |
 | `handoffs/<WO>-<sid>.md` | what was actually done, for the next session | yes |
 | `sessions/<sid>.json` | who is working right now | **no** — ephemeral |
@@ -198,11 +230,20 @@ On top of that:
 - **Linked worktrees.** A `MIGRATION` in one worktree conflicts with any claim in
   another worktree of the same repository.
 
-**Path overlap is deliberately conservative.** It compares the static prefix
-before the first wildcard, at directory boundaries, so `src/*.ts` is treated as
-overlapping `src/booking/**` even though a full glob match would not. Over-blocking
-costs a delay; under-blocking costs someone's work. Claim the narrowest paths you
-actually need and this rarely bites.
+**Path overlap is deliberately conservative.** Two patterns are compared by
+their *head* — the literal text before the first wildcard. Every path a glob can
+match begins with its head, so heads that diverge mean the patterns can share no
+path at all, whatever the glob dialect; heads where one is a prefix of the other
+are treated as overlapping even when a full glob match would not be, which is
+why `src/*.ts` still conflicts with `src/booking/**`. A pattern with no wildcard
+is a path: it covers that file, or that directory's subtree, so `app/foo` does
+not cover `app/foobar.ts`. Over-blocking costs a delay; under-blocking costs
+someone's work. Claim the narrowest paths you actually need.
+
+Until WO-0016 the head was truncated back to its directory, so every pattern in
+one directory conflicted with every other and `.ai/handoffs/WO-0010-*` blocked
+`.ai/handoffs/WO-0011-*`. `AI_PATH_OVERLAP=legacy` still reaches that rule, for
+the tests that have to be shown failing against it; nothing else sets it.
 
 ### When you are blocked
 
