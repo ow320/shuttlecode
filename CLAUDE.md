@@ -12,13 +12,34 @@ replacing it.)
 ## Before you write anything
 
 ```bash
-.ai/bin/status                                              # who else is here
-.ai/bin/claim-check --repo <key> --paths "<glob>" --mode WRITE
+.ai/bin/status                                    # 1. who else is here
+                                                  # 2. work out your task / work order
+.ai/bin/claim --session <id> --work-order WO-XXXX \
+              --repo <key> --path '<glob>' --mode WRITE
 ```
 
-Then register a session in `.ai/sessions/`, take a lock in `.ai/locks/`, and only
-then edit. The full protocol — record schemas, lock modes, the conflict matrix,
-heartbeats, handoffs — is in **`.ai/README.md`**. Read it before your first write.
+`claim` registers your session and takes your locks in one atomic transaction.
+**Exit 0 is the only thing that permits you to write.** Then edit, heartbeat
+while you work (`.ai/bin/heartbeat <id>`), and release at completion or handoff
+(`.ai/bin/heartbeat <id> --status COMPLETE --release`).
+
+`.ai/bin/claim-check` answers a read-only question — *would this look safe right
+now?* — and **reserves nothing**. Passing it is not permission to write; between
+its answer and your first edit another session can take the same paths. Use it
+for planning and for deciding what to do while blocked, never as a green light.
+
+```
+WRONG:  claim-check  ->  edit files
+RIGHT:  claim        ->  edit files
+```
+
+Exit codes: `0` acquired · `10` blocked · `11` blocked by a stale claim
+(investigate, never steal) · `12` coordination mutex busy, retry · `2` malformed
+request · `3` internal error. Add `--json` for machine-readable output.
+
+The full protocol — record schemas, lock modes, the conflict matrix, how
+acquisition is made atomic, crash and recovery behaviour, handoffs — is in
+**`.ai/README.md`**. Read it before your first write.
 
 ## Non-negotiables
 
@@ -42,8 +63,11 @@ heartbeats, handoffs — is in **`.ai/README.md`**. Read it before your first wr
 ## Workspace facts that are easy to get wrong
 
 - **`forged` and `forged-coach` are one repository.** `forged-coach` is a linked
-  git worktree of `forged`. Separate working trees, shared refs and object store.
-  Rebases, branch surgery and history rewrites in one affect the other.
+  git worktree of `forged`. Working tree files, the index and build output are
+  per-worktree, so ordinary writes in one do not disturb the other. Refs,
+  branches, the object database and history are shared, so rebases, branch
+  surgery and history rewrites in one affect both — claim those with
+  `--scope repository` (`MIGRATION` does it for you).
 - **`realtor-site-template/` and `screamin-paintworks-site/` are under no version
   control at all.** There is no undo. Be correspondingly careful.
 - **`icon-badminton-site` is live production with real customer data.** Develop

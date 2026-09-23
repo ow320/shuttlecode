@@ -2,32 +2,68 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://forged.local/ai/schemas/lock.schema.json",
   "title": "Path ownership lock",
-  "description": "One file per claim at .ai/locks/<sessionId>-<lockId>.json. A lock is a coordination boundary, not permission to overwrite anything unexpected found inside it.",
+  "description": "One file per claim at .ai/locks/<sessionId>-<lockId>.json, written only by .ai/bin/claim inside the global coordination mutex, via temp file + atomic rename. A lock is a coordination boundary, not permission to overwrite anything unexpected found inside it.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["sessionId", "lockId", "repo", "repoPath", "paths", "mode", "reason", "createdAt", "heartbeatAt"],
+  "required": [
+    "sessionId",
+    "lockId",
+    "repo",
+    "repoPath",
+    "paths",
+    "mode",
+    "reason",
+    "createdAt",
+    "heartbeatAt"
+  ],
   "properties": {
-    "sessionId": { "type": "string" },
-    "lockId": { "type": "string", "pattern": "^[a-z0-9-]{1,32}$", "description": "Short slug unique within the session, e.g. 'coord-tree'." },
-    "workOrder": { "type": ["string", "null"], "pattern": "^(WO-[0-9]{4})?$" },
+    "sessionId": {
+      "type": "string"
+    },
+    "lockId": {
+      "type": "string",
+      "pattern": "^[a-z0-9-]{1,32}$",
+      "description": "Short slug unique within the session. .ai/bin/claim derives it from the claim's content (repo, mode, paths, env, scope, exclusive), so re-claiming exactly the same thing maps to the same file and is idempotent."
+    },
+    "workOrder": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^(WO-[0-9]{4})?$"
+    },
     "repo": {
       "type": "string",
       "description": "Repo key: the directory name under the workspace root, or '.' for the parent workspace repo itself. Required because several independent repositories live under one workspace."
     },
-    "repoPath": { "type": "string", "description": "Absolute path, so the claim is unambiguous." },
+    "repoPath": {
+      "type": "string",
+      "description": "Absolute path, so the claim is unambiguous."
+    },
     "gitCommonDir": {
-      "type": ["string", "null"],
+      "type": [
+        "string",
+        "null"
+      ],
       "description": "Absolute path of the shared git dir. Two repo keys with the SAME gitCommonDir are linked worktrees of one repository (e.g. forged and forged-coach) and share refs, the object store and branch checkout state."
     },
     "paths": {
       "type": "array",
       "minItems": 1,
-      "items": { "type": "string" },
+      "items": {
+        "type": "string"
+      },
       "description": "Globs relative to repoPath. '**' claims the whole repo. Overlap is decided on the static prefix before the first wildcard, at directory boundaries."
     },
     "mode": {
       "type": "string",
-      "enum": ["READ", "WRITE", "TEST", "MIGRATION", "DEPLOY"],
+      "enum": [
+        "READ",
+        "WRITE",
+        "TEST",
+        "MIGRATION",
+        "DEPLOY"
+      ],
       "description": "See the conflict matrix in .ai/README.md."
     },
     "stableTree": {
@@ -36,18 +72,54 @@
       "description": "TEST only. True when the check requires the working tree to stay unchanged for its whole run (emulator suites, integration runs, release certification). A stableTree TEST lock blocks WRITE/MIGRATION/DEPLOY in the same repo."
     },
     "env": {
-      "type": ["string", "null"],
+      "type": [
+        "string",
+        "null"
+      ],
       "description": "DEPLOY only, e.g. 'icon-production', 'icon-staging', 'forged-sandbox'. DEPLOY claims are scoped by repo+env and ignore paths: two deploys to one environment always conflict."
     },
     "exclusive": {
       "type": "array",
-      "items": { "type": "string" },
+      "items": {
+        "type": "string"
+      },
       "default": [],
       "description": "Named single-holder resources, e.g. 'firestore-emulator:8080', 'hosting-emulator:5000'. Any two locks naming the same resource conflict regardless of repo, mode or paths."
     },
-    "reason": { "type": "string" },
-    "createdAt": { "type": "string", "format": "date-time" },
-    "heartbeatAt": { "type": "string", "format": "date-time" },
-    "expiresHint": { "type": ["string", "null"], "format": "date-time", "description": "Advisory only. A lock NEVER auto-expires; this is the owner's own estimate." }
+    "reason": {
+      "type": "string"
+    },
+    "createdAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "heartbeatAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "expiresHint": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "date-time",
+      "description": "Advisory only. A lock NEVER auto-expires; this is the owner's own estimate."
+    },
+    "txId": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Identifies the claim transaction that created this lock. Locks sharing a txId were acquired together, all-or-nothing, by one call to .ai/bin/claim."
+    },
+    "scope": {
+      "type": "string",
+      "enum": [
+        "worktree",
+        "repository"
+      ],
+      "default": "worktree",
+      "description": "'worktree' covers files in one working tree. 'repository' covers state shared by every linked worktree of the same repository -- refs, branches, the object database, config, history -- and therefore conflicts across worktrees and ignores path overlap. MIGRATION defaults to 'repository'; every other mode defaults to 'worktree'."
+    }
   }
 }

@@ -1,6 +1,14 @@
 #!/usr/bin/env node
 'use strict';
-// Verification suite for the conflict engine.
+// Verification suite for the coordination layer.
+//
+//   1. conflict engine        pure decision logic against fixture locks
+//   2. claim transactions     atomic acquisition, idempotency, crash/recovery
+//   3. multi-process races    real concurrent processes (.ai/bin/racetest)
+//
+//   .ai/bin/selftest                  everything
+//   .ai/bin/selftest --no-race        skip the multi-process suite
+//   .ai/bin/selftest --races 500      scale the headline race count
 //
 // Runs claim-check against DISPOSABLE fixture sessions and locks in a temp
 // directory (AI_DIR override). It never reads or writes live coordination
@@ -167,13 +175,264 @@ for (const c of cases) {
 }
 
 const pad = (s, n) => String(s).padEnd(n);
-console.log('CONFLICT ENGINE VERIFICATION   fixtures: ' + tmp);
+console.log('1. CONFLICT ENGINE');
 console.log('');
 for (const r of rows) {
   console.log((r.pass ? 'PASS  ' : 'FAIL  ') + pad(r.id, 4) + pad(r.expect, 26) + (r.pass ? '' : 'got ' + r.got + '  ') + r.name);
   console.log('        ' + r.detail);
 }
-console.log('');
-console.log((rows.length - failed) + '/' + rows.length + ' passed' + (failed ? '  -- ' + failed + ' FAILED' : ''));
 fs.rmSync(tmp, { recursive: true, force: true });
-process.exit(failed ? 1 : 0);
+
+// =========================================================================
+// 2. Claim transactions: atomicity, idempotency, crash and recovery
+// =========================================================================
+// These run in-process against isolated fixture roots. Single-process by
+// design -- genuine concurrency is suite 3's job, not something to fake here.
+
+const L = require('./_lib.cjs');
+
+function freshRoot() {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-claim-'));
+  for (const sub of ['sessions', 'locks', 'work-orders', 'runtime']) fs.mkdirSync(path.join(d, sub), { recursive: true });
+  fs.writeFileSync(path.join(d, 'work-orders', 'WO-9999.json'), JSON.stringify({
+    id: 'WO-9999', title: 'fixture', status: 'ACTIVE',
+    createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+  }));
+  L.setAiDir(d);
+  return d;
+}
+const lockFiles = (root) => fs.readdirSync(path.join(root, 'locks')).filter((f) => f.endsWith('.json'));
+const req = (sessionId, claims, extra) => ({
+  sessionId, agent: 'selftest', role: 'engineer', workOrder: 'WO-9999',
+  task: 'fixture claim', claims, ...(extra || {}),
+});
+const S1 = 's-20260923-0101-0001';
+const S2 = 's-20260923-0101-0002';
+const BOOKING = [{ repo: 'forged-coach', mode: 'WRITE', paths: ['src/booking/**'] }];
+
+// A pid that is guaranteed dead: start a process, wait for it to exit.
+function deadPid() {
+  const r = require('child_process').spawnSync(process.execPath, ['-e', '0'], { stdio: 'ignore' });
+  return r.pid;
+}
+
+function writeMutex(root, owner) {
+  const dir = path.join(root, 'runtime', 'claim-mutex');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'owner.json'), JSON.stringify(owner));
+  return dir;
+}
+
+const claimCases = [
+  {
+    id: 'K', name: 'Re-claiming exactly what you already own is idempotent',
+    run(root) {
+      const a = L.acquireClaim(req(S1, BOOKING));
+      const b = L.acquireClaim(req(S1, BOOKING));
+      return {
+        pass: a.result === 'ACQUIRED' && b.result === 'ALREADY_OWNED' && b.exitCode === 0 && lockFiles(root).length === 1,
+        detail: a.result + ' then ' + b.result + ', ' + lockFiles(root).length + ' lock file(s) -- no duplicate created',
+      };
+    },
+  },
+  {
+    id: 'L', name: 'Widening your own ownership is a new claim, not a self-conflict',
+    run(root) {
+      L.acquireClaim(req(S1, BOOKING));
+      const b = L.acquireClaim(req(S1, [{ repo: 'forged-coach', mode: 'WRITE', paths: ['src/**'] }]));
+      return {
+        pass: b.result === 'ACQUIRED' && lockFiles(root).length === 2,
+        detail: b.result + ', now holding ' + lockFiles(root).length + ' lock(s)',
+      };
+    },
+  },
+  {
+    id: 'M', name: 'A stale conflicting lock is never silently stolen',
+    run(root) {
+      L.acquireClaim(req(S1, BOOKING));
+      // Age S1's heartbeat far past the threshold, leaving it non-terminal.
+      for (const f of lockFiles(root)) {
+        const fp = path.join(root, 'locks', f);
+        const k = JSON.parse(fs.readFileSync(fp, 'utf8'));
+        k.heartbeatAt = new Date(Date.now() - 6 * 3600e3).toISOString();
+        fs.writeFileSync(fp, JSON.stringify(k));
+      }
+      const sf = path.join(root, 'sessions', S1 + '.json');
+      const sess = JSON.parse(fs.readFileSync(sf, 'utf8'));
+      sess.heartbeatAt = new Date(Date.now() - 6 * 3600e3).toISOString();
+      fs.writeFileSync(sf, JSON.stringify(sess));
+
+      const b = L.acquireClaim(req(S2, BOOKING));
+      const stolen = lockFiles(root).some((f) => f.startsWith(S2 + '-'));
+      return {
+        pass: b.result === 'BLOCKED_STALE_UNVERIFIED' && b.exitCode === 11 && !stolen,
+        detail: b.result + ' (exit ' + b.exitCode + '), contender holds nothing: ' + !stolen,
+      };
+    },
+  },
+  {
+    id: 'N', name: 'Multi-path transaction: one contended path acquires none of them',
+    run(root) {
+      L.acquireClaim(req(S1, [{ repo: 'forged', mode: 'WRITE', paths: ['src/shared/**'] }]));
+      const b = L.acquireClaim(req(S2, [
+        { repo: 'forged-coach', mode: 'WRITE', paths: ['src/booking/**'] }, // free
+        { repo: 'forged', mode: 'WRITE', paths: ['src/shared/**'] },        // contended
+      ]));
+      const partial = lockFiles(root).filter((f) => f.startsWith(S2 + '-'));
+      return {
+        pass: b.result === 'BLOCKED' && b.exitCode === 10 && partial.length === 0,
+        detail: b.result + ', loser left ' + partial.length + ' lock(s) behind (must be 0)',
+      };
+    },
+  },
+  {
+    id: 'O', name: 'Malformed requests are rejected with INVALID, not a partial claim',
+    run(root) {
+      const bad = [
+        L.acquireClaim(req(S1, [{ repo: 'forged-coach', mode: 'SCRIBBLE', paths: ['a/**'] }])),
+        L.acquireClaim(req(S1, [{ repo: 'no-such-repo', mode: 'WRITE', paths: ['a/**'] }])),
+        L.acquireClaim(req(S1, [{ repo: 'forged-coach', mode: 'DEPLOY' }])),
+        L.acquireClaim(req(S1, [{ repo: 'forged-coach', mode: 'WRITE', paths: ['  '] }])),
+        L.acquireClaim({ ...req(S1, BOOKING), workOrder: 'WO-7777' }),
+        L.acquireClaim({ ...req(S1, BOOKING), sessionId: null }),
+        L.acquireClaim(req(S1, [])),
+        L.acquireClaim(req(S1, [{ repo: 'forged-coach', mode: 'WRITE', paths: ['a/**'], scope: 'galaxy' }])),
+      ];
+      return {
+        pass: bad.every((r) => r.result === 'INVALID' && r.exitCode === 2) && lockFiles(root).length === 0,
+        detail: bad.length + ' malformed requests, all exit 2, ' + lockFiles(root).length + ' lock(s) written',
+      };
+    },
+  },
+  {
+    id: 'P', name: 'Mutex held by a live process: BUSY, and nothing is written',
+    run(root) {
+      writeMutex(root, { sessionId: S1, pid: process.pid, host: os.hostname(), acquiredAt: new Date().toISOString() });
+      const b = L.acquireClaim(req(S2, BOOKING));
+      return {
+        pass: b.result === 'MUTEX_BUSY' && b.exitCode === 12 && lockFiles(root).length === 0,
+        detail: b.result + ' (exit ' + b.exitCode + '): ' + b.error,
+      };
+    },
+  },
+  {
+    id: 'Q', name: 'Mutex abandoned by a dead process but still young: refuse to recover',
+    run(root) {
+      writeMutex(root, { sessionId: S1, pid: deadPid(), host: os.hostname(), acquiredAt: new Date().toISOString() });
+      const b = L.acquireClaim(req(S2, BOOKING));
+      return {
+        pass: b.result === 'MUTEX_BUSY' && b.exitCode === 12 && /only \d+s old/.test(b.error || ''),
+        detail: b.error,
+      };
+    },
+  },
+  {
+    id: 'R', name: 'Mutex abandoned by a dead process and old: recovered, and it says so',
+    run(root) {
+      writeMutex(root, {
+        sessionId: S1, pid: deadPid(), host: os.hostname(),
+        acquiredAt: new Date(Date.now() - 10 * 60e3).toISOString(),
+      });
+      const b = L.acquireClaim(req(S2, BOOKING));
+      return {
+        pass: b.result === 'ACQUIRED' && !!b.mutexRecovered && !fs.existsSync(path.join(root, 'runtime', 'claim-mutex')),
+        detail: b.result + (b.mutexRecovered ? ', recovered from dead pid ' + b.mutexRecovered.owner.pid +
+          ' after ' + b.mutexRecovered.ageSec + 's; mutex released afterwards' : ', NO recovery reported'),
+      };
+    },
+  },
+  {
+    id: 'S', name: 'Mutex owned by another host is never recovered automatically',
+    run(root) {
+      writeMutex(root, {
+        sessionId: S1, pid: deadPid(), host: 'some-other-machine',
+        acquiredAt: new Date(Date.now() - 24 * 3600e3).toISOString(),
+      });
+      const b = L.acquireClaim(req(S2, BOOKING));
+      return {
+        pass: b.result === 'MUTEX_BUSY' && /another machine|not this one/.test(b.error || ''),
+        detail: b.error,
+      };
+    },
+  },
+  {
+    id: 'T', name: 'A half-written lock file blocks rather than being ignored',
+    run(root) {
+      fs.writeFileSync(path.join(root, 'locks', S1 + '-truncated.json'), '{"sessionId":"' + S1 + '","paths":["src/');
+      const b = L.acquireClaim(req(S2, BOOKING));
+      return {
+        pass: b.result === 'BLOCKED_STALE_UNVERIFIED' &&
+          JSON.stringify(b.blocked).includes('UNPARSEABLE'),
+        detail: b.result + ' -- corrupt ownership is treated as ownership until a human looks',
+      };
+    },
+  },
+  {
+    id: 'U', name: 'Crash-orphaned temp files are invisible to readers',
+    run(root) {
+      L.acquireClaim(req(S1, BOOKING));
+      fs.writeFileSync(path.join(root, 'locks', S2 + '-ghost.json.tmp-999-abc'), '{"half":');
+      const st = L.loadState();
+      const b = L.acquireClaim(req(S2, [{ repo: 'forged-coach', mode: 'WRITE', paths: ['src/marketing/**'] }]));
+      return {
+        pass: st.locks.length === 1 && b.result === 'ACQUIRED',
+        detail: 'loadState saw ' + st.locks.length + ' lock(s), ignoring the .tmp- remnant; unrelated claim still ' + b.result,
+      };
+    },
+  },
+  {
+    id: 'V', name: 'Release removes only your own locks',
+    run(root) {
+      L.acquireClaim(req(S1, BOOKING));
+      L.acquireClaim(req(S2, [{ repo: 'forged-coach', mode: 'WRITE', paths: ['src/marketing/**'] }]));
+      const removed = L.releaseClaim(S2);
+      const left = lockFiles(root);
+      return {
+        pass: removed.length === 1 && left.length === 1 && left[0].startsWith(S1 + '-'),
+        detail: 'released ' + removed.length + ' of S2, ' + left.length + ' remaining and it belongs to S1',
+      };
+    },
+  },
+];
+
+console.log('');
+console.log('2. CLAIM TRANSACTIONS');
+console.log('');
+let claimFailed = 0;
+for (const c of claimCases) {
+  const root = freshRoot();
+  let r;
+  try { r = c.run(root); } catch (err) { r = { pass: false, detail: 'threw: ' + (err && err.message) }; }
+  if (!r.pass) claimFailed++;
+  console.log((r.pass ? 'PASS  ' : 'FAIL  ') + pad(c.id, 4) + c.name);
+  console.log('        ' + r.detail);
+  fs.rmSync(root, { recursive: true, force: true });
+}
+
+// =========================================================================
+// 3. Multi-process races
+// =========================================================================
+let raceFailed = 0;
+let raceSummary = 'skipped (--no-race)';
+if (!process.argv.includes('--no-race')) {
+  console.log('');
+  console.log('3. MULTI-PROCESS RACES');
+  console.log('');
+  const races = process.argv.includes('--races') ? process.argv[process.argv.indexOf('--races') + 1] : '100';
+  const r = require('child_process').spawnSync(process.execPath, [path.join(__dirname, 'racetest'), '--races', races], { encoding: 'utf8' });
+  const body = (r.stdout || '').split('\n').filter((l) => l.trim()).slice(1);
+  for (const line of body) console.log(line.startsWith('PASS') || line.startsWith('FAIL') ? line : '  ' + line);
+  raceFailed = r.status ? 1 : 0;
+  raceSummary = (body[body.length - 1] || '').trim();
+}
+
+const totalCases = rows.length + claimCases.length;
+const totalFailed = failed + claimFailed + raceFailed;
+console.log('');
+console.log('SUMMARY');
+console.log('  conflict engine     ' + (rows.length - failed) + '/' + rows.length);
+console.log('  claim transactions  ' + (claimCases.length - claimFailed) + '/' + claimCases.length);
+console.log('  multi-process races ' + raceSummary);
+console.log('  ' + (totalCases - failed - claimFailed) + '/' + totalCases + ' cases passed' +
+  (totalFailed ? '   -- FAILURES PRESENT' : ''));
+process.exit(totalFailed ? 1 : 0);

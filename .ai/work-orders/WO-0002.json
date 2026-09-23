@@ -1,0 +1,37 @@
+{
+  "id": "WO-0002",
+  "title": "Atomic multi-agent claim acquisition",
+  "description": "Close the claim-acquisition race left open by WO-0001. Two sessions starting at nearly the same time must not both believe they hold overlapping WRITE ownership. Acquisition must rest on a filesystem atomic primitive, not on read-decide-write. Adds an atomic 'claim' command that registers the session and acquires its locks as one all-or-nothing transaction. Coordination layer only: no application repository is touched.",
+  "owner": "s-20260923-0035-8f6b",
+  "requestedBy": "owner",
+  "repos": [
+    "."
+  ],
+  "scope": [
+    ".:.ai/**",
+    ".:CLAUDE.md"
+  ],
+  "status": "COMPLETE",
+  "dependencies": [
+    "WO-0001"
+  ],
+  "blockers": [],
+  "createdAt": "2026-09-23T00:35:25Z",
+  "updatedAt": "2026-09-23T00:55:33Z",
+  "results": {
+    "commits": [
+      ".@<sha1> \u2014 Make claim acquisition atomic"
+    ],
+    "tests": [
+      ".ai/bin/selftest conflict engine \u2014 PASS 14/14 (WO-0001 baseline unchanged)",
+      ".ai/bin/selftest claim transactions \u2014 PASS 12/12 (idempotency, all-or-nothing, malformed input, mutex contention and recovery, crash remnants)",
+      ".ai/bin/selftest multi-process races \u2014 PASS, 240 races across 8 scenarios",
+      ".ai/bin/racetest --races 1000 \u2014 PASS, 1350 races, exactly one winner in every contended race, zero double winners, zero zero-winners",
+      ".ai/bin/racetest --sabotage \u2014 FAILS as required: the non-atomic acquirer produces double winners in 6 of 8 scenarios (falsification control)"
+    ],
+    "handoffs": [
+      ".ai/handoffs/WO-0002-s-20260923-0035-8f6b.md"
+    ],
+    "notes": "Atomic primitive is mkdir(2) on a global coordination mutex at .ai/runtime/claim-mutex, with temp-file + rename(2) for every record write. Evaluation and commit happen under the same mutex, so the read-decide-write window is gone. Known limits: mkdir atomicity assumes a local filesystem (true on APFS, not on NFSv2); no fault injection inside the critical section; the system remains advisory."
+  }
+}

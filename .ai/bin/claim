@@ -1,0 +1,189 @@
+#!/usr/bin/env node
+'use strict';
+// Atomically acquire coordination ownership: register the session AND take its
+// locks as one all-or-nothing transaction, serialised by a filesystem mutex.
+//
+// This is the ONLY thing that grants permission to write. `claim-check` answers
+// "would this look safe right now?" and reserves nothing; between its answer
+// and your first edit another session can take the same paths.
+//
+//   claim --session <id> --work-order WO-0003 \
+//         --repo forged-coach --path 'src/booking/**' --mode WRITE
+//
+//   claim --session <id> --claim 'repo=forged;mode=WRITE;paths=src/shared/**' \
+//                        --claim 'repo=forged-coach;mode=WRITE;paths=src/booking/**'
+//
+//   claim --session <id> --release-all
+//   echo '{...}' | claim --request-json -
+//
+// Exit codes (stable contract for a future dispatcher):
+//   0   ACQUIRED / ALREADY_OWNED   ownership held; you may write
+//   10  BLOCKED                    a live conflicting claim; wait or work elsewhere
+//   11  BLOCKED_STALE_UNVERIFIED   conflicting claim is stale; investigate, never steal
+//   12  MUTEX_BUSY                 coordination mutex unavailable; retry shortly
+//   2   INVALID                    malformed request, unknown work order/repo/mode
+//   3   INTERNAL_ERROR             filesystem or schema failure
+
+const fs = require('fs');
+const crypto = require('crypto');
+const L = require('./_lib.cjs');
+
+const argv = process.argv.slice(2);
+const has = (n) => argv.includes('--' + n);
+function opt(n, d) { const i = argv.indexOf('--' + n); return i === -1 ? d : argv[i + 1]; }
+function all(n) { const out = []; argv.forEach((a, i) => { if (a === '--' + n) out.push(argv[i + 1]); }); return out; }
+const asJson = has('json');
+
+function die(code, message, extra) {
+  const payload = { result: code === 2 ? 'INVALID' : 'ERROR', error: message, ...(extra || {}) };
+  if (asJson) console.log(JSON.stringify(payload, null, 2));
+  else console.error('claim: ' + message);
+  process.exit(code);
+}
+
+if (has('help') || !argv.length) {
+  console.log(fs.readFileSync(__filename, 'utf8').split('\n').slice(2, 27).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
+  process.exit(argv.length ? 0 : 2);
+}
+
+// ---- session id ---------------------------------------------------------
+function newSessionId() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  return 's-' + d.getUTCFullYear() + p(d.getUTCMonth() + 1) + p(d.getUTCDate()) + '-' +
+    p(d.getUTCHours()) + p(d.getUTCMinutes()) + '-' + crypto.randomBytes(2).toString('hex');
+}
+
+// ---- build the request --------------------------------------------------
+let request;
+const fromJson = opt('request-json');
+if (fromJson) {
+  let raw;
+  try { raw = fs.readFileSync(fromJson === '-' ? 0 : fromJson, 'utf8'); }
+  catch (e) { die(2, 'could not read request JSON: ' + e.message); }
+  try { request = JSON.parse(raw); } catch (e) { die(2, 'request JSON is not valid JSON: ' + e.message); }
+  if (!request || typeof request !== 'object') die(2, 'request JSON must be an object');
+} else {
+  // --claim 'repo=forged-coach;mode=WRITE;paths=src/a/**,src/b/**;stableTree=true'
+  const claims = all('claim').map((spec, i) => {
+    const c = {};
+    for (const part of String(spec).split(';')) {
+      if (!part.trim()) continue;
+      const eq = part.indexOf('=');
+      if (eq === -1) die(2, '--claim #' + (i + 1) + ': "' + part + '" is not key=value');
+      const k = part.slice(0, eq).trim();
+      const v = part.slice(eq + 1).trim();
+      switch (k) {
+        case 'repo': c.repo = v; break;
+        case 'mode': c.mode = v.toUpperCase(); break;
+        case 'paths': c.paths = v.split(',').map((x) => x.trim()).filter(Boolean); break;
+        case 'env': c.env = v || null; break;
+        case 'scope': c.scope = v || null; break;
+        case 'stableTree': c.stableTree = v === 'true'; break;
+        case 'exclusive': c.exclusive = v.split(',').map((x) => x.trim()).filter(Boolean); break;
+        case 'reason': c.reason = v; break;
+        default: die(2, '--claim #' + (i + 1) + ': unknown key "' + k + '"');
+      }
+    }
+    return c;
+  });
+  if (opt('repo')) {
+    claims.push({
+      repo: opt('repo'),
+      mode: String(opt('mode', '')).toUpperCase(),
+      paths: all('path').length ? all('path') : (opt('paths') ? String(opt('paths')).split(',').map((s) => s.trim()) : ['**']),
+      env: opt('env', null),
+      scope: opt('scope', null),
+      stableTree: has('stable-tree'),
+      exclusive: opt('exclusive') ? String(opt('exclusive')).split(',').map((s) => s.trim()).filter(Boolean) : [],
+      reason: opt('reason', null),
+    });
+  }
+  request = {
+    sessionId: opt('session', null),
+    agent: opt('agent', null),
+    role: opt('role', null),
+    workOrder: opt('work-order', null),
+    task: opt('task', null),
+    notes: opt('notes', null),
+    status: opt('status', null),
+    claims,
+  };
+}
+
+// ---- release path (explicit, never implicit) ----------------------------
+if (has('release') || has('release-all')) {
+  const sid = request.sessionId || opt('session');
+  if (!sid) die(2, '--release needs --session');
+  const ids = has('release-all') ? null : String(opt('release', '')).split(',').map((s) => s.trim()).filter(Boolean);
+  if (!has('release-all') && !ids.length) die(2, '--release needs lock ids, or use --release-all');
+  let removed;
+  try { removed = L.releaseClaim(sid, ids); } catch (e) { die(3, 'release failed: ' + e.message); }
+  if (asJson) console.log(JSON.stringify({ result: 'RELEASED', sessionId: sid, released: removed }, null, 2));
+  else console.log('RELEASED  ' + sid + '  ' + (removed.length ? removed.join(', ') : '(nothing was held)'));
+  process.exit(0);
+}
+
+if (!request.claims || !request.claims.length) die(2, 'nothing to claim: pass --repo/--mode or --claim');
+let generated = false;
+if (!request.sessionId) { request.sessionId = newSessionId(); generated = true; }
+if (!/^s-\d{8}-\d{4}-[0-9a-f]{4}$/.test(request.sessionId)) {
+  die(2, 'session id must look like s-YYYYMMDD-HHMM-xxxx, got "' + request.sessionId + '"');
+}
+if (!request.agent) request.agent = process.env.AI_AGENT || 'unidentified agent';
+
+// ---- acquire ------------------------------------------------------------
+let res;
+try { res = L.acquireClaim(request); }
+catch (e) { die(3, 'unexpected failure: ' + (e && e.stack || e)); }
+
+if (asJson) {
+  console.log(JSON.stringify({ ...res, sessionIdGenerated: generated }, null, 2));
+  process.exit(res.exitCode);
+}
+
+const fmt = (l) => '  ' + l.repo + ':' + l.paths.join(',') + '  ' + l.mode +
+  (l.stableTree ? '/stable-tree' : '') + (l.env ? '/' + l.env : '') +
+  (l.scope === 'repository' ? '  [repository-scoped]' : '') + '  lockId=' + l.lockId + '  ' + l.state;
+
+switch (res.result) {
+  case 'ACQUIRED':
+  case 'ALREADY_OWNED':
+    console.log(res.result + '  session=' + res.sessionId + (res.workOrder ? '  ' + res.workOrder : '') + '  tx=' + res.txId);
+    res.locks.forEach((l) => console.log(fmt(l)));
+    if (generated) console.log('  (session id generated -- pass --session ' + res.sessionId + ' on later calls)');
+    if (res.mutexRecovered) {
+      console.log('  NOTE: recovered a coordination mutex abandoned by dead pid ' +
+        res.mutexRecovered.owner.pid + ' (' + res.mutexRecovered.ageSec + 's old)');
+    }
+    console.log('  You may now write within these paths. Heartbeat while you work:');
+    console.log('    .ai/bin/heartbeat ' + res.sessionId);
+    break;
+  case 'BLOCKED':
+  case 'BLOCKED_STALE_UNVERIFIED':
+    console.log(res.result + '  nothing was acquired (all-or-nothing transaction)');
+    for (const b of res.blocked) {
+      console.log('  ' + b.claim + '  ->  ' + b.decision);
+      for (const c of b.conflicts) {
+        console.log('    held by ' + (c.sessionId || '?') + ' (' + (c.workOrder || 'no work order') + ')  liveness=' + c.live +
+          (Number.isFinite(c.heartbeatAgeMin) ? '  heartbeat ' + c.heartbeatAgeMin + 'm ago' : ''));
+        console.log('    ' + c.kind + ': ' + c.detail);
+        if (c.overlap) console.log('    overlap: ' + c.overlap);
+      }
+    }
+    if (res.result === 'BLOCKED_STALE_UNVERIFIED') {
+      console.log('');
+      console.log('  A stale claim is not an abandoned claim. Check the process, HEAD movement,');
+      console.log('  recent commits and the work order before concluding anything. If it stays');
+      console.log('  ambiguous, report UNKNOWN and work elsewhere.');
+    }
+    break;
+  case 'MUTEX_BUSY':
+    console.log('MUTEX_BUSY  ' + res.error);
+    console.log('  Another session is mid-transition. Retry in a moment; the critical section');
+    console.log('  is milliseconds long, so a persistent busy result means something is wrong.');
+    break;
+  default:
+    console.error(res.result + ': ' + res.error);
+}
+process.exit(res.exitCode);

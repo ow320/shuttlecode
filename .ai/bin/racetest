@@ -1,0 +1,302 @@
+#!/usr/bin/env node
+'use strict';
+// Genuine multi-process concurrency test for atomic claim acquisition.
+//
+// Real OS processes race on the real filesystem. Contenders are long-lived
+// worker processes so that process startup is not on the hot path: for each
+// race the parent builds a fresh throwaway coordination root, then creates a
+// barrier file that every worker is spin-waiting on, so they enter
+// acquireClaim within microseconds of each other.
+//
+//   .ai/bin/racetest                     default run
+//   .ai/bin/racetest --races 1000        more repetitions of the headline race
+//   .ai/bin/racetest --sabotage          FALSIFICATION CONTROL: swap in a
+//                                        deliberately non-atomic acquirer and
+//                                        prove the harness reports failure
+//   .ai/bin/racetest --json
+//
+// Nothing here touches live coordination state or any application repository.
+// Fixtures live in a temp directory and are deleted at the end. The real
+// workspace root is used only for read-only repo discovery, so that repo keys
+// and linked-worktree topology are the genuine ones.
+//
+// exit 0 all races behaved | 1 at least one race did not
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { spawn } = require('child_process');
+
+const REAL_ROOT = path.resolve(__dirname, '..', '..');
+const argv = process.argv.slice(2);
+const has = (n) => argv.includes('--' + n);
+const opt = (n, d) => { const i = argv.indexOf('--' + n); return i === -1 ? d : argv[i + 1]; };
+
+// ---------------------------------------------------------------- scenarios
+// expect: 'one'  -> exactly one contender may acquire
+//         'all'  -> every contender may acquire (claims are independent)
+const SCENARIOS = [
+  {
+    key: 'identical-write', headline: true,
+    name: 'A. Two sessions, identical WRITE claim on the same paths',
+    expect: 'one',
+    contenders: [
+      { claims: [{ repo: 'forged-coach', mode: 'WRITE', paths: ['src/booking/**'] }] },
+      { claims: [{ repo: 'forged-coach', mode: 'WRITE', paths: ['src/booking/**'] }] },
+    ],
+  },
+  {
+    key: 'parent-child',
+    name: 'B. Parent vs child path overlap, both WRITE',
+    expect: 'one',
+    contenders: [
+      { claims: [{ repo: 'forged-coach', mode: 'WRITE', paths: ['src/**'] }] },
+      { claims: [{ repo: 'forged-coach', mode: 'WRITE', paths: ['src/booking/**'] }] },
+    ],
+  },
+  {
+    key: 'disjoint',
+    name: 'C. Genuinely independent paths, both WRITE',
+    expect: 'all',
+    contenders: [
+      { claims: [{ repo: 'forged-coach', mode: 'WRITE', paths: ['src/booking/**'] }] },
+      { claims: [{ repo: 'forged-coach', mode: 'WRITE', paths: ['src/marketing/**'] }] },
+    ],
+  },
+  {
+    key: 'deploy-same-env',
+    name: 'E. Two sessions deploying the same environment',
+    expect: 'one',
+    contenders: [
+      { claims: [{ repo: 'icon-badminton-site', mode: 'DEPLOY', env: 'icon-production' }] },
+      { claims: [{ repo: 'icon-badminton-site', mode: 'DEPLOY', env: 'icon-production' }] },
+    ],
+  },
+  {
+    key: 'test-vs-write',
+    name: 'F. Stable-tree TEST against an overlapping WRITE',
+    expect: 'one',
+    contenders: [
+      { claims: [{ repo: 'forged-coach', mode: 'TEST', paths: ['**'], stableTree: true }] },
+      { claims: [{ repo: 'forged-coach', mode: 'WRITE', paths: ['src/lib/x.ts'] }] },
+    ],
+  },
+  {
+    key: 'multipath',
+    name: 'G. Multi-path transaction where one path is contended',
+    expect: 'one',
+    // Both want forged:src/shared/**; only the second also wants forged-coach.
+    // Whoever loses must hold NOTHING -- checked explicitly below.
+    contenders: [
+      { claims: [{ repo: 'forged', mode: 'WRITE', paths: ['src/shared/**'] }] },
+      { claims: [
+        { repo: 'forged', mode: 'WRITE', paths: ['src/shared/**'] },
+        { repo: 'forged-coach', mode: 'WRITE', paths: ['src/booking/**'] },
+      ] },
+    ],
+    checkNoPartial: true,
+  },
+  {
+    key: 'three-way',
+    name: 'H. Three sessions, identical WRITE claim',
+    expect: 'one',
+    contenders: [
+      { claims: [{ repo: 'forged-coach', mode: 'WRITE', paths: ['src/booking/**'] }] },
+      { claims: [{ repo: 'forged-coach', mode: 'WRITE', paths: ['src/booking/**'] }] },
+      { claims: [{ repo: 'forged-coach', mode: 'WRITE', paths: ['src/booking/**'] }] },
+    ],
+  },
+  {
+    key: 'worktree-migration',
+    name: 'I. Repository-scoped MIGRATION against a write in a linked worktree',
+    expect: 'one',
+    contenders: [
+      { claims: [{ repo: 'forged', mode: 'MIGRATION', paths: ['**'] }] },
+      { claims: [{ repo: 'forged-coach', mode: 'WRITE', paths: ['src/booking/**'] }] },
+    ],
+  },
+];
+
+// ------------------------------------------------------------------- worker
+if (has('worker')) {
+  const dir = opt('dir');
+  const me = Number(opt('worker'));
+  const sabotage = has('sabotage');
+  const nap = new Int32Array(new SharedArrayBuffer(4));
+  // Outer wait is throttled so idle workers do not burn a core; the barrier
+  // itself spins flat out, because that is what makes contention tight.
+  const idle = () => Atomics.wait(nap, 0, 0, 1);
+  const spin = (f) => { while (!fs.existsSync(f)) { /* tightest possible barrier */ } };
+
+  process.env.AI_WORKSPACE_ROOT = REAL_ROOT;
+  const L = require('./_lib.cjs');
+  L.discoverRepos(); // pay the git cost once, before any race starts
+  const seen = new Set();
+
+  for (;;) {
+    if (fs.existsSync(path.join(dir, 'stop'))) process.exit(0);
+    const raceFile = path.join(dir, 'next');
+    let plan = null;
+    try { plan = JSON.parse(fs.readFileSync(raceFile, 'utf8')); } catch { /* not written yet, or mid-write */ }
+    if (!plan || seen.has(plan.race)) { idle(); continue; }
+    seen.add(plan.race);
+
+    const doneFile = path.join(dir, 'done-' + plan.race + '-' + me);
+    const mine = plan.contenders[me];
+    const aiDir = path.join(dir, 'ai-' + plan.race);
+    L.setAiDir(aiDir);
+
+    spin(path.join(dir, 'go-' + plan.race));
+
+    let res;
+    if (!mine) {
+      res = { result: 'SKIP', exitCode: -1 };
+    } else if (sabotage) {
+      // FALSIFICATION CONTROL. The naive sequence WO-0002 exists to replace:
+      // read state, decide it looks fine, write a normal file. No mutex, no
+      // atomic primitive. This must produce double winners.
+      const state = L.loadState();
+      const locks = mine.claims.map((c) => ({
+        sessionId: plan.sessions[me], lockId: L.lockIdFor({ ...c, paths: c.paths || ['**'] }),
+        workOrder: null, repo: c.repo, repoPath: path.join(REAL_ROOT, c.repo),
+        gitCommonDir: (L.discoverRepos().find((r) => r.repo === c.repo) || {}).gitCommonDir || null,
+        paths: c.paths || ['**'], mode: c.mode, stableTree: !!c.stableTree,
+        scope: c.scope || null, env: c.env || null, exclusive: c.exclusive || [],
+        reason: 'sabotage', createdAt: new Date().toISOString(), heartbeatAt: new Date().toISOString(),
+      }));
+      const blocked = locks.some((l) => L.evaluateClaim(l, state).decision !== 'ALLOW');
+      if (blocked) {
+        res = { result: 'BLOCKED', exitCode: 10 };
+      } else {
+        for (const l of locks) {
+          fs.writeFileSync(path.join(aiDir, 'locks', l.sessionId + '-' + l.lockId + '.json'), JSON.stringify(l, null, 2));
+        }
+        res = { result: 'ACQUIRED', exitCode: 0, locks };
+      }
+    } else {
+      res = L.acquireClaim({
+        sessionId: plan.sessions[me], agent: 'racetest worker ' + me, role: 'engineer',
+        workOrder: 'WO-9999', task: 'race', claims: mine.claims,
+      });
+    }
+    fs.writeFileSync(path.join(dir, 'res-' + plan.race + '-' + me + '.json'),
+      JSON.stringify({ worker: me, result: res.result, exitCode: res.exitCode, locks: (res.locks || []).map((l) => l.repo + ':' + l.paths.join(',')) }));
+    fs.writeFileSync(doneFile, '');
+  }
+}
+
+// ------------------------------------------------------------------- parent
+const headlineRaces = Number(opt('races', 500));
+const otherRaces = Number(opt('scenario-races', Math.max(20, Math.round(headlineRaces / 20))));
+const sabotage = has('sabotage');
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-racetest-'));
+const maxContenders = Math.max(...SCENARIOS.map((s) => s.contenders.length));
+
+const workers = [];
+for (let i = 0; i < maxContenders; i++) {
+  const w = spawn(process.execPath, [__filename, '--worker', String(i), '--dir', dir, ...(sabotage ? ['--sabotage'] : [])],
+    { stdio: ['ignore', 'ignore', 'inherit'] });
+  workers.push(w);
+}
+
+function fixture(race, sessions) {
+  const aiDir = path.join(dir, 'ai-' + race);
+  for (const d of ['sessions', 'locks', 'work-orders', 'runtime']) fs.mkdirSync(path.join(aiDir, d), { recursive: true });
+  fs.writeFileSync(path.join(aiDir, 'work-orders', 'WO-9999.json'), JSON.stringify({
+    id: 'WO-9999', title: 'race fixture', status: 'ACTIVE',
+    createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+  }));
+  return aiDir;
+}
+
+const _nap = new Int32Array(new SharedArrayBuffer(4));
+function waitFor(files, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (files.every((f) => fs.existsSync(f))) return true;
+    Atomics.wait(_nap, 0, 0, 1);
+  }
+  return false;
+}
+
+const sid = (race, i) => 's-20260923-' + String(1000 + (race % 8999)).padStart(4, '0') + '-' + String(i).padStart(2, '0') + 'ff';
+
+const results = [];
+let hardFail = false;
+
+for (const sc of SCENARIOS) {
+  const n = sc.headline ? headlineRaces : otherRaces;
+  const tally = { races: n, winners: {}, doubleWinners: 0, zeroWinners: 0, partialOwnership: 0, errors: [] };
+  for (let race = 0; race < n; race++) {
+    const key = sc.key + '-' + race;
+    const sessions = sc.contenders.map((_, i) => sid(race, i));
+    const aiDir = fixture(key, sessions);
+    const planTmp = path.join(dir, 'next.tmp');
+    fs.writeFileSync(planTmp, JSON.stringify({ race: key, contenders: sc.contenders, sessions }));
+    fs.renameSync(planTmp, path.join(dir, 'next')); // atomic: no worker sees a partial plan
+    fs.writeFileSync(path.join(dir, 'go-' + key), '');
+    const doneFiles = workers.map((_, i) => path.join(dir, 'done-' + key + '-' + i));
+    if (!waitFor(doneFiles, 20000)) { tally.errors.push('race ' + key + ' timed out'); hardFail = true; break; }
+
+    const got = workers.map((_, i) => JSON.parse(fs.readFileSync(path.join(dir, 'res-' + key + '-' + i + '.json'), 'utf8')))
+      .filter((r) => r.result !== 'SKIP');
+    const wins = got.filter((r) => r.exitCode === 0);
+    tally.winners[wins.length] = (tally.winners[wins.length] || 0) + 1;
+
+    if (sc.expect === 'one') {
+      if (wins.length > 1) tally.doubleWinners++;
+      if (wins.length === 0) tally.zeroWinners++;
+    } else if (sc.expect === 'all') {
+      if (wins.length !== got.length) tally.zeroWinners++;
+    }
+
+    // G: a loser must own nothing at all, not even the uncontended half.
+    if (sc.checkNoPartial) {
+      const lockFiles = fs.readdirSync(path.join(aiDir, 'locks')).filter((f) => f.endsWith('.json'));
+      const losers = got.filter((r) => r.exitCode !== 0).map((r) => sessions[r.worker]);
+      for (const loser of losers) {
+        if (lockFiles.some((f) => f.startsWith(loser + '-'))) tally.partialOwnership++;
+      }
+    }
+
+    fs.rmSync(aiDir, { recursive: true, force: true });
+    for (let i = 0; i < workers.length; i++) {
+      fs.rmSync(path.join(dir, 'res-' + key + '-' + i + '.json'), { force: true });
+      fs.rmSync(path.join(dir, 'done-' + key + '-' + i), { force: true });
+    }
+    fs.rmSync(path.join(dir, 'go-' + key), { force: true });
+  }
+  const ok = tally.doubleWinners === 0 && tally.zeroWinners === 0 && tally.partialOwnership === 0 && !tally.errors.length;
+  results.push({ ...sc, tally, ok });
+  if (!ok) hardFail = true;
+}
+
+fs.writeFileSync(path.join(dir, 'stop'), '');
+for (const w of workers) w.kill();
+fs.rmSync(dir, { recursive: true, force: true });
+
+if (has('json')) {
+  console.log(JSON.stringify({ sabotage, results: results.map((r) => ({ key: r.key, expect: r.expect, ok: r.ok, ...r.tally })) }, null, 2));
+} else {
+  console.log('MULTI-PROCESS RACE TEST' + (sabotage ? '   [SABOTAGE CONTROL: non-atomic acquirer]' : ''));
+  console.log('');
+  for (const r of results) {
+    const dist = Object.entries(r.tally.winners).sort().map(([k, v]) => k + ' winner(s) x' + v).join(', ');
+    console.log((r.ok ? 'PASS  ' : 'FAIL  ') + r.name);
+    console.log('        ' + r.tally.races + ' races, expect ' + (r.expect === 'one' ? 'exactly one winner' : 'all succeed') + ' -> ' + dist);
+    if (r.tally.doubleWinners) console.log('        DOUBLE WINNERS: ' + r.tally.doubleWinners);
+    if (r.tally.zeroWinners) console.log('        WRONG WINNER COUNT: ' + r.tally.zeroWinners);
+    if (r.tally.partialOwnership) console.log('        PARTIAL OWNERSHIP LEFT BEHIND: ' + r.tally.partialOwnership);
+    for (const e of r.tally.errors) console.log('        ERROR: ' + e);
+  }
+  const total = results.reduce((a, r) => a + r.tally.races, 0);
+  console.log('');
+  console.log(total + ' races across ' + results.length + ' scenarios -- ' + (hardFail ? 'FAILURES PRESENT' : 'all behaved'));
+  if (sabotage) {
+    console.log('');
+    console.log(hardFail
+      ? 'Expected: the sabotage control FAILED, so this harness can detect a broken acquirer.'
+      : 'UNEXPECTED: the sabotage control passed. The harness is not proving anything -- fix it.');
+  }
+}
+process.exit(sabotage ? (hardFail ? 0 : 1) : (hardFail ? 1 : 0));

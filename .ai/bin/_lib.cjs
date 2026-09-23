@@ -4,11 +4,18 @@
 
 const fs = require('fs');
 const path = require('path');
+const os = require('os');
+const crypto = require('crypto');
 const { execFileSync } = require('child_process');
 
-const AI_DIR = process.env.AI_DIR
+let AI_DIR = process.env.AI_DIR
   ? path.resolve(process.env.AI_DIR)
   : path.resolve(__dirname, '..');
+
+// Point the library at a different coordination root. Used by the test
+// harnesses so they can run many isolated fixtures inside one process without
+// paying for module reloads (and re-running git discovery) each time.
+function setAiDir(dir) { AI_DIR = path.resolve(dir); }
 const ROOT = process.env.AI_WORKSPACE_ROOT
   ? path.resolve(process.env.AI_WORKSPACE_ROOT)
   : path.dirname(AI_DIR);
@@ -16,6 +23,7 @@ const STALE_MINUTES = Number(process.env.AI_STALE_MINUTES || 20);
 
 const TERMINAL_SESSION_STATUS = new Set(['COMPLETE', 'ABANDONED']);
 const MUTATING = new Set(['WRITE', 'MIGRATION', 'DEPLOY']);
+const MODES = ['READ', 'WRITE', 'TEST', 'MIGRATION', 'DEPLOY'];
 
 function readJsonDir(sub) {
   const dir = path.join(AI_DIR, sub);
@@ -105,6 +113,14 @@ function modeConflict(ex, req) {
   return null;
 }
 
+// A claim is 'worktree' scoped by default: it covers files in one working tree.
+// A 'repository' scoped claim covers state shared by every linked worktree of
+// the same repository -- refs, branches, the object database, config, history.
+// MIGRATION is repository scoped unless it says otherwise.
+function scopeOf(lock) {
+  return lock.scope || (lock.mode === 'MIGRATION' ? 'repository' : 'worktree');
+}
+
 function conflictBetween(ex, req) {
   const shared = (ex.exclusive || []).filter((r) => (req.exclusive || []).includes(r));
   if (shared.length) {
@@ -115,17 +131,22 @@ function conflictBetween(ex, req) {
   }
   const sameRepo = ex.repo === req.repo;
   const linkedWorktree = !sameRepo && ex.gitCommonDir && req.gitCommonDir && ex.gitCommonDir === req.gitCommonDir;
+  const repoScoped = scopeOf(ex) === 'repository' || scopeOf(req) === 'repository';
   if (sameRepo) {
     const why = modeConflict(ex, req);
     if (!why) return null;
+    // Repository-scoped claims are not about paths: refs and history have none.
+    if (repoScoped) {
+      return { kind: 'REPO_SCOPE', detail: why + ' (a repository-scoped claim covers refs, branches and history, not just paths)' };
+    }
     const hit = pathsOverlap(ex.paths, req.paths);
     if (!hit) return null;
     return { kind: 'PATH', detail: why, overlap: hit.a + ' <-> ' + hit.b };
   }
-  if (linkedWorktree && (ex.mode === 'MIGRATION' || req.mode === 'MIGRATION')) {
+  if (linkedWorktree && repoScoped && ex.mode !== 'READ' && req.mode !== 'READ') {
     return {
       kind: 'LINKED_WORKTREE',
-      detail: 'repos "' + ex.repo + '" and "' + req.repo + '" are linked git worktrees sharing refs and the object store; a MIGRATION in one affects the other',
+      detail: 'repos "' + ex.repo + '" and "' + req.repo + '" are linked git worktrees of one repository. Working trees, indexes and build output are per-worktree, but refs, branches, the object database and history are shared, and a repository-scoped claim covers those',
     };
   }
   return null;
@@ -175,7 +196,12 @@ function git(cwd, args) {
   }
 }
 
-function discoverRepos() {
+// Memoised per process: repository topology does not change inside one CLI
+// invocation, and acquireClaim would otherwise spawn ~10 git processes every
+// call. Pass true to force a fresh scan in a long-lived process.
+let _reposCache = null;
+function discoverRepos(force) {
+  if (_reposCache && !force) return _reposCache;
   const out = [];
   // Top-level entries tracked by the parent repo are that repo's own content,
   // not separate projects. They belong to repo '.' and are not listed twice.
@@ -201,6 +227,7 @@ function discoverRepos() {
       dirtyCount: dirty === null ? null : (dirty === '' ? 0 : dirty.split('\n').length),
     });
   }
+  _reposCache = out;
   return out;
 }
 
@@ -219,9 +246,281 @@ function claudePids() {
   }
 }
 
+// =========================================================================
+// Atomic claim acquisition (WO-0002)
+// =========================================================================
+//
+// The primitive is mkdir(2). POSIX requires directory creation to be atomic
+// and to fail with EEXIST if the name already exists, so of any number of
+// simultaneous contenders exactly one mkdir returns success. Node surfaces
+// that directly as fs.mkdirSync throwing EEXIST. This workspace lives on a
+// local APFS volume, where that guarantee holds; it is NOT safe over NFSv2 or
+// some SMB mounts, which is why the mechanism is documented rather than
+// assumed.
+//
+// A single global mutex serialises the whole evaluate-then-commit transition,
+// because conflict detection is RELATIONAL -- overlapping globs, shared
+// environments, exclusive resources, linked worktrees -- and cannot be reduced
+// to one canonical filename that contenders could race on individually.
+//
+// The critical section does filesystem reads of .ai/ and a few atomic renames,
+// nothing else. Repository discovery (which spawns git) happens BEFORE the
+// mutex is taken. Nothing slow is ever done while holding it.
+
+const MUTEX_TIMEOUT_MS = Number(process.env.AI_MUTEX_TIMEOUT_MS || 5000);
+const MUTEX_STALE_SECONDS = Number(process.env.AI_MUTEX_STALE_SECONDS || 120);
+const _sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSync(ms) { Atomics.wait(_sleepBuf, 0, 0, ms); }
+
+function processAlive(pid) {
+  if (!pid) return false;
+  try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
+}
+
+// Write JSON through a temp file and rename(2). rename is atomic, so a reader
+// sees either the old file or the complete new one, never a half-written one.
+// Temp names end in .tmp-<n> so the '.json' reader filter skips them even if a
+// crash leaves one behind.
+function atomicWriteJson(file, obj) {
+  const tmp = file + '.tmp-' + process.pid + '-' + Math.random().toString(36).slice(2, 8);
+  const fd = fs.openSync(tmp, 'wx');
+  try {
+    fs.writeSync(fd, JSON.stringify(obj, null, 2) + '\n');
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(tmp, file);
+}
+
+function mutexDir() { return path.join(AI_DIR, 'runtime', 'claim-mutex'); }
+
+// Recovery is deliberately narrow. A mutex is NEVER removed because time
+// passed. It is removed only when the owner record is readable, names this
+// host, names a pid that is provably gone, and the mutex is older than
+// MUTEX_STALE_SECONDS. The removal itself races safely: the recovering
+// contender renames the directory to a tombstone, and rename fails for
+// everyone who loses, so only one contender ever clears it.
+function tryRecoverMutex(dir) {
+  let owner = null;
+  try { owner = JSON.parse(fs.readFileSync(path.join(dir, 'owner.json'), 'utf8')); } catch { /* unreadable */ }
+  if (!owner) {
+    return { recovered: false, reason: 'the mutex has no readable owner record; refusing to clear it automatically -- inspect it by hand' };
+  }
+  if (owner.host !== os.hostname()) {
+    return { recovered: false, reason: 'the mutex is held from host "' + owner.host + '", not this one', owner };
+  }
+  if (processAlive(owner.pid)) {
+    return { recovered: false, reason: 'the mutex owner (pid ' + owner.pid + ', session ' + owner.sessionId + ') is still running', owner };
+  }
+  const ageSec = (Date.now() - Date.parse(owner.acquiredAt || 0)) / 1000;
+  if (!(ageSec >= MUTEX_STALE_SECONDS)) {
+    return { recovered: false, reason: 'owner pid ' + owner.pid + ' is gone but the mutex is only ' + Math.round(ageSec) + 's old (threshold ' + MUTEX_STALE_SECONDS + 's); waiting rather than assuming', owner };
+  }
+  const tomb = dir + '.dead-' + process.pid + '-' + Date.now();
+  try { fs.renameSync(dir, tomb); } catch { return { recovered: false, reason: 'another contender is already recovering this mutex', owner }; }
+  fs.rmSync(tomb, { recursive: true, force: true });
+  return { recovered: true, owner, ageSec: Math.round(ageSec) };
+}
+
+function acquireMutex(sessionId, timeoutMs = MUTEX_TIMEOUT_MS) {
+  const dir = mutexDir();
+  fs.mkdirSync(path.dirname(dir), { recursive: true });
+  const deadline = Date.now() + timeoutMs;
+  let recovered = null;
+  for (;;) {
+    try {
+      fs.mkdirSync(dir); // <-- the atomic primitive. Exactly one contender wins.
+      atomicWriteJson(path.join(dir, 'owner.json'), {
+        sessionId, pid: process.pid, host: os.hostname(), acquiredAt: new Date().toISOString(),
+      });
+      return { held: true, dir, recovered };
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+    }
+    if (Date.now() >= deadline) {
+      const r = tryRecoverMutex(dir);
+      if (r.recovered) { recovered = r; continue; }
+      return { held: false, reason: r.reason, owner: r.owner || null };
+    }
+    sleepSync(1 + Math.floor(Math.random() * 5)); // jitter, so contenders do not lockstep
+  }
+}
+
+function releaseMutex(handle) {
+  if (!handle || !handle.held) return;
+  fs.rmSync(handle.dir, { recursive: true, force: true });
+}
+
+// ---- the claim transaction ---------------------------------------------
+function lockIdFor(claim) {
+  const key = [claim.repo, claim.mode, claim.env || '', claim.stableTree ? 'stable' : '',
+    claim.scope || '', (claim.exclusive || []).slice().sort().join('|'),
+    (claim.paths || []).slice().sort().join('|')].join('|~|');
+  const h = crypto.createHash('sha1').update(key).digest('hex').slice(0, 8);
+  const slug = String(claim.repo === '.' ? 'root' : claim.repo).replace(/[^a-z0-9]+/gi, '-').toLowerCase().slice(0, 18);
+  return slug + '-' + h;
+}
+
+function sameClaim(a, b) {
+  const norm = (x) => JSON.stringify({
+    repo: x.repo, mode: x.mode, env: x.env || null, stableTree: !!x.stableTree,
+    scope: scopeOf(x), exclusive: (x.exclusive || []).slice().sort(),
+    paths: (x.paths || []).slice().sort(),
+  });
+  return norm(a) === norm(b);
+}
+
+// request: { sessionId, agent, role, workOrder, task, notes, pid, claims: [...] }
+// Returns { result, exitCode, ... }. Never throws for ordinary outcomes.
+function acquireClaim(request) {
+  const now = () => new Date().toISOString();
+
+  // --- validation and repo resolution, all OUTSIDE the critical section ---
+  if (!request.sessionId) return { result: 'INVALID', exitCode: 2, error: 'sessionId is required' };
+  if (!Array.isArray(request.claims) || !request.claims.length) {
+    return { result: 'INVALID', exitCode: 2, error: 'at least one claim is required' };
+  }
+  if (request.workOrder) {
+    if (!/^WO-\d{4}$/.test(request.workOrder)) {
+      return { result: 'INVALID', exitCode: 2, error: 'work order must look like WO-0001, got "' + request.workOrder + '"' };
+    }
+    if (!fs.existsSync(path.join(AI_DIR, 'work-orders', request.workOrder + '.json'))) {
+      return { result: 'INVALID', exitCode: 2, error: 'unknown work order ' + request.workOrder + ' (no record in .ai/work-orders/)' };
+    }
+  }
+  const repos = new Map(discoverRepos().map((r) => [r.repo, r]));
+  const resolved = [];
+  for (const c of request.claims) {
+    if (!c.repo) return { result: 'INVALID', exitCode: 2, error: 'each claim needs a repo' };
+    if (!MODES.includes(c.mode)) return { result: 'INVALID', exitCode: 2, error: 'bad mode "' + c.mode + '" (expected ' + MODES.join(', ') + ')' };
+    if (c.mode === 'DEPLOY' && !c.env) return { result: 'INVALID', exitCode: 2, error: 'DEPLOY claims require an environment' };
+    if (c.scope && !['worktree', 'repository'].includes(c.scope)) {
+      return { result: 'INVALID', exitCode: 2, error: 'scope must be worktree or repository' };
+    }
+    const known = repos.get(c.repo);
+    if (!known) return { result: 'INVALID', exitCode: 2, error: 'unknown repo "' + c.repo + '" under ' + ROOT };
+    const paths = (c.paths && c.paths.length ? c.paths : ['**']).map(String);
+    if (paths.some((x) => !x.trim())) return { result: 'INVALID', exitCode: 2, error: 'empty path pattern in claim for ' + c.repo };
+    resolved.push({
+      sessionId: request.sessionId, lockId: c.lockId || null, workOrder: request.workOrder || null,
+      repo: c.repo, repoPath: known.path, gitCommonDir: known.gitCommonDir || null,
+      paths, mode: c.mode, stableTree: !!c.stableTree, scope: c.scope || null,
+      env: c.env || null, exclusive: c.exclusive || [], reason: c.reason || request.task || '',
+    });
+  }
+  for (const r of resolved) if (!r.lockId) r.lockId = lockIdFor(r);
+
+  // --- critical section ---------------------------------------------------
+  const mutex = acquireMutex(request.sessionId);
+  if (!mutex.held) {
+    return { result: 'MUTEX_BUSY', exitCode: 12, error: mutex.reason, mutexOwner: mutex.owner };
+  }
+  try {
+    const state = loadState();
+    const existingBySession = new Map(
+      state.locks.filter((k) => k.sessionId === request.sessionId).map((k) => [k.lockId, k])
+    );
+
+    const conflicts = [];
+    for (const r of resolved) {
+      const res = evaluateClaim(r, state);
+      if (res.decision !== 'ALLOW') conflicts.push({ claim: r.repo + ':' + r.paths.join(','), decision: res.decision, conflicts: res.conflicts });
+    }
+    if (conflicts.length) {
+      // All-or-nothing: nothing is written, so no partial ownership can linger.
+      const anyStale = conflicts.some((c) => c.decision === 'BLOCKED_STALE_UNVERIFIED');
+      return {
+        result: anyStale ? 'BLOCKED_STALE_UNVERIFIED' : 'BLOCKED',
+        exitCode: anyStale ? 11 : 10,
+        acquired: [], blocked: conflicts,
+      };
+    }
+
+    const ts = now();
+    const txId = 'tx-' + crypto.randomBytes(5).toString('hex');
+    const acquired = [];
+    for (const r of resolved) {
+      const prior = existingBySession.get(r.lockId);
+      const already = prior && sameClaim(prior, r);
+      const lock = {
+        sessionId: r.sessionId, lockId: r.lockId, workOrder: r.workOrder, repo: r.repo,
+        repoPath: r.repoPath, gitCommonDir: r.gitCommonDir, paths: r.paths, mode: r.mode,
+        stableTree: r.stableTree, scope: scopeOf(r), env: r.env, exclusive: r.exclusive,
+        reason: r.reason, txId: already ? prior.txId || txId : txId,
+        createdAt: already ? prior.createdAt : ts, heartbeatAt: ts, expiresHint: null,
+      };
+      atomicWriteJson(path.join(AI_DIR, 'locks', r.sessionId + '-' + r.lockId + '.json'), lock);
+      acquired.push({ ...lock, state: already ? 'ALREADY_OWNED' : 'ACQUIRED' });
+    }
+
+    const sessionFile = path.join(AI_DIR, 'sessions', request.sessionId + '.json');
+    let session = null;
+    try { session = JSON.parse(fs.readFileSync(sessionFile, 'utf8')); } catch { /* new session */ }
+    const claimedPaths = [...new Set([
+      ...(session ? session.claimedPaths || [] : []),
+      ...acquired.map((l) => l.repo + ':' + l.paths.join(',')),
+    ])];
+    const merged = {
+      sessionId: request.sessionId,
+      agent: request.agent || (session && session.agent) || 'unknown agent',
+      role: request.role || (session && session.role) || 'engineer',
+      pid: request.pid != null ? request.pid : (session && session.pid != null ? session.pid : process.pid),
+      workOrder: request.workOrder || (session && session.workOrder) || null,
+      task: request.task || (session && session.task) || '',
+      status: request.status || 'ACTIVE',
+      startedAt: (session && session.startedAt) || ts,
+      heartbeatAt: ts,
+      workspaceRoot: ROOT,
+      repos: [...new Set([...(session ? session.repos || [] : []), ...acquired.map((l) => l.repo)])],
+      branch: { ...(session ? session.branch || {} : {}) },
+      startingHead: { ...(session ? session.startingHead || {} : {}) },
+      claimedPaths,
+      waitingOn: null,
+      notes: request.notes != null ? request.notes : (session && session.notes) || '',
+      endedAt: null,
+    };
+    for (const l of acquired) {
+      const info = repos.get(l.repo);
+      if (info && info.branch && merged.branch[l.repo] === undefined) merged.branch[l.repo] = info.branch;
+      if (info && info.head && merged.startingHead[l.repo] === undefined) merged.startingHead[l.repo] = info.head;
+    }
+    atomicWriteJson(sessionFile, merged);
+
+    return {
+      result: acquired.every((l) => l.state === 'ALREADY_OWNED') ? 'ALREADY_OWNED' : 'ACQUIRED',
+      exitCode: 0, sessionId: request.sessionId, workOrder: merged.workOrder, txId,
+      locks: acquired, mutexRecovered: mutex.recovered || null,
+    };
+  } catch (err) {
+    return { result: 'INTERNAL_ERROR', exitCode: 3, error: String((err && err.stack) || err) };
+  } finally {
+    releaseMutex(mutex);
+  }
+}
+
+function releaseClaim(sessionId, lockIds) {
+  const dir = path.join(AI_DIR, 'locks');
+  const removed = [];
+  for (const f of fs.existsSync(dir) ? fs.readdirSync(dir) : []) {
+    if (!f.endsWith('.json')) continue;
+    let k;
+    try { k = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')); } catch { continue; }
+    if (k.sessionId !== sessionId) continue;
+    if (lockIds && lockIds.length && !lockIds.includes(k.lockId)) continue;
+    fs.unlinkSync(path.join(dir, f));
+    removed.push(k.lockId);
+  }
+  return removed;
+}
+
 module.exports = {
-  AI_DIR, ROOT, STALE_MINUTES, MUTATING, TERMINAL_SESSION_STATUS,
+  get AI_DIR() { return AI_DIR; }, setAiDir, ROOT, STALE_MINUTES, MUTATING, MODES, TERMINAL_SESSION_STATUS,
+  MUTEX_TIMEOUT_MS, MUTEX_STALE_SECONDS,
+  atomicWriteJson, acquireMutex, releaseMutex, tryRecoverMutex, mutexDir, processAlive, sleepSync,
+  acquireClaim, releaseClaim, lockIdFor, sameClaim,
   readJsonDir, loadState, ageMinutes, liveness,
-  staticPrefix, prefixOverlap, pathsOverlap, modeConflict, conflictBetween, evaluateClaim,
+  staticPrefix, prefixOverlap, pathsOverlap, modeConflict, conflictBetween, evaluateClaim, scopeOf,
   discoverRepos, claudePids, git,
 };

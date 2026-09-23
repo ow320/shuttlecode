@@ -16,18 +16,31 @@ you write.
 
 ```bash
 .ai/bin/status                                    # who is here, what is claimed
-.ai/bin/claim-check --repo <key> --paths "<glob>" --mode WRITE
+.ai/bin/claim --session <id> --work-order WO-XXXX \
+              --repo <key> --path '<glob>' --mode WRITE
 ```
 
 1. Read `.ai/bin/status`. It reports active sessions, active work orders, locks,
    whether a stable-tree test or a deployment is running, every repository's
    branch/HEAD/dirtiness, and any **unregistered** activity.
-2. Run `claim-check` for what you intend to touch. Exit `0` allow, `10` blocked,
-   `11` blocked with a stale claim that needs investigation.
-3. Check the target repo's own `git status` and HEAD.
-4. Register a session record in `.ai/sessions/`.
-5. Write a lock per claim in `.ai/locks/`.
-6. Only then edit.
+2. Work out your task and its work order.
+3. Run `.ai/bin/claim`. It registers your session and takes your locks as one
+   atomic transaction. **Exit 0 is the only thing that permits you to write.**
+4. Check the target repo's own `git status` and HEAD before editing.
+5. Edit. Heartbeat while you work.
+6. Release at completion or handoff.
+
+### `claim` grants ownership. `claim-check` does not.
+
+`claim-check` answers a read-only question — *would this look safe right now?* —
+and **reserves nothing**. Between its answer and your first edit, another session
+can take the same paths. It is useful for planning, for reporting, and for
+deciding what to do while blocked. It is not permission.
+
+```
+WRONG:  claim-check  ->  edit files
+RIGHT:  claim        ->  edit files
+```
 
 Being allowed to claim a path is **not** permission to overwrite whatever you
 find inside it. If a file there changed unexpectedly, find out whose it is first.
@@ -37,6 +50,8 @@ find inside it. If a file there changed unexpectedly, find out whose it is first
 ```bash
 .ai/bin/status                                    # re-check: has anything moved?
 .ai/bin/heartbeat <sessionId> --status COMPLETE --release
+# or, to drop ownership without ending the session:
+.ai/bin/claim --session <sessionId> --release-all
 ```
 
 Before that: verify no foreign work got staged, run the scoped tests, commit only
@@ -52,12 +67,13 @@ files you own, write `.ai/handoffs/<WO>-<sessionId>.md` from
 | `README.md` | this protocol | yes |
 | `schemas/` | JSON Schemas for the three record types | yes |
 | `templates/` | handoff template, example records | yes |
-| `bin/` | read-only helpers (`status`, `claim-check`, `selftest`) and `heartbeat` | yes |
+| `bin/` | `claim` (the only way to acquire ownership), `status`, `claim-check`, `heartbeat`, `selftest`, `racetest` | yes |
 | `work-orders/WO-XXXX.json` | what was asked, decided, and delivered | yes |
 | `handoffs/<WO>-<sid>.md` | what was actually done, for the next session | yes |
 | `sessions/<sid>.json` | who is working right now | **no** — ephemeral |
 | `locks/<sid>-<lockId>.json` | what is claimed right now | **no** — ephemeral |
 | `status/` | generated snapshot from `bin/status --write` | **no** — ephemeral |
+| `runtime/` | the coordination mutex while a claim is in flight | **no** — ephemeral |
 
 Runtime state is git-ignored on purpose. Sessions and locks churn every few
 minutes and are meaningless after the session ends; committing them would turn
@@ -73,11 +89,32 @@ workspace repository itself.
 
 **`forged` and `forged-coach` are one repository.** `forged-coach` is a linked
 git worktree of `forged` (`git rev-parse --git-common-dir` resolves to
-`forged/.git` in both). They have separate working trees but share refs, the
-object store, and branch checkout state. Ordinary file writes in one do not
-disturb the other's tree, but any ref-level operation — rebase, branch surgery,
-`gc`, history rewriting — affects both. Record `gitCommonDir` on every lock so
-the engine can see this.
+`forged/.git` in both). `claim` records `gitCommonDir` on every lock so the
+engine can see this.
+
+What is **shared** between linked worktrees, and therefore contended:
+
+- refs and branches (and a branch can be checked out in only one worktree)
+- the object database, `packed-refs`, reflogs, history
+- repository config, hooks, remotes, stash
+
+What is **worktree-local**, and therefore not contended:
+
+- the working tree's files
+- that worktree's index and `HEAD`
+- build output and installed dependencies (`node_modules`, `.next`, `out`, `dist`)
+
+So two sessions writing files in two worktrees of one repository do **not**
+conflict — that would be inventing a conflict. But anything touching shared
+state does. Express that with `scope`:
+
+| `scope` | covers | conflicts |
+|---|---|---|
+| `worktree` (default) | files in one working tree | only within that repo key, on overlapping paths |
+| `repository` | refs, branches, object database, history | across every linked worktree, regardless of paths |
+
+`MIGRATION` defaults to `repository`. Set `scope=repository` by hand for any
+other operation that touches shared state — a rebase, a branch move, a `gc`.
 
 `realtor-site-template` and `screamin-paintworks-site` are plain directories
 under no version control. Nothing there is recoverable after an overwrite.
@@ -159,6 +196,95 @@ from assumptions you formed before it. Resuming is your job, not the owner's.
 
 ---
 
+## Atomic acquisition
+
+Ownership is acquired by `.ai/bin/claim`, never by writing files into
+`.ai/locks/` by hand.
+
+### The primitive
+
+`mkdir(2)`. POSIX requires directory creation to be atomic and to fail with
+`EEXIST` if the name exists, so among any number of simultaneous contenders
+exactly one `mkdir` succeeds. Node surfaces that as `fs.mkdirSync` throwing
+`EEXIST`. This workspace is on a local APFS volume, where the guarantee holds.
+It would **not** hold over NFSv2 or some SMB mounts — if this tree is ever moved
+onto a network filesystem, this assumption has to be re-checked.
+
+The winner of that `mkdir` owns `.ai/runtime/claim-mutex/` and, inside it, does
+the whole transition: read current state, evaluate every requested claim, write
+the session record and the lock files, release. Because the evaluation and the
+commit happen under the same mutex, the losing contender cannot observe the
+stale "looks free" state that the naive read-decide-write sequence exposes.
+
+A single global mutex is used rather than one lock file per path because
+conflict detection is **relational** — overlapping globs, shared environments,
+exclusive resources, linked worktrees — and does not reduce to a single
+canonical filename that contenders could race on individually.
+
+The critical section reads `.ai/` and performs a few renames. Nothing else. Repo
+discovery, which spawns `git`, happens *before* the mutex is taken. **Never hold
+the mutex across a build, a test, an edit or a deploy** — it exists only for
+coordination-state transitions, and is held for roughly a millisecond.
+
+### Writes are crash-safe
+
+Every record is written to a temp file and moved into place with `rename(2)`,
+which is atomic: a reader sees the old file or the complete new one, never a
+half-written one. Temp names end in `.tmp-…` so that a remnant left by a crash
+is invisible to readers, which only consider files ending in `.json`.
+
+### All-or-nothing
+
+One `claim` call can request several paths, in several repositories. If any one
+of them conflicts, **none** are acquired. A blocked claim writes nothing, so a
+session can never end up holding the uncontended half of a transaction it did
+not win. Locks acquired together share a `txId`.
+
+### Idempotency
+
+`lockId` is derived from the content of the claim — repo, mode, paths, env,
+scope, exclusive resources. Re-claiming exactly what you already own maps to the
+same file, refreshes it, and returns `ALREADY_OWNED` with exit 0. No duplicate
+lock is created. Claiming *more* is evaluated as a new claim (your own locks
+never block you). Giving ownership back is always explicit: `--release <lockId>`
+or `--release-all`.
+
+### Exit codes
+
+| code | result | meaning |
+|---|---|---|
+| `0` | `ACQUIRED` / `ALREADY_OWNED` | ownership held; you may write |
+| `10` | `BLOCKED` | a live conflicting claim; wait or work elsewhere |
+| `11` | `BLOCKED_STALE_UNVERIFIED` | conflicting claim is stale; investigate, never steal |
+| `12` | `MUTEX_BUSY` | another session is mid-transition; retry shortly |
+| `2` | `INVALID` | malformed request, unknown work order, repo, mode or scope |
+| `3` | `INTERNAL_ERROR` | filesystem or schema failure |
+
+`--json` emits the same information as a machine-readable object, so a
+dispatcher never has to parse prose.
+
+### If a session crashes
+
+| when it dies | what remains | what happens next |
+|---|---|---|
+| before `claim` | nothing | no ownership was ever created |
+| holding the mutex | `.ai/runtime/claim-mutex/` | see mutex recovery below |
+| mid-write | a `.tmp-…` remnant | invisible to readers; no partial ownership |
+| after acquiring | its session and locks | they stay, and go stale under the normal heartbeat rules — **never auto-deleted** |
+
+### Mutex recovery
+
+A mutex is **never** cleared because time passed. It is cleared only when all of
+these hold: the owner record is readable, it names *this* host, it names a pid
+that is provably gone, and the mutex is older than `AI_MUTEX_STALE_SECONDS`
+(default 120). Anything else — an unreadable owner record, another host, a live
+pid, a young mutex — returns `MUTEX_BUSY` and leaves it alone.
+
+The recovery itself is race-safe: the recovering contender `rename`s the mutex
+directory to a tombstone before deleting it, and `rename` fails for everyone who
+loses, so only one contender ever clears it. A claim that recovered a mutex says
+so in its output.
+
 ## Heartbeats and stale sessions
 
 Refresh while you work:
@@ -210,13 +336,32 @@ child repositories.
 ## Verification
 
 ```bash
-.ai/bin/selftest        # 14 cases against throwaway fixtures; exit 0 = all pass
+.ai/bin/selftest              # everything: 26 cases + 240 multi-process races
+.ai/bin/selftest --no-race    # decision logic only, ~1s
+.ai/bin/racetest --races 1000 # scale the headline race
+.ai/bin/racetest --sabotage   # falsification control (see below)
 ```
 
-It builds fixture sessions and locks in a temp directory (`AI_DIR` override),
-never reads or writes live coordination state, and never modifies an application
-repository. It contains cases expected to allow *and* cases expected to block, so
-an engine stuck in either direction fails it.
+Three suites:
+
+1. **Conflict engine** — 14 cases over the decision logic.
+2. **Claim transactions** — 12 cases over atomicity, idempotency, malformed
+   input, mutex contention and recovery, and crash remnants.
+3. **Multi-process races** — real concurrent OS processes competing for the same
+   claim through a tight barrier, across 8 scenarios.
+
+Everything runs against throwaway fixtures in a temp directory, never touches
+live coordination state, and never modifies an application repository. The real
+workspace root is read (read-only) so that repo keys and worktree topology are
+genuine.
+
+**The suites can fail.** The conflict engine suite contains cases expected to
+allow *and* cases expected to block, so an engine stuck in either direction
+fails. And `racetest --sabotage` swaps in a deliberately non-atomic acquirer —
+the exact read-decide-write sequence this system exists to replace — and asserts
+that the harness *reports double winners*. If the sabotage run ever passes, the
+harness has stopped proving anything and must be fixed before its green results
+mean anything.
 
 ---
 

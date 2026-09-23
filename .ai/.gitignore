@@ -7,6 +7,10 @@ locks/*
 status/*
 !status/.gitkeep
 
+# Coordination mutex and other transient runtime artefacts. Machine-local by
+# definition: a mutex committed to git would be meaningless on another machine.
+runtime/
+
 # Versioned deliberately, do not add here:
 #   README.md, .gitignore, schemas/, templates/, bin/
 #   work-orders/*.json   (the durable record of what was asked and decided)
