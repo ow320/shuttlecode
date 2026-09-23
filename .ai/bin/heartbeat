@@ -25,6 +25,10 @@
 //     --resume-when 'the lock is gone and .ai/bin/claim acquires'
 //
 // waitingOn is cleared automatically by any status that is not WAITING or BLOCKED.
+//
+// Runs inside the coordination mutex and writes through temp + rename; a lock
+// released meanwhile is never written back. Exit 12 if the mutex is busy
+// (nothing was written; retry), 2 on a bad request, 3 on a filesystem failure.
 
 const fs = require('fs');
 const path = require('path');
@@ -56,47 +60,76 @@ if (status && !STATUSES.includes(status)) die(2, 'unknown status ' + status);
 const file = path.join(L.AI_DIR, 'sessions', sid + '.json');
 if (!fs.existsSync(file)) die(2, 'no session record at ' + file);
 
+// Everything below is a coordination-state transition, so it happens inside the
+// coordination mutex -- the same one `claim` and `claim --release` hold. It used
+// to read-modify-write lock files outside it with plain writeFileSync: a
+// heartbeat that had read a lock just before `claim --release` removed it would
+// then write it straight back, resurrecting a released claim, and a reader could
+// catch a half-written file. Now every write is temp + rename, and a lock is
+// refreshed only if it still exists under the mutex; a lock that is gone stays
+// gone. The critical section is a handful of small reads and renames.
 const now = new Date().toISOString();
-const s = JSON.parse(fs.readFileSync(file, 'utf8'));
-s.heartbeatAt = now;
-if (status) {
-  s.status = status;
-  if (L.TERMINAL_SESSION_STATUS.has(status)) s.endedAt = now;
-}
-if (opt('notes')) s.notes = (s.notes ? s.notes + '\n' : '') + opt('notes');
-
-// waitingOn belongs to WAITING and BLOCKED and to nothing else. A record that
-// still says "waiting on X" after the session went back to work misleads the
-// next reader as badly as no record at all.
-const waitingFlags = ['waiting-reason', 'waiting-locks', 'waiting-sessions', 'resume-when'].some((f) => opt(f) !== null);
-if (waitingFlags) {
-  s.waitingOn = {
-    ...(list('waiting-sessions').length ? { sessions: list('waiting-sessions') } : {}),
-    ...(list('waiting-locks').length ? { locks: list('waiting-locks') } : {}),
-    ...(opt('waiting-reason') ? { reason: opt('waiting-reason') } : {}),
-    ...(opt('resume-when') ? { resumeWhen: opt('resume-when') } : {}),
-  };
-} else if (status && status !== 'WAITING' && status !== 'BLOCKED') {
-  s.waitingOn = null;
-}
-
-fs.writeFileSync(file, JSON.stringify(s, null, 2) + '\n');
-
-const lockDir = path.join(L.AI_DIR, 'locks');
+let s;
 let touched = 0;
 const removed = [];
-for (const f of fs.existsSync(lockDir) ? fs.readdirSync(lockDir) : []) {
-  if (!f.endsWith('.json')) continue;
-  const p = path.join(lockDir, f);
-  let k;
-  try { k = JSON.parse(fs.readFileSync(p, 'utf8')); } catch { continue; }
-  if (k.sessionId !== sid) continue; // never touch another session's lock
-  if (release) { fs.unlinkSync(p); removed.push(k.lockId || f); continue; }
-  k.heartbeatAt = now;
-  fs.writeFileSync(p, JSON.stringify(k, null, 2) + '\n');
-  touched++;
+const mutex = L.acquireMutex('heartbeat-' + sid);
+if (!mutex.held) {
+  if (asJson) console.log(JSON.stringify({ result: 'MUTEX_BUSY', error: mutex.reason }, null, 2));
+  else console.error('heartbeat: coordination mutex unavailable (' + mutex.reason + '); nothing was written -- retry shortly');
+  process.exit(12);
 }
-if (release) { s.claimedPaths = []; fs.writeFileSync(file, JSON.stringify(s, null, 2) + '\n'); }
+let failure = null;
+try {
+  s = JSON.parse(fs.readFileSync(file, 'utf8'));
+  s.heartbeatAt = now;
+  if (status) {
+    s.status = status;
+    if (L.TERMINAL_SESSION_STATUS.has(status)) s.endedAt = now;
+  }
+  if (opt('notes')) s.notes = (s.notes ? s.notes + '\n' : '') + opt('notes');
+
+  // waitingOn belongs to WAITING and BLOCKED and to nothing else. A record that
+  // still says "waiting on X" after the session went back to work misleads the
+  // next reader as badly as no record at all.
+  const waitingFlags = ['waiting-reason', 'waiting-locks', 'waiting-sessions', 'resume-when'].some((f) => opt(f) !== null);
+  if (waitingFlags) {
+    s.waitingOn = {
+      ...(list('waiting-sessions').length ? { sessions: list('waiting-sessions') } : {}),
+      ...(list('waiting-locks').length ? { locks: list('waiting-locks') } : {}),
+      ...(opt('waiting-reason') ? { reason: opt('waiting-reason') } : {}),
+      ...(opt('resume-when') ? { resumeWhen: opt('resume-when') } : {}),
+    };
+  } else if (status && status !== 'WAITING' && status !== 'BLOCKED') {
+    s.waitingOn = null;
+  }
+
+  const lockDir = path.join(L.AI_DIR, 'locks');
+  for (const f of fs.existsSync(lockDir) ? fs.readdirSync(lockDir) : []) {
+    if (!f.endsWith('.json')) continue;
+    const p = path.join(lockDir, f);
+    let k;
+    try { k = JSON.parse(fs.readFileSync(p, 'utf8')); } catch { continue; } // gone, or not ours to judge
+    if (k.sessionId !== sid) continue; // never touch another session's lock
+    if (release) {
+      try { fs.unlinkSync(p); removed.push(k.lockId || f); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+      continue;
+    }
+    k.heartbeatAt = now;
+    L.atomicWriteJson(p, k);
+    touched++;
+  }
+  if (release) s.claimedPaths = [];
+  L.atomicWriteJson(file, s);
+} catch (e) {
+  failure = e;
+} finally {
+  L.releaseMutex(mutex);
+}
+if (failure) {
+  if (asJson) console.log(JSON.stringify({ result: 'INTERNAL_ERROR', error: String(failure && failure.message) }, null, 2));
+  else console.error('heartbeat: ' + (failure && failure.stack || failure));
+  process.exit(3);
+}
 
 if (asJson) {
   console.log(JSON.stringify({

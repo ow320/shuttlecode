@@ -6,6 +6,7 @@
 //   handoff claim --work-order WO-0016 --session <id> [--attempt N] [--json]
 //   handoff write --work-order WO-0016 --session <id> [--attempt N]
 //                 [--file handoff.md | -] [--replace] [--no-register] [--json]
+//                 [--owner-token <t>]   (or env AI_SESSION_TOKEN; see `claim --help`)
 //
 // A handoff's filename is derived from the work order and the session, both
 // known from the moment the work starts, so the writer can claim the exact file
@@ -26,6 +27,8 @@
 //   11  BLOCKED_STALE_UNVERIFIED   investigate, never steal
 //   12  MUTEX_BUSY                 retry shortly
 //   5   EXISTS                     the handoff is already on disk; use --replace
+//   13  SESSION_NOT_OWNED          the session belongs to another live process
+//   14  SESSION_TERMINAL           the session is COMPLETE/ABANDONED
 //   2   INVALID
 //   3   INTERNAL_ERROR
 
@@ -75,6 +78,7 @@ function acquire(id) {
     sessionId: id.sessionId,
     workOrder: id.workOrder,
     agent: process.env.AI_AGENT || 'unidentified agent',
+    ownerToken: opt('owner-token') || process.env.AI_SESSION_TOKEN || null,
     claims: [claimFor(id)],
   });
   return res;
@@ -157,14 +161,21 @@ switch (cmd) {
         : { workOrder: id.workOrder, failed: upd.result + ': ' + upd.message };
     }
 
-    L.releaseClaim(id.sessionId, lockIds); // only this claim; the session keeps the rest
+    let releaseError = null;
+    try { L.releaseClaim(id.sessionId, lockIds); } // only this claim; the session keeps the rest
+    catch (e) { releaseError = e.message; }
+    if (releaseError) {
+      console.error('handoff: WARNING -- the handoff claim was NOT released (' + releaseError + '); release it with: ' +
+        '.ai/bin/claim --session ' + id.sessionId + ' --release ' + lockIds.join(','));
+    }
 
     if (problem) die(problem.code, problem.result, problem.message);
-    out({ result: 'WRITTEN', handoff: wrote, bytes: body.length, released: lockIds, registered },
+    out({ result: 'WRITTEN', handoff: wrote, bytes: body.length, released: releaseError ? [] : lockIds, releaseError, registered },
       'WRITTEN  ' + wrote + '  (' + body.length + ' bytes)' +
       (registered && registered.failed ? '\n  NOT recorded on ' + id.workOrder + ': ' + registered.failed
         : registered ? '\n  recorded on ' + id.workOrder : '') +
-      '\n  released ' + lockIds.join(', ') + '; the rest of this session\'s ownership is untouched');
+      (releaseError ? '\n  claim NOT released: ' + releaseError
+        : '\n  released ' + lockIds.join(', ') + '; the rest of this session\'s ownership is untouched'));
     break;
   }
 

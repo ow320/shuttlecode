@@ -32,7 +32,7 @@
         "integer",
         "null"
       ],
-      "description": "OS pid of the agent process when knowable. Used as ONE input to liveness checks, never as proof of abandonment on its own."
+      "description": "OS pid of the agent process when knowable. Used as ONE input to liveness checks, never as proof of abandonment on its own. A live recorded pid is never replaced by a later claim; a claim naming this session from a process that is not this pid, not a descendant of it, and not holding the owner token is refused (SESSION_NOT_OWNED)."
     },
     "workOrder": {
       "type": [
@@ -138,6 +138,22 @@
         "null"
       ],
       "format": "date-time"
+    },
+    "pidRecordedAt": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "date-time",
+      "description": "When `pid` was last written. A live process with that pid that started later than this is a recycled pid, not the owner. Absent on records written before 2026-09-23 (WO-0022); `startedAt` stands in."
+    },
+    "ownerTokenHash": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "sha256 of the owner token minted when the session was created (printed once to its creator). Presenting the token (--owner-token / AI_SESSION_TOKEN) proves ownership from a process that is not the recorded pid or its descendant. A guard against accidental reuse, not a security boundary. Absent on older records."
     }
   }
 }

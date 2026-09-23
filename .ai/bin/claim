@@ -20,12 +20,20 @@
 // dispatcher, say). Omitted, the record stores this short-lived process's own
 // pid, which is gone a millisecond later and tells a later reader nothing.
 //
+// A NEW session is given an owner token, printed once (and returned as
+// `ownerToken` in --json). A later claim under an EXISTING session whose
+// recorded pid is alive must come from that pid, a descendant of it, or present
+// the token: --owner-token <t>, or env AI_SESSION_TOKEN. Pass --owner-token when
+// creating a session to choose the token yourself.
+//
 // Exit codes (stable contract for a future dispatcher):
 //   0   ACQUIRED / ALREADY_OWNED   ownership held; you may write
 //   10  BLOCKED                    a live conflicting claim; wait or work elsewhere
 //   11  BLOCKED_STALE_UNVERIFIED   conflicting claim is stale; investigate, never steal
 //   12  MUTEX_BUSY                 coordination mutex unavailable; retry shortly
-//   2   INVALID                    malformed request, unknown work order/repo/mode
+//   13  SESSION_NOT_OWNED          the session belongs to another live process; use your own
+//   14  SESSION_TERMINAL           the session is COMPLETE/ABANDONED; start a new one
+//   2   INVALID                    malformed request, unknown work order/repo/mode/path
 //   3   INTERNAL_ERROR             filesystem or schema failure
 
 const fs = require('fs');
@@ -119,6 +127,7 @@ if (fromJson) {
     claims,
   };
 }
+if (opt('owner-token')) request.ownerToken = opt('owner-token');
 
 // ---- release path (explicit, never implicit) ----------------------------
 if (has('release') || has('release-all')) {
@@ -127,7 +136,14 @@ if (has('release') || has('release-all')) {
   const ids = has('release-all') ? null : String(opt('release', '')).split(',').map((s) => s.trim()).filter(Boolean);
   if (!has('release-all') && !ids.length) die(2, '--release needs lock ids, or use --release-all');
   let removed;
-  try { removed = L.releaseClaim(sid, ids); } catch (e) { die(3, 'release failed: ' + e.message); }
+  try { removed = L.releaseClaim(sid, ids); } catch (e) {
+    if (e && e.code === 'MUTEX_BUSY') {
+      if (asJson) console.log(JSON.stringify({ result: 'MUTEX_BUSY', error: e.message }, null, 2));
+      else console.error('claim: ' + e.message + ' -- nothing was released; retry shortly');
+      process.exit(12);
+    }
+    die(3, 'release failed: ' + e.message);
+  }
   if (asJson) console.log(JSON.stringify({ result: 'RELEASED', sessionId: sid, released: removed }, null, 2));
   else console.log('RELEASED  ' + sid + '  ' + (removed.length ? removed.join(', ') : '(nothing was held)'));
   process.exit(0);
@@ -167,6 +183,10 @@ switch (res.result) {
     console.log(res.result + '  session=' + res.sessionId + (res.workOrder ? '  ' + res.workOrder : '') + '  tx=' + res.txId);
     res.locks.forEach((l) => console.log(fmt(l)));
     if (generated) console.log('  (session id generated -- pass --session ' + res.sessionId + ' on later calls)');
+    if (res.ownerToken) {
+      console.log('  owner token (shown once): ' + res.ownerToken);
+      console.log('    another process acting as this session needs it: --owner-token <t> or AI_SESSION_TOKEN');
+    }
     if (res.mutexRecovered) {
       console.log('  NOTE: recovered a coordination mutex abandoned by dead pid ' +
         res.mutexRecovered.owner.pid + ' (' + res.mutexRecovered.ageSec + 's old)');
@@ -193,6 +213,11 @@ switch (res.result) {
       console.log('  ambiguous, report UNKNOWN and work elsewhere.');
     }
     break;
+  case 'SESSION_NOT_OWNED':
+  case 'SESSION_TERMINAL':
+    console.error(res.result + '  nothing was acquired');
+    console.error('  ' + res.error);
+    break;
   case 'MUTEX_BUSY':
     console.log('MUTEX_BUSY  ' + res.error);
     console.log('  Another session is mid-transition. Retry in a moment; the critical section');
@@ -200,5 +225,10 @@ switch (res.result) {
     break;
   default:
     console.error(res.result + ': ' + res.error);
+    if (res.result === 'INTERNAL_ERROR') {
+      console.error(res.rolledBack
+        ? '  Every file this transaction had written was rolled back; nothing is held.'
+        : '  ROLLBACK INCOMPLETE -- inspect .ai/locks and .ai/sessions: ' + (res.rollbackErrors || []).join('; '));
+    }
 }
 process.exit(res.exitCode);

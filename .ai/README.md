@@ -26,6 +26,9 @@ you write.
 2. Work out your task and its work order.
 3. Run `.ai/bin/claim`. It registers your session and takes your locks as one
    atomic transaction. **Exit 0 is the only thing that permits you to write.**
+   A new session is given an **owner token**, printed once; keep it if a process
+   other than you or your descendants will ever claim under that session
+   (see *Session ownership* below).
 4. Check the target repo's own `git status` and HEAD before editing.
 5. Edit. Heartbeat while you work.
 6. Release at completion or handoff.
@@ -185,6 +188,14 @@ monotonically increasing, never reused.
 `ABANDONED` may be written by the session itself or by the human owner after
 investigation. **An agent must never mark another session ABANDONED.**
 
+`COMPLETE` and `ABANDONED` are final. `claim` refuses to act under a session in
+either status (`SESSION_TERMINAL`, exit `14`) instead of quietly setting it back
+to `ACTIVE` — which is how a finished session's forgotten lock used to come back
+to life. Start a new session instead. A claim otherwise keeps the session's own
+status: a `WAITING`/`BLOCKED` session that acquires becomes `ACTIVE` (and its
+`waitingOn` is cleared), anything else — `TESTING`, `INSPECTING`,
+`READY_FOR_HANDOFF` — stays as the session last said, unless `--status` is given.
+
 **Work order statuses:** `PROPOSED` `ACTIVE` `BLOCKED` `READY_FOR_HANDOFF`
 `COMPLETE` `CANCELLED` `UNKNOWN`. Use `UNKNOWN` for real work whose owner or
 purpose you could not establish. Never invent a tidier classification than the
@@ -234,12 +245,34 @@ On top of that:
 **Path overlap is deliberately conservative.** Two patterns are compared by
 their *head* — the literal text before the first wildcard. Every path a glob can
 match begins with its head, so heads that diverge mean the patterns can share no
-path at all, whatever the glob dialect; heads where one is a prefix of the other
-are treated as overlapping even when a full glob match would not be, which is
-why `src/*.ts` still conflicts with `src/booking/**`. A pattern with no wildcard
-is a path: it covers that file, or that directory's subtree, so `app/foo` does
-not cover `app/foobar.ts`. Over-blocking costs a delay; under-blocking costs
-someone's work. Claim the narrowest paths you actually need.
+path at all; heads where one is a prefix of the other are treated as
+overlapping even when a full glob match would not be, which is why `src/*.ts`
+still conflicts with `src/booking/**`. A pattern with no wildcard is a path: it
+covers that file, or that directory's subtree, so `app/foo` does not cover
+`app/foobar.ts`. Over-blocking costs a delay; under-blocking costs someone's
+work. Claim the narrowest paths you actually need.
+
+That argument only holds if one file cannot be spelled two ways, so before the
+head is taken every pattern is **normalised**:
+
+- `//` collapses, `.` segments drop, a leading `/` or `./` is ignored, and `..`
+  is resolved against the literal segment before it — `docs/../company/lib/x`
+  *is* `company/lib/x`;
+- a `..` that climbs out of the repository, or follows a wildcard segment (where
+  how far it climbs depends on what matched), is refused as `INVALID`;
+- heads are compared **case-insensitively**, and in Unicode NFC, because the
+  workspace volume is APFS with default options, which is case- and
+  normalisation-insensitive: `Company/lib/x` and `company/lib/x` are one file.
+  On a case-sensitive volume this over-blocks, which is the safe direction.
+
+What counts as a wildcard is a statement about the dialects in use here, not
+about every conceivable one: `*`, `?`, `[`, brace alternation `{`, negation `!`,
+and extglob `+(` / `@(`. Braces are **not** expanded — `{` simply ends the
+head, so `company/{lib,other}/x` is compared as `company/`: conservative, never
+under-blocking. A bare `(` stays literal so that Next.js route groups like
+`app/(marketing)/**` keep their full head. Until WO-0022 none of this happened,
+and `Company/lib/x.mjs`, `docs/../company/lib/x.mjs` and `company//lib/x.mjs`
+were all acquired while `company/lib/**` was held.
 
 Until WO-0016 the head was truncated back to its directory, so every pattern in
 one directory conflicted with every other and `.ai/handoffs/WO-0010-*` blocked
@@ -286,7 +319,9 @@ conflict detection is **relational** — overlapping globs, shared environments,
 exclusive resources, linked worktrees — and does not reduce to a single
 canonical filename that contenders could race on individually.
 
-The critical section reads `.ai/` and performs a few renames. Nothing else. Repo
+The same mutex covers every other coordination-state transition: `claim
+--release`, `heartbeat` (including `--release`), `handoff write`'s release, and
+work-order updates. The critical section reads `.ai/` and performs a few renames. Nothing else. Repo
 discovery, which spawns `git`, happens *before* the mutex is taken. **Never hold
 the mutex across a build, a test, an edit or a deploy** — it exists only for
 coordination-state transitions, and is held for roughly a millisecond.
@@ -295,7 +330,11 @@ coordination-state transitions, and is held for roughly a millisecond.
 
 Every record is written to a temp file and moved into place with `rename(2)`,
 which is atomic: a reader sees the old file or the complete new one, never a
-half-written one. Temp names end in `.tmp-…` so that a remnant left by a crash
+half-written one. That includes `heartbeat`, which until WO-0022 rewrote
+session and lock files in place, outside the mutex: a heartbeat that had just
+read a lock could write it back after `claim --release` removed it. It now runs
+under the mutex and refreshes only locks that still exist, so a released lock
+stays released; if the mutex is busy it exits `12` having written nothing. Temp names end in `.tmp-…` so that a remnant left by a crash
 is invisible to readers, which only consider files ending in `.json`.
 
 ### All-or-nothing
@@ -305,11 +344,22 @@ of them conflicts, **none** are acquired. A blocked claim writes nothing, so a
 session can never end up holding the uncontended half of a transaction it did
 not win. Locks acquired together share a `txId`.
 
+That holds for I/O failures too. The commit writes one file at a time, so a
+full disk on the second rename used to leave the first lock on disk with no
+session record behind it. Now every file the transaction wrote is recorded with
+what was there before, and on any failure — still holding the mutex, so no
+reader sees the intermediate state — each new file is removed and each replaced
+file gets its previous bytes back. The result is `INTERNAL_ERROR` with
+`rolledBack: true`, or `rolledBack: false` plus `rollbackErrors` naming the
+files a human must look at.
+
 ### Idempotency
 
 `lockId` is derived from the content of the claim — repo, mode, paths, env,
 scope, exclusive resources. Re-claiming exactly what you already own maps to the
-same file, refreshes it, and returns `ALREADY_OWNED` with exit 0. No duplicate
+same file, refreshes it, and returns `ALREADY_OWNED` with exit 0. (Stored paths
+are kept as written, so `lockId`s of existing locks do not change; normalisation
+applies to comparison.) No duplicate
 lock is created. Claiming *more* is evaluated as a new claim (your own locks
 never block you). Giving ownership back is always explicit: `--release <lockId>`
 or `--release-all`.
@@ -322,8 +372,34 @@ or `--release-all`.
 | `10` | `BLOCKED` | a live conflicting claim; wait or work elsewhere |
 | `11` | `BLOCKED_STALE_UNVERIFIED` | conflicting claim is stale; investigate, never steal |
 | `12` | `MUTEX_BUSY` | another session is mid-transition; retry shortly |
-| `2` | `INVALID` | malformed request, unknown work order, repo, mode or scope |
-| `3` | `INTERNAL_ERROR` | filesystem or schema failure |
+| `13` | `SESSION_NOT_OWNED` | the session belongs to another live process; use your own, or prove ownership |
+| `14` | `SESSION_TERMINAL` | the session is `COMPLETE`/`ABANDONED`; start a new one |
+| `2` | `INVALID` | malformed request, unknown work order, repo, mode or scope, or an unresolvable path |
+| `3` | `INTERNAL_ERROR` | filesystem or schema failure; `rolledBack` says whether everything was undone |
+
+### Session ownership
+
+A session id is a name, not a credential. Until WO-0022 a second process that
+named an existing session *was* that session: its own locks never blocked it,
+so it acquired overlapping paths, and it overwrote the recorded pid. Now a claim
+under an **existing** session must come from its owner, recognised in order by:
+
+1. the recorded pid is not alive, or was recycled (the live process with that
+   number started after the pid was recorded) — nothing to protect; resuming
+   after a restart works exactly as before;
+2. `--pid` equal to the recorded pid — the dispatcher that registered it;
+3. the recorded pid is the calling process or one of its **ancestors** — your
+   own shell, a nested `guarded`, `handoff write`;
+4. the **owner token**: `--owner-token <t>` or env `AI_SESSION_TOKEN`.
+
+Anything else is `SESSION_NOT_OWNED` (exit `13`), and nothing is written. The
+token is minted when the session is created, printed once (and returned as
+`ownerToken` in `--json`); pass `--owner-token` at creation to choose it. Only
+its sha256 is stored, as `ownerTokenHash`. A live recorded pid is never replaced
+by a later claim. This guards against accidental reuse — a copied command line,
+a stale environment variable — and is **not** a security boundary. Session
+records written before this rule have no token and keep working through rules
+1–3. `heartbeat` is unaffected.
 
 `--json` emits the same information as a machine-readable object, so a
 dispatcher never has to parse prose.
@@ -437,12 +513,15 @@ than instructing them to remember to claim. The contract:
    `--pid` the session record stores the pid of the `claim` process, which is
    gone a millisecond later, and every later liveness check on it is meaningless.
 3. **Read the exit code, not the prose.** `0` acquired · `10` blocked · `11`
-   blocked by a stale claim · `12` mutex busy · `2` malformed · `3` internal.
+   blocked by a stale claim · `12` mutex busy · `13` session owned by another
+   live process · `14` session already finished · `2` malformed · `3` internal.
+   Keep the `ownerToken` a new session returns if a process that is not the
+   `--pid` you named will claim under it later.
    `--json` gives the same information as an object.
 4. **A conflict is a wait, not a failure.** Record it on the work order with
    `workorder set --status BLOCKED --waiting-json -`, including `resumeWhen`, and
-   launch nothing. `10`, `11` and `12` all mean "not now"; only `2` and `3` are
-   the orchestrator's own fault.
+   launch nothing. `10`, `11` and `12` all mean "not now"; `2`, `3`, `13` and
+   `14` are the orchestrator's own fault.
 5. **Heartbeat while a worker runs**, well inside `AI_STALE_MINUTES`.
 6. **Declare a stable tree** for a suite that needs one: a second `TEST` claim
    with `stableTree: true` for the duration, released when it ends.
@@ -513,12 +592,12 @@ lifecycle around them:
 | step | what happens |
 |---|---|
 | resolve | read `<repo>/.ai-protected.json` — the manifest lives with the commands, because `.ai/` has no business knowing one project's command list |
-| reuse | if the calling session already owns a wide enough `TEST`/`stableTree` claim, use it. No deadlock, no duplicate lock, and it is **not** released afterwards — it is the caller's |
+| reuse | if the calling session already owns a wide enough `TEST`/`stableTree` claim, use it. No deadlock, no duplicate lock, and it is **not** released afterwards — it is the caller's. The caller's session is marked `TESTING` for the run and handed back in the status (and `waitingOn`) it had, and its recorded pid is left alone |
 | acquire | otherwise claim the delta, atomically. Blocked means the suite does not run |
 | baseline | record HEAD and a content digest of the protected paths |
 | run | the command, with `AI_SESSION_ID` in its environment so a nested protected command sees the ownership |
 | heartbeat | every five minutes, well inside the stale window |
-| verify | recompute HEAD and the digest. If anything moved, **withhold certification** however green the suite went |
+| verify | recompute HEAD and the digest. If anything moved, **withhold certification** however green the suite went. If either end could not be *measured* — git failed, the directory is not a repository — that is not "unchanged": the run is not certified either (`verified: false`) |
 | record | `certifications/` gets the provenance: claim, scope, starting and ending head, counts, and whether the tree held |
 | release | in `finally`, and only the locks this run created |
 
@@ -534,8 +613,8 @@ so: serialising it would cost other sessions time and buy no evidence.
 | `20` | `WAITING_ON_CONCURRENT_WORK` — did not run; a live claim holds the scope |
 | `21` | `BLOCKED_STALE_UNVERIFIED` — did not run; investigate, never steal |
 | `22` | `COORDINATION_UNAVAILABLE` — did not run; mutex or engine failure |
-| `23` | `INVALID` — did not run; bad manifest or request |
-| `24` | `COORDINATION_INVARIANT_VIOLATION` — ran, but the scope moved. Not certified |
+| `23` | `INVALID` — did not run; bad manifest or request, or the claim was refused for the session (`SESSION_NOT_OWNED` / `SESSION_TERMINAL`) |
+| `24` | `COORDINATION_INVARIANT_VIOLATION` — ran, but the scope moved, **or could not be measured** at the start or the end (`verified: false`, `movedDuringRun[].what = "unverifiable"`). Not certified either way |
 | `25` | `INTERRUPTED` — no result |
 | anything else | ran; the command failed. A genuine red result — the child's own code, passed through unchanged |
 
@@ -585,7 +664,7 @@ failing against the behaviour it replaced. Nothing else may set either.
 ## Verification
 
 ```bash
-.ai/bin/selftest                   # everything: 63 cases + the race scenarios
+.ai/bin/selftest                   # everything: 71 cases + the race scenarios
 .ai/bin/selftest --no-race         # decision logic only, ~30s
 .ai/bin/racetest --races 1000      # scale the headline race
 .ai/bin/racetest --sabotage        # falsification: non-atomic acquirer
@@ -596,16 +675,19 @@ failing against the behaviour it replaced. Nothing else may set either.
 Four suites:
 
 1. **Conflict engine** — 14 cases over the decision logic.
-2. **Claim transactions** — 33 cases over atomicity, idempotency, malformed
+2. **Claim transactions** — 38 cases over atomicity, idempotency, malformed
    input, mutex contention and recovery, crash remnants, handoff granularity,
-   and the advisory/acquisition boundary.
-3. **Guarded suites** — 16 cases driving the real `.ai/bin/guarded` against a
+   the advisory/acquisition boundary, rollback on an I/O failure mid-commit,
+   session ownership, finished sessions, heartbeat atomicity, and path
+   spelling.
+3. **Guarded suites** — 19 cases driving the real `.ai/bin/guarded` against a
    throwaway workspace with its own git repository and manifest: free tree,
    overlapping writer, unrelated writer, genuine failure, interrupt (both
    mutation shapes), nested sufficient and insufficient claims, compatible
    readers, exclusive resources, tree movement mid-run, the concurrent
-   declaration, `AI_GUARDED=off`, role-neutrality, provenance, and the exit-code
-   contract.
+   declaration, `AI_GUARDED=off`, role-neutrality, provenance, the exit-code
+   contract, heartbeating, containment, an unmeasurable tree, and handing the
+   caller's session status back.
 4. **Multi-process races** — real concurrent OS processes, across 12 scenarios:
    eleven through a tight barrier, and one (**M**) an interleaving in time
    between a running protected suite and a writer trying to get in.

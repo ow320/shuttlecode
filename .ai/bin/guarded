@@ -48,8 +48,11 @@
 //   20      WAITING_ON_CONCURRENT_WORK -- did not run; a live claim holds the scope
 //   21      BLOCKED_STALE_UNVERIFIED   -- did not run; conflicting claim is stale
 //   22      COORDINATION_UNAVAILABLE   -- did not run; mutex or engine failure
-//   23      INVALID                    -- did not run; bad manifest or request
-//   24      COORDINATION_INVARIANT_VIOLATION -- ran, but the tree moved; NOT certified
+//   23      INVALID                    -- did not run; bad manifest or request, or
+//           the claim was refused for the session (not owned / already finished)
+//   24      COORDINATION_INVARIANT_VIOLATION -- ran, but the tree moved, or could
+//           not be measured at start or end (git failed: `verified: false`,
+//           movedDuringRun[].what = 'unverifiable'); NOT certified either way
 //   25      INTERRUPTED                -- killed mid-run; no result
 //   other   ran, and the command failed. A genuine result, and the child's own
 //           exit code, passed through unchanged (128+ if a signal killed it).
@@ -202,7 +205,8 @@ function treeDigest(repoDir, globs, includeIgnored) {
   // because a command that WRITES its own build output would then flag itself.
   for (const spec of includeIgnored || []) {
     const ig = gitOut(repoDir, ['ls-files', '-o', '-i', '--exclude-standard', '-z', '--', spec]);
-    if (ig) names.push(...ig.split('\0').filter(Boolean));
+    if (ig === null) return { head: null, digest: null, files: 0, error: 'git ls-files failed for included-ignored ' + spec };
+    names.push(...ig.split('\0').filter(Boolean));
   }
   const files = [...new Set(names)].sort();
   const h = crypto.createHash('sha256');
@@ -217,9 +221,11 @@ function treeDigest(repoDir, globs, includeIgnored) {
     } catch { h.update('-gone-'); }
     h.update('\n');
   }
+  const head = (gitOut(repoDir, ['rev-parse', 'HEAD']) || '').trim() || null;
   return {
-    head: (gitOut(repoDir, ['rev-parse', 'HEAD']) || '').trim() || null,
+    head,
     digest: h.digest('hex'),
+    ...(head ? {} : { error: 'git rev-parse HEAD failed' }),
     files: files.length,
     pathspecs: specs,
     includedIgnored: includeIgnored || [],
@@ -238,10 +244,21 @@ function baselineFor(claims, includeIgnored) {
   return out;
 }
 
+// A measurement that could not be TAKEN is not a measurement that came out
+// equal. If git failed at either end -- no repository, a corrupt index, a
+// missing binary -- the digests were null, and null === null used to certify a
+// run that had checked nothing. Now a missing HEAD or digest at either end is
+// reported as its own kind of movement: 'unverifiable', never certified.
 function compareBaseline(before) {
   const moved = [];
   for (const b of before) {
     const now = treeDigest(b.repoDir, b.paths, b.ignored);
+    if (!b.head || !b.digest || !now.head || !now.digest) {
+      moved.push({ repo: b.repo, what: 'unverifiable', unverifiable: true,
+        detail: 'could not measure the protected scope ' + (!b.head || !b.digest ? 'before' : 'after') + ' the run: ' +
+          ((!b.head || !b.digest ? b.error : now.error) || 'git failed') });
+      continue;
+    }
     if (b.head !== now.head) moved.push({ repo: b.repo, what: 'HEAD', from: b.head, to: now.head });
     else if (b.digest !== now.digest) moved.push({ repo: b.repo, what: 'protected paths', files: now.files });
   }
@@ -294,7 +311,10 @@ function acquire(sessionId, workOrder, claims, reason) {
   if (workOrder) base.push('--work-order', workOrder);
   base.push('--agent', process.env.AI_AGENT || 'guarded suite runner');
   base.push('--status', 'TESTING');
-  base.push('--pid', String(process.pid));
+  // A fresh session is held by this runner. A CALLER's session is not: its
+  // recorded pid is the caller's, and replacing it with ours would leave it
+  // naming a process that exits when the suite does.
+  if (!sessionId) base.push('--pid', String(process.pid));
   for (const s of specs) base.push('--claim', s);
 
   for (let attempt = 0; ; attempt++) {
@@ -312,6 +332,29 @@ function release(sessionId, lockIds) {
 function heartbeat(sessionId, extra) {
   spawnSync(process.execPath, [path.join(BIN, 'heartbeat'), sessionId, ...(extra || []), '--json'],
     { encoding: 'utf8', timeout: 20000 });
+}
+
+function readSession(sessionId) {
+  try { return JSON.parse(fs.readFileSync(path.join(L.AI_DIR, 'sessions', sessionId + '.json'), 'utf8')); }
+  catch { return null; }
+}
+
+// Put the caller's status back, if this run is what changed it. If the record
+// no longer says TESTING, someone -- the caller itself, most likely -- set it on
+// purpose while the suite ran, and that newer statement wins.
+function restoreCallerStatus(sessionId, prior) {
+  if (!sessionId || !prior || !prior.status || prior.status === 'TESTING') return;
+  const cur = readSession(sessionId);
+  if (!cur || cur.status !== 'TESTING') return;
+  const args = ['--status', prior.status];
+  const w = prior.waitingOn;
+  if ((prior.status === 'WAITING' || prior.status === 'BLOCKED') && w) {
+    if (w.reason) args.push('--waiting-reason', w.reason);
+    if (w.sessions && w.sessions.length) args.push('--waiting-sessions', w.sessions.join(','));
+    if (w.locks && w.locks.length) args.push('--waiting-locks', w.locks.join(','));
+    if (w.resumeWhen) args.push('--resume-when', w.resumeWhen);
+  }
+  heartbeat(sessionId, args);
 }
 
 // ---- human output -------------------------------------------------------
@@ -403,6 +446,10 @@ async function runCommand(name, extraArgs) {
   const covered = alreadyCovered(callerSession, claims);
   const needed = claims.filter((c) => !covered.has(c));
 
+  // The caller's own status is the caller's. The run marks it TESTING while it
+  // holds the tree and puts back what was there when it ends.
+  const callerPrior = callerSession ? readSession(callerSession) : null;
+
   let sessionId = callerSession;
   let ephemeral = false;
   let acquiredLockIds = [];
@@ -412,7 +459,7 @@ async function runCommand(name, extraArgs) {
     const res = acquire(sessionId, workOrder, needed, reason);
     const r = res.json || {};
     if (res.status !== 0) {
-      const map = { 10: 'WAITING_ON_CONCURRENT_WORK', 11: 'BLOCKED_STALE_UNVERIFIED', 12: 'COORDINATION_UNAVAILABLE', 2: 'INVALID', 3: 'COORDINATION_UNAVAILABLE' };
+      const map = { 10: 'WAITING_ON_CONCURRENT_WORK', 11: 'BLOCKED_STALE_UNVERIFIED', 12: 'COORDINATION_UNAVAILABLE', 2: 'INVALID', 3: 'COORDINATION_UNAVAILABLE', 13: 'INVALID', 14: 'INVALID' };
       const result = map[res.status] || 'COORDINATION_UNAVAILABLE';
       if (asJson) {
         console.log(JSON.stringify({
@@ -423,7 +470,7 @@ async function runCommand(name, extraArgs) {
           }))),
         }, null, 2));
       } else if (res.status === 10 || res.status === 11) printBlocked(name, res);
-      else console.error('guarded: coordination unavailable -- ' + (r.error || res.stderr || 'exit ' + res.status));
+      else console.error('guarded: ' + (result === 'INVALID' ? 'claim refused -- ' : 'coordination unavailable -- ') + (r.error || res.stderr || 'exit ' + res.status));
       return CODES[result];
     }
     sessionId = r.sessionId;
@@ -461,6 +508,7 @@ async function runCommand(name, extraArgs) {
     if (safe) {
       release(sessionId, acquiredLockIds);
       if (ephemeral) heartbeat(sessionId, ['--status', 'COMPLETE']);
+      else restoreCallerStatus(callerSession, callerPrior);
     } else {
       heartbeat(sessionId, ['--status', 'BLOCKED', '--notes',
         'interrupted (' + interrupted + ') during a mutating protected run of ' + name +
@@ -492,6 +540,7 @@ async function runCommand(name, extraArgs) {
     exclusiveResources: claims.flatMap((c) => c.exclusive),
     baseline: before.map((b) => ({ repo: b.repo, head: b.head, digest: b.digest, files: b.files, pathspecs: b.pathspecs, includedIgnored: b.ignored })),
     stableTreeHeld: moved.length === 0,
+    verified: !moved.some((m) => m.unverifiable),
     movedDuringRun: moved,
     exitCode: code,
     result: moved.length ? 'COORDINATION_INVARIANT_VIOLATION' : (code === 0 ? 'PASSED' : 'FAILED'),
@@ -509,9 +558,22 @@ async function runCommand(name, extraArgs) {
 
   release(sessionId, acquiredLockIds);
   if (ephemeral) heartbeat(sessionId, ['--status', 'COMPLETE']);
+  else restoreCallerStatus(callerSession, callerPrior);
 
   if (asJson) console.log(JSON.stringify(record, null, 2));
 
+  if (moved.length && moved.every((m) => m.unverifiable)) {
+    console.error('\n' + '='.repeat(72));
+    console.error('COULD NOT VERIFY THE TREE -- NOT CERTIFIED');
+    console.error('');
+    console.error('The protected scope could not be measured, so there is no evidence that it');
+    console.error('held still. A run that checked nothing is not certified:');
+    for (const m of moved) console.error('  ' + m.repo + ': ' + m.detail);
+    console.error('');
+    console.error('The command itself exited ' + code + '. Provenance: ' + provenanceFile);
+    console.error('='.repeat(72) + '\n');
+    return CODES.COORDINATION_INVARIANT_VIOLATION;
+  }
   if (moved.length) {
     console.error('\n' + '='.repeat(72));
     console.error('COORDINATION INVARIANT VIOLATION -- NOT CERTIFIED');
@@ -519,7 +581,7 @@ async function runCommand(name, extraArgs) {
     console.error('This run held a stable-tree TEST claim, and the protected scope changed');
     console.error('underneath it anyway. That should not be possible for a session that went');
     console.error('through .ai/bin/claim, so the result is withheld rather than reported:');
-    for (const m of moved) console.error('  ' + m.repo + ': ' + m.what + (m.from ? ' ' + m.from.slice(0, 8) + ' -> ' + String(m.to).slice(0, 8) : ''));
+    for (const m of moved) console.error('  ' + m.repo + ': ' + m.what + (m.from ? ' ' + m.from.slice(0, 8) + ' -> ' + String(m.to).slice(0, 8) : '') + (m.detail ? ' -- ' + m.detail : ''));
     console.error('');
     console.error('The command itself exited ' + code + '. That answer is not trustworthy.');
     console.error('Provenance: ' + provenanceFile);

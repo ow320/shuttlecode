@@ -227,6 +227,13 @@ function spawn(cmd, root, args) {
   return { stdout: r.stdout || '', stderr: r.stderr || '', status: r.status };
 }
 
+function spawnEnv(cmd, root, args, extra) {
+  const r = require('child_process').spawnSync(process.execPath, [path.join(__dirname, cmd), ...args], {
+    encoding: 'utf8', env: { ...process.env, AI_DIR: root, AI_WORKSPACE_ROOT: L.ROOT, AI_STALE_MINUTES: '20', ...(extra || {}) },
+  });
+  return { stdout: r.stdout || '', stderr: r.stderr || '', status: r.status };
+}
+
 // spawn with content on stdin, for the tools that read a document.
 function spawn2(cmd, root, args, input) {
   const r = require('child_process').spawnSync(process.execPath, [path.join(__dirname, cmd), ...args], {
@@ -865,6 +872,186 @@ const claimCases = [
     },
   },
   {
+    id: 'AR', name: 'An I/O failure mid-transaction rolls back every file the transaction wrote',
+    run(root) {
+      // Simulate ENOSPC on one specific rename inside the commit. The first
+      // failure mode the audit found: two locks, the second rename fails, and
+      // the first lock stayed on disk with no session record behind it.
+      const realRename = fs.renameSync;
+      const failWhen = (pred) => {
+        let n = 0;
+        fs.renameSync = function (from, to) {
+          if (pred(String(to), ++n)) { const e = new Error('ENOSPC: no space left on device, rename'); e.code = 'ENOSPC'; throw e; }
+          return realRename.apply(this, arguments);
+        };
+      };
+      const intoLocks = (to) => path.dirname(to) === path.join(root, 'locks');
+      let lockRenames = 0;
+      const TWO = [{ repo: 'forged-coach', mode: 'WRITE', paths: ['src/booking/**'] },
+        { repo: 'forged-coach', mode: 'WRITE', paths: ['src/marketing/**'] }];
+      let a, b;
+      // (a) a new session: the SECOND lock's rename fails
+      try { failWhen((to) => intoLocks(to) && ++lockRenames === 2); a = L.acquireClaim(req(S1, TWO)); }
+      finally { fs.renameSync = realRename; }
+      const aLocks = lockFiles(root).length;
+      const aSession = fs.existsSync(path.join(root, 'sessions', S1 + '.json'));
+      // (b) an existing session re-claims a lock it holds (rewritten in place)
+      // plus a new one, and the SESSION record's rename fails last.
+      L.acquireClaim(req(S2, [{ repo: 'forged', mode: 'WRITE', paths: ['src/shared/**'] }]));
+      const before = snapshot(root);
+      try {
+        failWhen((to) => path.dirname(to) === path.join(root, 'sessions'));
+        b = L.acquireClaim(req(S2, [{ repo: 'forged', mode: 'WRITE', paths: ['src/shared/**'] },
+          { repo: 'forged', mode: 'WRITE', paths: ['docs/**'] }]));
+      } finally { fs.renameSync = realRename; }
+      const after = snapshot(root);
+      const stray = ['locks', 'sessions'].flatMap((d) => fs.readdirSync(path.join(root, d)).filter((f) => f.includes('.tmp')));
+      const mutexLeft = fs.existsSync(path.join(root, 'runtime', 'claim-mutex'));
+      return {
+        pass: a && a.result === 'INTERNAL_ERROR' && a.exitCode === 3 && a.rolledBack === true && aLocks === 0 && !aSession &&
+          b && b.result === 'INTERNAL_ERROR' && b.rolledBack === true && before === after && stray.length === 0 && !mutexLeft,
+        detail: '(a) 2nd lock rename fails -> ' + (a && a.result) + ' rolledBack=' + (a && a.rolledBack) + ', ' + aLocks +
+          ' lock(s) and ' + (aSession ? 'a' : 'no') + ' session record left | (b) session rename fails after rewriting a held lock -> ' +
+          (b && b.result) + ' rolledBack=' + (b && b.rolledBack) + ', records byte-identical to before: ' + (before === after) +
+          ', ' + stray.length + ' temp remnant(s), mutex released: ' + !mutexLeft,
+      };
+    },
+  },
+  {
+    id: 'AS', name: 'A session id is not a credential: a live owner\'s session cannot be reused by another process',
+    run(root) {
+      // A live process that is NOT an ancestor of this one stands in for the
+      // agent that registered the session.
+      const holder = require('child_process').spawn(process.execPath, ['-e', 'setTimeout(()=>{},60000)'], { stdio: 'ignore' });
+      try {
+        const P = holder.pid;
+        const sf = path.join(root, 'sessions', S1 + '.json');
+        const a = L.acquireClaim(req(S1, BOOKING, { pid: P }));
+        const tok = a.ownerToken;
+        const rec0 = fs.readFileSync(sf, 'utf8');
+        // An unrelated process names S1, asks for overlapping paths, and gives its own pid.
+        const hijack = L.acquireClaim(req(S1, [{ repo: 'forged-coach', mode: 'WRITE', paths: ['src/**'] }], { pid: process.pid }));
+        const rec1 = fs.readFileSync(sf, 'utf8');
+        const WIDE = ['--session', S1, '--work-order', 'WO-9999', '--repo', 'forged-coach', '--path', 'src/**', '--mode', 'WRITE', '--json'];
+        const cli = spawnEnv('claim', root, WIDE, { AI_SESSION_TOKEN: '' });
+        const wrongTok = spawnEnv('claim', root, [...WIDE, '--owner-token', 'not-the-token'], { AI_SESSION_TOKEN: '' });
+        // Proof of ownership: the token, or the registering pid itself.
+        const withTok = spawnEnv('claim', root, WIDE, { AI_SESSION_TOKEN: tok || '' });
+        const byPid = L.acquireClaim(req(S1, [{ repo: 'forged-coach', mode: 'WRITE', paths: ['docs/**'] }], { pid: P }));
+        const rec = JSON.parse(fs.readFileSync(sf, 'utf8'));
+        // The legitimate owner's own descendants keep working with no token at
+        // all: a nested claim, a heartbeat, a handoff (this process is S2's pid).
+        L.acquireClaim(req(S2, [{ repo: 'agency-site', mode: 'WRITE', paths: ['x/**'] }]));
+        wo(root, 'WO-9990');
+        const kid = spawnEnv('claim', root, ['--session', S2, '--work-order', 'WO-9999', '--repo', 'agency-site', '--path', 'y/**', '--mode', 'WRITE', '--json'], { AI_SESSION_TOKEN: '' });
+        const hb = spawnEnv('heartbeat', root, [S2, '--json'], { AI_SESSION_TOKEN: '' });
+        const ho = spawn2('handoff', root, ['write', '--work-order', 'WO-9990', '--session', S2, '--json'], '# h\n');
+        return {
+          pass: a.result === 'ACQUIRED' && !!tok && !rec0.includes(tok) &&
+            hijack.result === 'SESSION_NOT_OWNED' && hijack.exitCode === 13 && rec1 === rec0 &&
+            cli.status === 13 && wrongTok.status === 13 && withTok.status === 0 && byPid.exitCode === 0 && rec.pid === P &&
+            kid.status === 0 && hb.status === 0 && ho.status === 0,
+          detail: 'S1 held by live pid ' + P + ': another process naming S1 -> ' + hijack.result + ' (exit ' + hijack.exitCode +
+            '), record untouched: ' + (rec1 === rec0) + '; CLI without token ' + cli.status + ', wrong token ' + wrongTok.status +
+            ', with token ' + withTok.status + ', as pid ' + P + ' ' + byPid.exitCode + '; recorded pid still ' + rec.pid +
+            '; token stored only as a hash: ' + !!(tok && !rec0.includes(tok)) + ' | owner\'s descendants: claim ' + kid.status +
+            ', heartbeat ' + hb.status + ', handoff write ' + ho.status,
+        };
+      } finally { holder.kill(); }
+    },
+  },
+  {
+    id: 'AT', name: 'A claim never resurrects a finished session, and keeps a live session\'s own status',
+    run(root) {
+      const S3 = 's-20260923-0101-0003';
+      const S4 = 's-20260923-0101-0004';
+      L.acquireClaim(req(S1, BOOKING));
+      spawn('heartbeat', root, [S1, '--status', 'COMPLETE']); // lock deliberately NOT released
+      const before = snapshot(root);
+      const again = L.acquireClaim(req(S1, BOOKING));
+      const after = snapshot(root);
+      // The leftover lock stays inert: its owner said it was finished.
+      const other = L.acquireClaim(req(S2, BOOKING));
+      // A TESTING session that widens its claim is still TESTING.
+      L.acquireClaim(req(S3, [{ repo: 'forged', mode: 'WRITE', paths: ['a/**'] }]));
+      spawn('heartbeat', root, [S3, '--status', 'TESTING']);
+      L.acquireClaim(req(S3, [{ repo: 'forged', mode: 'WRITE', paths: ['b/**'] }]));
+      const t = JSON.parse(fs.readFileSync(path.join(root, 'sessions', S3 + '.json'), 'utf8'));
+      // A WAITING session that acquires is working again, and stops saying it waits.
+      L.acquireClaim(req(S4, [{ repo: 'forged', mode: 'WRITE', paths: ['c/**'] }]));
+      spawn('heartbeat', root, [S4, '--status', 'WAITING', '--waiting-reason', 'held elsewhere']);
+      L.acquireClaim(req(S4, [{ repo: 'forged', mode: 'WRITE', paths: ['d/**'] }]));
+      const w = JSON.parse(fs.readFileSync(path.join(root, 'sessions', S4 + '.json'), 'utf8'));
+      return {
+        pass: again.result === 'SESSION_TERMINAL' && again.exitCode === 14 && before === after &&
+          other.result === 'ACQUIRED' && t.status === 'TESTING' && w.status === 'ACTIVE' && w.waitingOn === null,
+        detail: 'claim under a COMPLETE session -> ' + again.result + ' (exit ' + again.exitCode + '), records unchanged: ' +
+          (before === after) + ', its leftover lock still inert (' + other.result + ' for another session); TESTING stays ' +
+          t.status + '; WAITING that acquires -> ' + w.status + ', waitingOn=' + JSON.stringify(w.waitingOn),
+      };
+    },
+  },
+  {
+    id: 'AU', name: 'Heartbeat writes atomically, inside the mutex, and never brings back a released lock',
+    run(root) {
+      L.acquireClaim(req(S1, BOOKING));
+      const sf = path.join(root, 'sessions', S1 + '.json');
+      const lf = path.join(root, 'locks', lockFiles(root)[0]);
+      const ino = () => [fs.statSync(sf).ino, fs.statSync(lf).ino];
+      const i0 = ino();
+      const hb = spawn('heartbeat', root, [S1, '--json']);
+      const i1 = ino();
+      const atomic = i1[0] !== i0[0] && i1[1] !== i0[1]; // rename replaces the inode; writeFileSync does not
+      // With the mutex held, neither a heartbeat nor a release may touch the
+      // records: that serialisation is what makes "read lock, lock released,
+      // write it back" impossible.
+      const mdir = writeMutex(root, { sessionId: S2, pid: process.pid, host: os.hostname(), acquiredAt: new Date().toISOString() });
+      const before = snapshot(root);
+      const busyBeat = spawnEnv('heartbeat', root, [S1, '--json'], { AI_MUTEX_TIMEOUT_MS: '300' });
+      const busyRel = spawnEnv('claim', root, ['--session', S1, '--release-all', '--json'], { AI_MUTEX_TIMEOUT_MS: '300' });
+      const after = snapshot(root);
+      fs.rmSync(mdir, { recursive: true, force: true });
+      // Mutex free: release, then a heartbeat. The lock stays gone.
+      const rel = spawn('claim', root, ['--session', S1, '--release-all', '--json']);
+      const hb2 = spawn('heartbeat', root, [S1, '--json']);
+      return {
+        pass: hb.status === 0 && atomic && busyBeat.status === 12 && busyRel.status === 12 && before === after &&
+          rel.status === 0 && hb2.status === 0 && lockFiles(root).length === 0,
+        detail: 'heartbeat replaced both files by rename: ' + atomic + '; with the mutex held, heartbeat exits ' + busyBeat.status +
+          ' and release exits ' + busyRel.status + ', records unchanged: ' + (before === after) +
+          '; after release a heartbeat leaves ' + lockFiles(root).length + ' lock(s)',
+      };
+    },
+  },
+  {
+    id: 'AV', name: 'Every spelling of a held path is the held path; spellings that escape are refused',
+    run(root) {
+      L.acquireClaim(req(S1, [{ repo: 'forged', mode: 'WRITE', paths: ['company/lib/**'] }]));
+      const ask = (p) => L.acquireClaim(req(S2, [{ repo: 'forged', mode: 'WRITE', paths: [p] }]));
+      const SAME = ['Company/lib/x.mjs', 'docs/../company/lib/x.mjs', 'company//lib/x.mjs', './company/./lib/x.mjs',
+        'COMPANY/LIB/**', 'company/lib/../lib/x.mjs', 'company/{lib,other}/x.mjs', '/company/lib/x.mjs'];
+      const same = SAME.map((p) => [p, ask(p).result]);
+      const ESCAPE = ['../forged-coach/src/x.ts', 'company/../../x', 'company/*/../x'];
+      const escape = ESCAPE.map((p) => [p, ask(p)]);
+      // ...and the fix does not over-block what is genuinely elsewhere.
+      const FREE = ['company/other/x.mjs', 'docs/../company/libx.mjs'];
+      const free = FREE.map((p) => [p, ask(p).result]);
+      const routeGroups = !L.pathsOverlap(['app/(marketing)/**'], ['app/(admin)/**']);
+      const bad = [
+        ...same.filter(([, r]) => r !== 'BLOCKED').map(([p, r]) => p + '=' + r),
+        ...escape.filter(([, r]) => r.result !== 'INVALID' || r.exitCode !== 2).map(([p, r]) => p + '=' + r.result),
+        ...free.filter(([, r]) => r !== 'ACQUIRED').map(([p, r]) => p + '=' + r),
+      ];
+      return {
+        pass: bad.length === 0 && routeGroups,
+        detail: bad.length ? 'wrong: ' + bad.join(', ')
+          : SAME.length + ' respellings of company/lib/x.mjs (case, //, ./, .., braces, leading /) all BLOCKED; ' +
+            ESCAPE.length + ' escaping or unresolvable ".." patterns INVALID; ' + FREE.length +
+            ' genuinely different paths still ACQUIRED; route groups app/(a) vs app/(b) independent: ' + routeGroups,
+      };
+    },
+  },
+  {
     id: 'V', name: 'Release removes only your own locks',
     run(root) {
       L.acquireClaim(req(S1, BOOKING));
@@ -1393,6 +1580,57 @@ const guardCases = [
         pass: !!first && !!later && later > first && code === 0 && guardLocks(g).length === 0,
         detail: 'lock heartbeat advanced during the run (' + String(first).slice(11, 23) + ' -> ' +
           String(later).slice(11, 23) + '), and the run ended with the claim released, so nothing goes on beating',
+      };
+    },
+  },
+  {
+    id: 'BR', name: 'A tree that cannot be measured is never certified, even when nothing "changed"',
+    run() {
+      // A plain directory, like realtor-site-template: git cannot list it
+      // before the run or after it. Both digests were null, null === null, and
+      // the run used to come back certified having checked nothing.
+      const g = guardWs({ check: { run: MARK, stableTree: true, why: 'fixture' } });
+      fs.rmSync(path.join(g.repo, '.git'), { recursive: true, force: true });
+      const r = guard(g, ['run', 'check', '--json']);
+      const rec = r.json || {};
+      const un = (rec.movedDuringRun || []).find((m) => m.what === 'unverifiable');
+      return {
+        g,
+        pass: ranMarker(g) && r.status === 24 && rec.result === 'COORDINATION_INVARIANT_VIOLATION' &&
+          rec.certified === false && rec.verified === false && rec.testsRun === true && !!un && guardLocks(g).length === 0,
+        detail: 'command ran and exited ' + rec.exitCode + '; result=' + rec.result + ' (exit ' + r.status + '), certified=' +
+          rec.certified + ', verified=' + rec.verified + ': ' + (un ? un.detail : 'NO unverifiable entry'),
+      };
+    },
+  },
+  {
+    id: 'BS', name: 'A nested run hands the caller\'s session back in the status it found it',
+    run() {
+      const caller = 's-20260923-0101-0fab';
+      const beat = (g, args) => require('child_process').spawnSync(process.execPath, [path.join(__dirname, 'heartbeat'), caller, ...args],
+        { encoding: 'utf8', env: guardEnv(g) });
+      const status = (g) => JSON.parse(fs.readFileSync(path.join(g.ai, 'sessions', caller + '.json'), 'utf8'));
+      // (a) the caller's claim already covers the suite: reused.
+      const a = guardWs({ check: { run: MARK, stableTree: true, why: 'fixture', claims: [{ repo: 'fixture', paths: ['src/**'] }] } });
+      otherClaim(a, caller, 'repo=fixture;mode=TEST;stableTree=true;paths=**');
+      beat(a, ['--status', 'INSPECTING']);
+      const ra = guard(a, ['run', 'check', '--json'], { AI_SESSION_ID: caller, AI_WORK_ORDER: 'WO-9002' });
+      const sa = status(a);
+      fs.rmSync(a.ws, { recursive: true, force: true });
+      // (b) the suite has to widen the caller's ownership, which is a claim
+      // under the caller's session -- the path that used to leave it TESTING.
+      const b = guardWs({ check: { run: MARK, stableTree: true, why: 'fixture', claims: [{ repo: 'fixture', paths: ['**'] }] } });
+      otherClaim(b, caller, 'repo=fixture;mode=TEST;stableTree=true;paths=src/**');
+      beat(b, ['--status', 'WAITING', '--waiting-reason', 'waiting on the owner', '--resume-when', 'owner replies']);
+      const rb = guard(b, ['run', 'check', '--json'], { AI_SESSION_ID: caller, AI_WORK_ORDER: 'WO-9002' });
+      const sb = status(b);
+      return {
+        g: b,
+        pass: ra.status === 0 && sa.status === 'INSPECTING' && rb.status === 0 && (rb.json || {}).certified === true &&
+          sb.status === 'WAITING' && !!sb.waitingOn && sb.waitingOn.reason === 'waiting on the owner' &&
+          sb.waitingOn.resumeWhen === 'owner replies',
+        detail: 'reused claim: caller INSPECTING before, ' + sa.status + ' after | widened claim: caller WAITING before, ' +
+          sb.status + ' after, waitingOn=' + JSON.stringify(sb.waitingOn),
       };
     },
   },
