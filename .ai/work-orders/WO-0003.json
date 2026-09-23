@@ -1,0 +1,40 @@
+{
+  "id": "WO-0003",
+  "title": "Eliminate agent instruction drift",
+  "description": "AGENTS.md appeared at the workspace root during WO-0002 as a copy of the pre-WO-0002 CLAUDE.md, carrying the superseded manual lock-writing workflow. An agent reading it could bypass atomic acquisition. Collapse every workspace instruction entry point onto one canonical protocol, make manual lock creation explicitly unsupported, and remove the claim-check naming hazard. Workspace instruction files and coordination tooling only; no application repository is touched.",
+  "owner": "s-20260923-0104-380f",
+  "requestedBy": "owner",
+  "repos": [
+    "."
+  ],
+  "scope": [
+    ".:.ai/**",
+    ".:CLAUDE.md",
+    ".:AGENTS.md"
+  ],
+  "status": "COMPLETE",
+  "dependencies": [
+    "WO-0001",
+    "WO-0002"
+  ],
+  "blockers": [],
+  "createdAt": "2026-09-23T01:04:44Z",
+  "updatedAt": "2026-09-23T01:14:11Z",
+  "results": {
+    "commits": [
+      ".@<sha1> \u2014 Collapse agent instructions onto one canonical protocol"
+    ],
+    "tests": [
+      ".ai/bin/selftest conflict engine \u2014 PASS 14/14 (retargeted to claim-preview, cases unchanged)",
+      ".ai/bin/selftest claim transactions \u2014 PASS 18/18 (12 from WO-0002 plus W,X,Y,Z,AA,AB)",
+      ".ai/bin/selftest multi-process races \u2014 PASS, 240 races across 8 scenarios",
+      ".ai/bin/racetest --sabotage \u2014 FAILS as required (falsification control intact)",
+      "Claude Code does NOT load AGENTS.md \u2014 verified with both-files and single-file fixtures, tools denied",
+      "Child-repo session reports claim as the only acquisition path, preview as advisory, manual locks prohibited \u2014 verified from technic-ppf-studio with tools denied"
+    ],
+    "handoffs": [
+      ".ai/handoffs/WO-0003-s-20260923-0104-380f.md"
+    ],
+    "notes": "AGENTS.md provenance: created 2026-09-22 18:38:11 local, untracked, byte-identical to CLAUDE.md at b539c19 except one deliberate filename substitution; creator PROVENANCE UNKNOWN (no transcript or shell history record). Claude Code does not read AGENTS.md, so the exposure was to other runtimes and to humans. claim-check retained as a deprecating wrapper because no proof existed that nothing calls it. Remaining limitation: no non-Claude runtime is available to test AGENTS.md consumption, and nothing enforces the one-copy rule except selftest case AB."
+  }
+}

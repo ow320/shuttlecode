@@ -4,38 +4,69 @@ This directory is a **workspace containing several independent git
 repositories**, not a single project. Multiple AI sessions work here at the same
 time, routinely. Assume concurrency even when nobody mentions it.
 
+**This file is the single canonical protocol for this workspace.** `AGENTS.md`
+at the root is a short pointer to it, not a second copy — do not duplicate these
+rules into that file or anywhere else. A second copy drifts, and then the two
+quietly disagree.
+
 These instructions are inherited by sessions started in any subdirectory,
 including inside a child repository. (Verified 2026-09-23: a session started in a
 child repo loads this file; a child repo's own `CLAUDE.md` adds to it rather than
-replacing it.)
+replacing it. Claude Code does **not** load `AGENTS.md` — also verified.)
 
-## Before you write anything
+## Startup procedure
 
-```bash
-.ai/bin/status                                    # 1. who else is here
-                                                  # 2. work out your task / work order
-.ai/bin/claim --session <id> --work-order WO-XXXX \
-              --repo <key> --path '<glob>' --mode WRITE
+1. Read this file.
+2. `.ai/bin/status` — who else is working here, and what is claimed.
+3. Identify the work order you are working under, or create one in
+   `.ai/work-orders/`.
+4. *Optional, for planning only:* `.ai/bin/claim-preview` to see whether paths
+   currently look free.
+5. **Acquire ownership atomically:**
+
+   ```bash
+   .ai/bin/claim --session <id> --work-order WO-XXXX \
+                 --repo <key> --path '<glob>' --mode WRITE
+   ```
+
+6. **Only after `claim` returns success may you write.**
+7. Heartbeat while active: `.ai/bin/heartbeat <id>`.
+8. Re-check before anything sensitive — a deploy, a migration, a long test, a
+   commit. State moves under you.
+9. Release and hand off when finished:
+   `.ai/bin/heartbeat <id> --status COMPLETE --release`, plus a handoff in
+   `.ai/handoffs/`.
+
+### What does *not* grant permission to write
+
+- **`.ai/bin/status`** — a report. Grants nothing.
+- **`.ai/bin/claim-preview`** (and its deprecated alias `.ai/bin/claim-check`) —
+  advisory. It says whether a claim *looks* free at one instant and reserves
+  nothing. Another session can take those exact paths a millisecond later.
+- **Having a session record** — registration is not ownership.
+- **Hand-writing a file into `.ai/locks/`** — see the prohibition below.
+
+Only a successful `.ai/bin/claim` grants ownership.
+
 ```
-
-`claim` registers your session and takes your locks in one atomic transaction.
-**Exit 0 is the only thing that permits you to write.** Then edit, heartbeat
-while you work (`.ai/bin/heartbeat <id>`), and release at completion or handoff
-(`.ai/bin/heartbeat <id> --status COMPLETE --release`).
-
-`.ai/bin/claim-check` answers a read-only question — *would this look safe right
-now?* — and **reserves nothing**. Passing it is not permission to write; between
-its answer and your first edit another session can take the same paths. Use it
-for planning and for deciding what to do while blocked, never as a green light.
-
-```
-WRONG:  claim-check  ->  edit files
-RIGHT:  claim        ->  edit files
+WRONG:  claim-preview  ->  edit files
+RIGHT:  claim          ->  edit files
 ```
 
 Exit codes: `0` acquired · `10` blocked · `11` blocked by a stale claim
 (investigate, never steal) · `12` coordination mutex busy, retry · `2` malformed
 request · `3` internal error. Add `--json` for machine-readable output.
+
+### Never hand-create ownership records
+
+Do **not** create files in `.ai/locks/`, and do not write a session + lock pair
+by hand, in order to take ownership. Doing so is exactly the read-decide-write
+sequence that lets two agents both conclude the same paths are free — the race
+that `.ai/bin/claim` was built to eliminate. Manual creation is not a supported
+acquisition path.
+
+*Reading* those files, or editing a record you already own for administrative
+reasons, is fine. Acquiring by writing them is not.
 
 The full protocol — record schemas, lock modes, the conflict matrix, how
 acquisition is made atomic, crash and recovery behaviour, handoffs — is in

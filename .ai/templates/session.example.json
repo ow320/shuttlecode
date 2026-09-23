@@ -9,11 +9,20 @@
   "startedAt": "2026-09-23T00:19:10Z",
   "heartbeatAt": "2026-09-23T00:19:10Z",
   "workspaceRoot": "/Users/oscar/Training App",
-  "repos": ["forged-coach"],
-  "branch": { "forged-coach": "feature/forged-sports-coach" },
-  "startingHead": { "forged-coach": "02ab12c" },
-  "claimedPaths": ["forged-coach:src/booking/**"],
+  "repos": [
+    "forged-coach"
+  ],
+  "branch": {
+    "forged-coach": "feature/forged-sports-coach"
+  },
+  "startingHead": {
+    "forged-coach": "02ab12c"
+  },
+  "claimedPaths": [
+    "forged-coach:src/booking/**"
+  ],
   "waitingOn": null,
   "notes": "",
-  "endedAt": null
+  "endedAt": null,
+  "_note": "Illustration of the record shape that .ai/bin/claim writes. Do NOT hand-create session records to acquire ownership -- that is the read-decide-write race WO-0002 eliminated. Use .ai/bin/claim."
 }

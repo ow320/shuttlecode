@@ -122,7 +122,7 @@ function text() {
     for (const r of unknownDirty) out.push('  repo ' + r.repo + ' (' + r.branch + ') has ' + r.dirtyCount + ' uncommitted change(s) and no lock');
   }
   out.push('');
-  out.push('WHAT MAY I TOUCH? Run: .ai/bin/claim-check --repo <key> --paths "<glob>" --mode WRITE');
+  out.push('WHAT MAY I TOUCH? .ai/bin/claim-preview --repo <key> --paths "<glob>" --mode WRITE  (advisory)' + '\n                  Ownership comes only from: .ai/bin/claim');
   return out.join('\n');
 }
 

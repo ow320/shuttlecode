@@ -55,12 +55,18 @@ function lock(id, sid, o) {
   }, null, 2));
 }
 
+const FROM_PREVIEW = {
+  WOULD_ALLOW: 'ALLOW',
+  WOULD_BLOCK: 'BLOCKED',
+  WOULD_BLOCK_STALE_UNVERIFIED: 'BLOCKED_STALE_UNVERIFIED',
+};
 function ask(args) {
-  const res = require('child_process').spawnSync(process.execPath, [path.join(__dirname, 'claim-check'), ...args, '--json'], {
+  const res = require('child_process').spawnSync(process.execPath, [path.join(__dirname, 'claim-preview'), ...args, '--json'], {
     encoding: 'utf8', env: { ...process.env, AI_DIR: tmp, AI_WORKSPACE_ROOT: REAL_ROOT, AI_STALE_MINUTES: '20' },
   });
-  if (!res.stdout) throw new Error('claim-check produced no output: ' + res.stderr);
-  return JSON.parse(res.stdout);
+  if (!res.stdout) throw new Error('claim-preview produced no output: ' + res.stderr);
+  const out = JSON.parse(res.stdout);
+  return { ...out, decision: FROM_PREVIEW[out.result] || out.result };
 }
 
 function reset() {
@@ -209,6 +215,31 @@ const req = (sessionId, claims, extra) => ({
 const S1 = 's-20260923-0101-0001';
 const S2 = 's-20260923-0101-0002';
 const BOOKING = [{ repo: 'forged-coach', mode: 'WRITE', paths: ['src/booking/**'] }];
+
+function spawn(cmd, root, args) {
+  const r = require('child_process').spawnSync(process.execPath, [path.join(__dirname, cmd), ...args], {
+    encoding: 'utf8', env: { ...process.env, AI_DIR: root, AI_WORKSPACE_ROOT: L.ROOT, AI_STALE_MINUTES: '20' },
+  });
+  return { stdout: r.stdout || '', stderr: r.stderr || '', status: r.status };
+}
+
+function preview(root, args) {
+  const r = spawn('claim-preview', root, [...args, '--json']);
+  let json = {};
+  try { json = JSON.parse(r.stdout); } catch { json = { result: 'UNPARSEABLE', raw: r.stdout, err: r.stderr }; }
+  return { ...r, json };
+}
+
+// Byte-level snapshot of all coordination records, to prove nothing moved.
+function snapshot(root) {
+  const parts = [];
+  for (const sub of ['sessions', 'locks']) {
+    for (const f of fs.readdirSync(path.join(root, sub)).sort()) {
+      parts.push(sub + '/' + f + ':' + fs.readFileSync(path.join(root, sub, f), 'utf8'));
+    }
+  }
+  return parts.join('\n');
+}
 
 // A pid that is guaranteed dead: start a process, wait for it to exit.
 function deadPid() {
@@ -381,6 +412,111 @@ const claimCases = [
     },
   },
   {
+    id: 'W', name: 'Preview of a free claim: WOULD_ALLOW, and it acquires nothing',
+    run(root) {
+      const r = preview(root, ['--repo', 'forged-coach', '--paths', 'src/booking/**', '--mode', 'WRITE']);
+      return {
+        pass: r.json.result === 'WOULD_ALLOW' && r.json.ownershipAcquired === false &&
+          r.json.advisoryOnly === true && r.json.sessionRegistered === false &&
+          r.json.nextAction === '.ai/bin/claim' && r.status === 0 &&
+          lockFiles(root).length === 0 && fs.readdirSync(path.join(root, 'sessions')).length === 0,
+        detail: r.json.result + ', ownershipAcquired=' + r.json.ownershipAcquired +
+          ', ' + lockFiles(root).length + ' lock(s) and 0 session record(s) created',
+      };
+    },
+  },
+  {
+    id: 'X', name: 'Preview of a contended claim: WOULD_BLOCK, and it mutates nothing',
+    run(root) {
+      L.acquireClaim(req(S1, BOOKING));
+      const before = snapshot(root);
+      const r = preview(root, ['--repo', 'forged-coach', '--paths', 'src/booking/**', '--mode', 'WRITE', '--session', S2]);
+      const after = snapshot(root);
+      return {
+        pass: r.json.result === 'WOULD_BLOCK' && r.status === 10 &&
+          r.json.ownershipAcquired === false && before === after,
+        detail: r.json.result + ' (exit ' + r.status + '), coordination state byte-identical afterwards: ' + (before === after),
+      };
+    },
+  },
+  {
+    id: 'Y', name: 'Preview is not authorisation: a competing claim can land in between',
+    run(root) {
+      // 1. A previews and is told it looks free.
+      const a1 = preview(root, ['--repo', 'forged-coach', '--paths', 'src/booking/**', '--mode', 'WRITE', '--session', S1]);
+      // 2. B actually claims it.
+      const b = L.acquireClaim(req(S2, BOOKING));
+      // 3. A now tries to claim what the preview said was free.
+      const a2 = L.acquireClaim(req(S1, BOOKING));
+      return {
+        pass: a1.json.result === 'WOULD_ALLOW' && b.result === 'ACQUIRED' &&
+          a2.result === 'BLOCKED' && a2.exitCode === 10,
+        detail: 'A previewed ' + a1.json.result + ' -> B ' + b.result + ' -> A ' + a2.result +
+          ' (exit ' + a2.exitCode + '). This is correct behaviour, not a bug.',
+      };
+    },
+  },
+  {
+    id: 'Z', name: 'Deprecated claim-check forwards to claim-preview and warns on stderr',
+    run(root) {
+      const r = spawn('claim-check', root, ['--repo', 'forged-coach', '--paths', 'src/booking/**', '--mode', 'WRITE', '--json']);
+      let parsed = null;
+      try { parsed = JSON.parse(r.stdout); } catch { /* stdout must stay clean JSON */ }
+      return {
+        pass: /DEPRECATED/.test(r.stderr) && !!parsed && parsed.result === 'WOULD_ALLOW' &&
+          parsed.ownershipAcquired === false && r.status === 0 && lockFiles(root).length === 0,
+        detail: 'stderr warns, stdout stays parseable JSON (' + (parsed && parsed.result) +
+          '), exit ' + r.status + ', ' + lockFiles(root).length + ' lock(s) created',
+      };
+    },
+  },
+  {
+    id: 'AA', name: 'No advisory command can ever report an acquisition result',
+    run(root) {
+      const outs = [
+        preview(root, ['--repo', 'forged-coach', '--paths', 'a/**', '--mode', 'WRITE']),
+        preview(root, ['--repo', 'forged-coach', '--paths', 'a/**', '--mode', 'READ']),
+        preview(root, ['--repo', 'icon-badminton-site', '--mode', 'DEPLOY', '--env', 'icon-production']),
+      ];
+      const ACQUISITION = ['ACQUIRED', 'ALREADY_OWNED'];
+      const badResult = outs.filter((r) => ACQUISITION.includes(r.json.result));
+      const badFlag = outs.filter((r) => r.json.ownershipAcquired !== false || r.json.advisoryOnly !== true);
+      // The human-readable form must carry the warning too, not just the JSON.
+      const human = spawn('claim-preview', root, ['--repo', 'forged-coach', '--paths', 'a/**', '--mode', 'WRITE']);
+      const shouts = /PREVIEW ONLY -- NO OWNERSHIP ACQUIRED\./.test(human.stdout);
+      return {
+        pass: badResult.length === 0 && badFlag.length === 0 && shouts,
+        detail: outs.length + ' previews: none used acquisition vocabulary (' +
+          outs.map((r) => r.json.result).join(', ') + '), all set ownershipAcquired=false, ' +
+          'and the human-readable form leads with the no-ownership banner: ' + shouts,
+      };
+    },
+  },
+  {
+    id: 'AB', name: 'Workspace instruction files converge on one protocol',
+    run() {
+      const root = L.ROOT;
+      const claudeMd = fs.readFileSync(path.join(root, 'CLAUDE.md'), 'utf8');
+      const agentsMd = fs.readFileSync(path.join(root, 'AGENTS.md'), 'utf8');
+      // AGENTS.md must point at CLAUDE.md and stay small enough that it cannot
+      // become a second protocol.
+      const points = /CLAUDE\.md/.test(agentsMd);
+      const small = agentsMd.length < claudeMd.length * 0.75;
+      // Neither may tell an agent to hand-write ownership records. The phrases
+      // below are the ones the superseded workflow actually used.
+      const stale = /(register a session (record )?in `?\.ai\/sessions|take a lock in `?\.ai\/locks|[Ww]rite a lock per claim)/;
+      const clean = !stale.test(claudeMd) && !stale.test(agentsMd);
+      // Both must name claim as the acquisition path.
+      const namesClaim = /\.ai\/bin\/claim\b/.test(claudeMd) && /\.ai\/bin\/claim\b/.test(agentsMd);
+      return {
+        pass: points && small && clean && namesClaim,
+        detail: 'AGENTS.md points to CLAUDE.md: ' + points + ', stays small: ' + small +
+          ' (' + agentsMd.length + ' vs ' + claudeMd.length + ' bytes), no manual-acquisition phrasing: ' +
+          clean + ', both name .ai/bin/claim: ' + namesClaim,
+      };
+    },
+  },
+  {
     id: 'V', name: 'Release removes only your own locks',
     run(root) {
       L.acquireClaim(req(S1, BOOKING));
@@ -403,6 +539,7 @@ for (const c of claimCases) {
   const root = freshRoot();
   let r;
   try { r = c.run(root); } catch (err) { r = { pass: false, detail: 'threw: ' + (err && err.message) }; }
+  L.setAiDir(root); // AB reads the live workspace; put the library back afterwards
   if (!r.pass) claimFailed++;
   console.log((r.pass ? 'PASS  ' : 'FAIL  ') + pad(c.id, 4) + c.name);
   console.log('        ' + r.detail);

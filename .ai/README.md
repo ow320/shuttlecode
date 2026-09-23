@@ -30,17 +30,35 @@ you write.
 5. Edit. Heartbeat while you work.
 6. Release at completion or handoff.
 
-### `claim` grants ownership. `claim-check` does not.
+### `claim` grants ownership. Nothing else does.
 
-`claim-check` answers a read-only question — *would this look safe right now?* —
-and **reserves nothing**. Between its answer and your first edit, another session
-can take the same paths. It is useful for planning, for reporting, and for
-deciding what to do while blocked. It is not permission.
+`claim-preview` answers a read-only question — *would this look safe right
+now?* — and **reserves nothing**. Between its answer and your first edit,
+another session can take the same paths. It is useful for planning, for
+reporting, and for deciding what to do while blocked. It is not permission.
+Neither is `status`, and neither is having a session record.
 
 ```
-WRONG:  claim-check  ->  edit files
-RIGHT:  claim        ->  edit files
+WRONG:  claim-preview  ->  edit files
+RIGHT:  claim          ->  edit files
 ```
+
+`claim-check` is a deprecated alias of `claim-preview`. It forwards its
+arguments and exit codes unchanged and prints a deprecation notice on stderr.
+It was renamed because the old name reads like an authorisation command.
+
+### Never hand-create ownership records
+
+Do **not** write files into `.ai/locks/`, and do not create a session + lock
+pair by hand, in order to take ownership. That is precisely the
+read-decide-write sequence that lets two agents both conclude the same paths
+are free — the race `claim` exists to eliminate. Manual creation is not a
+supported acquisition path, and a hand-written lock will not have been
+evaluated against anything.
+
+Reading those files to understand the current state is fine, and so is editing
+a record you already own for administrative reasons. Acquiring by writing them
+is not.
 
 Being allowed to claim a path is **not** permission to overwrite whatever you
 find inside it. If a file there changed unexpectedly, find out whose it is first.
@@ -67,7 +85,7 @@ files you own, write `.ai/handoffs/<WO>-<sessionId>.md` from
 | `README.md` | this protocol | yes |
 | `schemas/` | JSON Schemas for the three record types | yes |
 | `templates/` | handoff template, example records | yes |
-| `bin/` | `claim` (the only way to acquire ownership), `status`, `claim-check`, `heartbeat`, `selftest`, `racetest` | yes |
+| `bin/` | `claim` (the only way to acquire ownership), `status`, `claim-preview`, `claim-check` (deprecated alias), `heartbeat`, `selftest`, `racetest` | yes |
 | `work-orders/WO-XXXX.json` | what was asked, decided, and delivered | yes |
 | `handoffs/<WO>-<sid>.md` | what was actually done, for the next session | yes |
 | `sessions/<sid>.json` | who is working right now | **no** — ephemeral |
@@ -295,7 +313,8 @@ Refresh while you work:
 ```
 
 A heartbeat older than `AI_STALE_MINUTES` (default 20) marks a session
-`STALE_UNVERIFIED`, and `claim-check` returns `BLOCKED_STALE_UNVERIFIED`.
+`STALE_UNVERIFIED`; `claim` returns `BLOCKED_STALE_UNVERIFIED` and
+`claim-preview` returns `WOULD_BLOCK_STALE_UNVERIFIED`.
 
 **A stale heartbeat is not authority to delete, reset, clean up or take over
 anything.** Absence of a heartbeat is absence of evidence, not evidence of
@@ -336,7 +355,7 @@ child repositories.
 ## Verification
 
 ```bash
-.ai/bin/selftest              # everything: 26 cases + 240 multi-process races
+.ai/bin/selftest              # everything: 32 cases + 240 multi-process races
 .ai/bin/selftest --no-race    # decision logic only, ~1s
 .ai/bin/racetest --races 1000 # scale the headline race
 .ai/bin/racetest --sabotage   # falsification control (see below)
@@ -345,8 +364,9 @@ child repositories.
 Three suites:
 
 1. **Conflict engine** — 14 cases over the decision logic.
-2. **Claim transactions** — 12 cases over atomicity, idempotency, malformed
-   input, mutex contention and recovery, and crash remnants.
+2. **Claim transactions** — 18 cases over atomicity, idempotency, malformed
+   input, mutex contention and recovery, crash remnants, and the advisory/
+   acquisition boundary.
 3. **Multi-process races** — real concurrent OS processes competing for the same
    claim through a tight barrier, across 8 scenarios.
 
@@ -364,6 +384,27 @@ harness has stopped proving anything and must be fixed before its green results
 mean anything.
 
 ---
+
+## Instruction surfaces
+
+There is **one** canonical protocol: `CLAUDE.md` at the workspace root, with the
+detail in this file. Everything else that an agent might read must be a pointer
+to it, never a copy.
+
+| file | role |
+|---|---|
+| `CLAUDE.md` | canonical. Loaded automatically by Claude Code in this directory and every subdirectory, including inside child repositories. |
+| `.ai/README.md` | the detailed protocol `CLAUDE.md` refers to. |
+| `AGENTS.md` | a short pointer for agent runtimes that look for that filename. Carries the five hard invariants so a consumer that never opens `CLAUDE.md` still cannot acquire ownership incorrectly. **Not** a copy of the protocol. |
+
+Verified 2026-09-23: Claude Code loads `CLAUDE.md` and does **not** load
+`AGENTS.md`, in the same directory, with both present.
+
+`AGENTS.md` began as a copy of `CLAUDE.md` and was stale within fifteen minutes
+— it still described a manual lock-writing workflow that had already been
+replaced. If a new agent runtime needs an entry point, add a pointer of the same
+shape. Do not add a second copy of the rules, and do not place full copies of
+the protocol into child repositories.
 
 ## Sessions that predate this system
 

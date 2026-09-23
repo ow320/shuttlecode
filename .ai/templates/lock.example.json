@@ -5,7 +5,9 @@
   "repo": "forged-coach",
   "repoPath": "/Users/oscar/Training App/forged-coach",
   "gitCommonDir": "/Users/oscar/Training App/forged/.git",
-  "paths": ["src/booking/**"],
+  "paths": [
+    "src/booking/**"
+  ],
   "mode": "WRITE",
   "stableTree": false,
   "env": null,
@@ -13,5 +15,6 @@
   "reason": "WO-0002: rework the booking slot validator",
   "createdAt": "2026-09-23T00:19:10Z",
   "heartbeatAt": "2026-09-23T00:19:10Z",
-  "expiresHint": null
+  "expiresHint": null,
+  "_note": "Illustration of the record shape that .ai/bin/claim writes. Do NOT hand-create lock records to acquire ownership -- that is the read-decide-write race WO-0002 eliminated. Use .ai/bin/claim."
 }

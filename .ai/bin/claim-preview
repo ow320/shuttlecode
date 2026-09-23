@@ -1,0 +1,130 @@
+#!/usr/bin/env node
+'use strict';
+// ADVISORY ONLY. Answers "would this claim appear conflict-free right now?" and
+// acquires NOTHING. It writes no session record, creates no lock, and reserves
+// no paths. Between its answer and your first edit, another session can take
+// exactly the paths it just told you looked free -- that is not a bug, it is
+// the reason .ai/bin/claim exists.
+//
+// Use it for planning, for reporting, and for deciding what to do while
+// blocked. Never as a green light.
+//
+//   .ai/bin/claim-preview --repo forged-coach --paths "src/booking/**" --mode WRITE
+//   .ai/bin/claim-preview --repo icon-badminton-site --mode DEPLOY --env icon-production
+//   .ai/bin/claim-preview --repo forged --paths "**" --mode TEST --stable-tree
+//
+// Exit 0 WOULD_ALLOW | 10 WOULD_BLOCK | 11 WOULD_BLOCK_STALE_UNVERIFIED | 2 usage.
+// Exit 0 means "no conflict visible at this instant". It does not mean you own
+// anything. Run .ai/bin/claim before writing.
+
+const L = require('./_lib.cjs');
+
+const MODES = ['READ', 'WRITE', 'TEST', 'MIGRATION', 'DEPLOY'];
+const argv = process.argv.slice(2);
+function opt(name, def) {
+  const i = argv.indexOf('--' + name);
+  return i === -1 ? def : argv[i + 1];
+}
+const flag = (name) => argv.includes('--' + name);
+const SELF = process.env.AI_PREVIEW_INVOKED_AS || 'claim-preview';
+
+if (flag('help') || !argv.length) {
+  console.log('usage: ' + SELF + ' --repo <key> [--paths "<glob>[,<glob>]"] --mode <' + MODES.join('|') + '>');
+  console.log('                      [--stable-tree] [--scope worktree|repository] [--env <name>]');
+  console.log('                      [--exclusive "<res>[,<res>]"] [--session <sessionId>] [--json]');
+  console.log('');
+  console.log('ADVISORY ONLY -- acquires nothing. Use .ai/bin/claim to take ownership.');
+  process.exit(argv.length ? 0 : 2);
+}
+
+const repo = opt('repo');
+const mode = String(opt('mode', '')).toUpperCase();
+if (!repo) { console.error(SELF + ': --repo is required (use "." for the parent workspace repo)'); process.exit(2); }
+if (!MODES.includes(mode)) { console.error(SELF + ': --mode must be one of ' + MODES.join(', ')); process.exit(2); }
+if (mode === 'DEPLOY' && !opt('env')) { console.error(SELF + ': --env is required for DEPLOY (environments are global single-holder resources)'); process.exit(2); }
+
+const known = L.discoverRepos().find((r) => r.repo === repo);
+if (!known) console.error(SELF + ': warning -- "' + repo + '" is not a directory under ' + L.ROOT + '; checking anyway');
+
+const request = {
+  sessionId: opt('session', null),
+  repo,
+  repoPath: known ? known.path : null,
+  gitCommonDir: known ? known.gitCommonDir || null : null,
+  paths: String(opt('paths', '**')).split(',').map((s) => s.trim()).filter(Boolean),
+  mode,
+  stableTree: flag('stable-tree'),
+  scope: opt('scope', null),
+  env: opt('env', null),
+  exclusive: String(opt('exclusive', '')).split(',').map((s) => s.trim()).filter(Boolean),
+};
+
+const state = L.loadState();
+const raw = L.evaluateClaim(request, state);
+
+// Deliberately NOT the same vocabulary as `claim`. Nothing here may be mistaken
+// for an acquisition result: no ACQUIRED, no ALREADY_OWNED.
+const RESULT = {
+  ALLOW: 'WOULD_ALLOW',
+  BLOCKED: 'WOULD_BLOCK',
+  BLOCKED_STALE_UNVERIFIED: 'WOULD_BLOCK_STALE_UNVERIFIED',
+}[raw.decision];
+
+const suggested = ['.ai/bin/claim',
+  request.sessionId ? '--session ' + request.sessionId : '--session <id>',
+  '--repo ' + repo,
+  ...request.paths.map((p) => "--path '" + p + "'"),
+  '--mode ' + mode,
+  request.stableTree ? '--stable-tree' : '',
+  request.env ? '--env ' + request.env : '',
+  request.scope ? '--scope ' + request.scope : '',
+].filter(Boolean).join(' ');
+
+const payload = {
+  result: RESULT,
+  advisoryOnly: true,
+  ownershipAcquired: false,
+  locksCreated: [],
+  sessionRegistered: false,
+  nextAction: '.ai/bin/claim',
+  nextActionCommand: suggested,
+  note: 'Advisory only. This answer can be invalidated by another session at any instant. Ownership is granted solely by a successful .ai/bin/claim.',
+  request,
+  conflicts: raw.conflicts,
+  evaluatedAt: new Date().toISOString(),
+};
+
+if (flag('json')) {
+  console.log(JSON.stringify(payload, null, 2));
+} else {
+  const what = repo + ':' + request.paths.join(',') + '  ' + mode +
+    (request.stableTree ? '/stable-tree' : '') + (request.env ? '/' + request.env : '');
+  console.log('PREVIEW ONLY -- NO OWNERSHIP ACQUIRED.');
+  console.log('');
+  console.log(RESULT + '  ' + what);
+  for (const c of raw.conflicts) {
+    console.log('  conflicts with ' + c.lock);
+    console.log('    held by   : ' + (c.sessionId || '?') + '  (' + (c.workOrder || 'no work order') + ')  liveness=' + c.live +
+      (Number.isFinite(c.heartbeatAgeMin) ? '  heartbeat ' + c.heartbeatAgeMin + 'm ago' : ''));
+    if (c.mode) console.log('    claim     : ' + c.repo + ':' + (c.paths || []).join(',') + '  ' + c.mode);
+    console.log('    why       : ' + c.detail);
+    if (c.overlap) console.log('    overlap   : ' + c.overlap);
+  }
+  console.log('');
+  if (raw.decision === 'ALLOW') {
+    console.log('  This claim appears conflict-free AT THIS INSTANT. Nothing is reserved.');
+    console.log('  You MUST successfully run .ai/bin/claim before modifying any file:');
+    console.log('');
+    console.log('    ' + suggested);
+    console.log('');
+    console.log('  Another session can take these paths before you do. That is expected.');
+  } else if (raw.decision === 'BLOCKED_STALE_UNVERIFIED') {
+    console.log('  A blocking claim has a stale heartbeat. That is NOT authority to take it');
+    console.log('  over. Cross-check process existence, branch/HEAD movement, recent commits');
+    console.log('  and work-order state first; if it stays ambiguous, report UNKNOWN and wait');
+    console.log('  or work elsewhere. Unknown work is preserved by default.');
+  } else {
+    console.log('  Another session holds these paths. Wait, or work somewhere that is free.');
+  }
+}
+process.exit(raw.decision === 'ALLOW' ? 0 : raw.decision === 'BLOCKED' ? 10 : 11);
