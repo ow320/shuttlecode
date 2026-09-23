@@ -20,7 +20,7 @@
   "results": {
     "commits": [
       ".@6993af0 \u2014 Add the .ai workspace coordination layer",
-      ".@59d09cf \u2014 Record WO-0001 results and close the bootstrap session"
+      ".@5a67723 \u2014 Record WO-0001 results and close the bootstrap session"
     ],
     "tests": [
       ".ai/bin/selftest \u2014 PASS 14/14 (conflict engine cases A\u2013J, exit 0)",
