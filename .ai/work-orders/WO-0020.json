@@ -17,9 +17,27 @@
     ".ai-protected.json",
     "company/AUTOMATION.md"
   ],
-  "status": "ACTIVE",
+  "status": "COMPLETE",
   "dependencies": [],
   "blockers": [],
   "createdAt": "2026-09-23T16:30:28.630Z",
-  "updatedAt": "2026-09-23T17:11:02.625Z"
+  "updatedAt": "2026-09-23T17:13:57.727Z",
+  "results": {
+    "handoffs": [
+      ".ai/handoffs/WO-0020-s-20260923-1632-c776.md"
+    ],
+    "commits": [
+      ".@e0ba6db -- Make a certifying command hold the tree it is measuring",
+      "forged@aa23489 -- Say which commands must own the tree, and why the rest need not"
+    ],
+    "tests": [
+      ".ai/bin/selftest --races 100 -> 64/64 cases, 580 races, all behaved",
+      ".ai/bin/racetest scenario M -> 60 races; a writer arriving mid-suite waited every time and acquired afterwards every time",
+      "FALSIFICATION .ai/bin/racetest --no-guard -> scenario M FAILS, 20/20 races a writer walked into a running suite",
+      "FALSIFICATION .ai/bin/racetest --legacy-overlap -> scenario L FAILS as required",
+      "FALSIFICATION .ai/bin/racetest --sabotage -> FAILS with double winners as required",
+      "npm run company:check (real entry point) -> exit 20 WAITING_ON_CONCURRENT_WORK, testsRun false, blocker named, no certification record",
+      "BLOCKED, NOT RUN: node --test company/tests/** and the qa/ suites. forged:** held by s-20260923-1619-d0c5 (WO-0019) for the whole session; nothing is claimed about them"
+    ]
+  }
 }
