@@ -8,7 +8,7 @@
 //   workorder show WO-0008
 //   workorder list [--status ACTIVE]
 //   workorder set WO-0008 --status BLOCKED --waiting-json - [--owner s-...] [--clear-waiting]
-//                         [--handoff .ai/handoffs/WO-0008-s-....md]
+//                         [--handoff .ai/handoffs/WO-0008-s-....md] [--commit '.@sha -- subject'] [--test '...']
 //
 // Why this exists rather than an agent writing the JSON by hand: allocating
 // "the next free number" is read-decide-write, and two dispatchers doing it at
@@ -44,6 +44,9 @@ const arg = argv[1] && !argv[1].startsWith('--') ? argv[1] : null;
 const has = (n) => argv.includes('--' + n);
 const opt = (n, d = null) => { const i = argv.indexOf('--' + n); return i === -1 ? d : argv[i + 1]; };
 const list = (n) => (opt(n) ? String(opt(n)).split(',').map((s) => s.trim()).filter(Boolean) : []);
+// Repeated, and taken verbatim: a commit subject or a test result is prose and
+// contains commas, so the comma-separated form above would shred it.
+const each = (n) => argv.reduce((acc, a, i) => (a === '--' + n && argv[i + 1] ? [...acc, argv[i + 1]] : acc), []);
 const asJson = has('json');
 
 function out(obj, human) {
@@ -210,9 +213,11 @@ switch (cmd) {
       if (list('depends').length) w.dependencies = [...new Set([...(w.dependencies || []), ...list('depends')])];
       if (list('scope').length) w.scope = [...new Set([...(w.scope || []), ...list('scope')])];
       if (list('repos').length) w.repos = [...new Set([...(w.repos || []), ...list('repos')])];
-      if (list('handoff').length) {
+      for (const [flag, field] of [['handoff', 'handoffs'], ['commit', 'commits'], ['test', 'tests']]) {
+        const given = each(flag);
+        if (!given.length) continue;
         w.results = w.results || {};
-        w.results.handoffs = [...new Set([...(w.results.handoffs || []), ...list('handoff')])];
+        w.results[field] = [...new Set([...(w.results[field] || []), ...given])];
       }
       if (has('clear-waiting')) delete w.waiting;
       if (waiting) w.waiting = waiting;

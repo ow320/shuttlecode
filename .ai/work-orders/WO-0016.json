@@ -1,0 +1,34 @@
+{
+  "id": "WO-0016",
+  "title": "Handoff claim granularity: unrelated handoffs must not serialize",
+  "description": "Handoff writes conservatively conflict at the whole-directory level, so one session filing its handoff blocks unrelated sessions filing theirs. Give a handoff a deterministic identity, claim that exact resource, keep same-resource writes mutually exclusive, and protect shared work-order metadata separately.",
+  "owner": "s-20260923-0619-3540",
+  "requestedBy": "owner",
+  "repos": [
+    ".",
+    "forged"
+  ],
+  "scope": [
+    ".:.ai/bin/**"
+  ],
+  "status": "COMPLETE",
+  "dependencies": [],
+  "blockers": [],
+  "createdAt": "2026-09-23T06:19:26.172Z",
+  "updatedAt": "2026-09-23T06:41:31.462Z",
+  "results": {
+    "handoffs": [
+      ".ai/handoffs/WO-0016-s-20260923-0619-3540.md"
+    ],
+    "commits": [
+      ".@54015e1 -- Let two sessions file their handoffs at the same time"
+    ],
+    "tests": [
+      ".ai/bin/selftest --races 100 -- 47/47 cases, 520 races, all green",
+      "node --test company/tests/dispatch-coordination.test.mjs -- 14/14",
+      ".ai/bin/racetest --legacy-overlap -- FALSIFICATION: scenario L fails as required",
+      ".ai/bin/racetest --sabotage -- FALSIFICATION: fails as required",
+      "forged:company/** stable-tree TEST claim -- BLOCKED by two live writers; the tree-comparing dispatcher suites were deliberately not run"
+    ]
+  }
+}
