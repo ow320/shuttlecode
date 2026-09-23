@@ -1337,6 +1337,31 @@ const claimCases = [
     },
   },
   {
+    id: 'CD', name: 'A path list that names nothing is refused, not read as the whole repository',
+    run(root) {
+      const base = ['--session', S1, '--work-order', 'WO-9999', '--repo', 'forged', '--mode', 'WRITE', '--json'];
+      const empties = [['--path', ','], ['--path', ' , '], ['--paths', ','], ['--paths', ''], ['--path', ',', '--path', ' ']]
+        .map((a) => [a.join(' '), spawn('claim', root, [...base, ...a]).status]);
+      const viaSpec = spawn('claim', root, ['--session', S1, '--work-order', 'WO-9999', '--claim', 'repo=forged;mode=WRITE;paths=,', '--json']).status;
+      const viaLib = L.acquireClaim(req(S1, [{ repo: 'forged', mode: 'WRITE', paths: [','] }])).result;
+      const pv = preview(root, ['--repo', 'forged', '--paths', ',', '--mode', 'WRITE']).json.result;
+      const lockedAfterEmpties = lockFiles(root).length;
+      // Omitting the paths still means the whole repository, and an escaped
+      // comma is part of a name.
+      const whole = JSON.parse(spawn('claim', root, base).stdout);
+      const escaped = JSON.parse(spawn('claim', root, ['--session', S2, '--work-order', 'WO-9999', '--repo', 'agency-site',
+        '--mode', 'WRITE', '--path', 'a\\,b.txt', '--json']).stdout);
+      return {
+        pass: empties.every(([, st]) => st === 2) && viaSpec === 2 && viaLib === 'INVALID' && pv === 'INVALID' &&
+          lockedAfterEmpties === 0 && whole.result === 'ACQUIRED' && JSON.stringify(whole.locks[0].paths) === '["**"]' &&
+          escaped.result === 'ACQUIRED' && JSON.stringify(escaped.locks[0].paths) === JSON.stringify(['a\\,b.txt']),
+        detail: empties.map(([a, st]) => a + ' -> ' + st).join(', ') + ', --claim paths=, -> ' + viaSpec + ', library -> ' + viaLib +
+          ', preview -> ' + pv + '; ' + lockedAfterEmpties + ' locks written | no path flag -> ' + whole.result + ' ' +
+          JSON.stringify(whole.locks && whole.locks[0].paths) + '; "a\\,b.txt" stays one pattern: ' + JSON.stringify(escaped.locks && escaped.locks[0].paths),
+      };
+    },
+  },
+  {
     id: 'V', name: 'Release removes only your own locks',
     run(root) {
       L.acquireClaim(req(S1, BOOKING));
@@ -1978,6 +2003,28 @@ const guardCases = [
         pass: nested && foreign.status === 23 && fj.result === 'SESSION_NOT_OWNED' && fj.testsRun === false && !foreign.ran,
         detail: 'outer run certified with a nested suite that widened its claim (' + inner.result + ', certified=' + inner.certified +
           '); a run under a session owned by another live process -> ' + fj.result + ' (exit ' + foreign.status + '), testsRun=' + fj.testsRun,
+      };
+    },
+  },
+  {
+    id: 'BV', name: 'A comma-listed manifest scope is digested exactly as it is claimed',
+    run() {
+      // The claim splits `src/a.txt,other/b.txt` into two paths. The digest
+      // used to take it as ONE literal pathspec that matches nothing, so a
+      // change to other/b.txt mid-run left both digests equal -- certified.
+      const g = guardWs({ check: {
+        run: MARK + ' && node -e "require(\'fs\').writeFileSync(\'other/b.txt\',\'moved\\n\')"',
+        stableTree: true, why: 'fixture', claims: [{ repo: 'fixture', paths: ['src/a.txt,other/b.txt'] }],
+      } });
+      const r = guard(g, ['run', 'check', '--json']);
+      const rec = r.json || {};
+      const b = (rec.baseline || [])[0] || {};
+      return {
+        g,
+        pass: r.status === 24 && rec.certified === false && b.files === 2 &&
+          JSON.stringify(rec.protection.claims[0].paths) === JSON.stringify(['src/a.txt', 'other/b.txt']),
+        detail: 'claim paths ' + JSON.stringify(rec.protection && rec.protection.claims[0].paths) + ', digest over ' + b.files +
+          ' file(s) via ' + JSON.stringify(b.pathspecs) + '; other/b.txt edited mid-run -> ' + rec.result + ' (exit ' + r.status + '), certified=' + rec.certified,
       };
     },
   },

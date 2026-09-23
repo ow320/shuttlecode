@@ -52,7 +52,7 @@ const request = {
   repo,
   repoPath: known ? known.path : null,
   gitCommonDir: known ? known.gitCommonDir || null : null,
-  paths: L.splitPathList(opt('paths', '**')),
+  paths: flag('paths') ? [String(opt('paths', ''))] : ['**'], // split, and an empty list refused, by resolveClaimPaths
   mode,
   stableTree: flag('stable-tree'),
   scope: opt('scope', null),

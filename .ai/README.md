@@ -298,8 +298,14 @@ head is taken every pattern is **normalised**:
   which stored such a value as ONE string and so enforced only its first entry
   — are read as the list they were meant to be (split at top-level commas, or
   at every comma if the braces do not balance); the files are interpreted, never
-  rewritten. A file whose *name* contains a comma cannot be claimed precisely;
-  claim its directory;
+  rewritten. A file whose *name* contains a comma must be claimed with the
+  comma escaped (`--path 'a\,b.txt'`) or through its directory. Only brace
+  lists protect a comma: one inside a bracket class (`[,x]`) **does** split, so
+  write such a class differently or claim the directory. A list that splits to
+  nothing (`--path ','`, `--paths ' , '`) is `INVALID` — the whole-repository
+  default applies only when no path flag is given at all. `guarded` splits a
+  manifest's `paths` the same way, so its tree digest covers exactly the
+  patterns its claim holds;
 - heads are compared **case-insensitively**, and in Unicode NFC, because the
   workspace volume is APFS with default options, which is case- and
   normalisation-insensitive: `Company/lib/x` and `company/lib/x` are one file.
@@ -758,7 +764,7 @@ Stated so nobody has to rediscover them:
 ## Verification
 
 ```bash
-.ai/bin/selftest                   # everything: 80 cases + the race scenarios
+.ai/bin/selftest                   # everything: 82 cases + the race scenarios
 .ai/bin/selftest --no-race         # decision logic only, ~30s
 .ai/bin/racetest --races 1000      # scale the headline race
 .ai/bin/racetest --sabotage        # falsification: non-atomic acquirer
@@ -769,7 +775,7 @@ Stated so nobody has to rediscover them:
 Four suites:
 
 1. **Conflict engine** — 14 cases over the decision logic.
-2. **Claim transactions** — 45 cases over atomicity, idempotency, malformed
+2. **Claim transactions** — 46 cases over atomicity, idempotency, malformed
    input, mutex contention and recovery, crash remnants, handoff granularity,
    the advisory/acquisition boundary, rollback on an I/O failure mid-commit
    (rename, write, and the mutex's own owner record), session ownership and its
@@ -777,9 +783,9 @@ Four suites:
    per-session ownership rule), finished sessions,
    heartbeat atomicity, path spelling (case, `..`, braces, absolute paths,
    segments that expand to `..`, and the everyday patterns that must stay
-   usable), older locks with brace patterns and comma-joined lists, and
-   preview/claim agreement.
-3. **Guarded suites** — 21 cases driving the real `.ai/bin/guarded` against a
+   usable), older locks with brace patterns and comma-joined lists, path lists
+   that name nothing, and preview/claim agreement.
+3. **Guarded suites** — 22 cases driving the real `.ai/bin/guarded` against a
    throwaway workspace with its own git repository and manifest: free tree,
    overlapping writer, unrelated writer, genuine failure, interrupt (both
    mutation shapes), nested sufficient and insufficient claims, compatible
@@ -787,7 +793,8 @@ Four suites:
    declaration, `AI_GUARDED=off`, role-neutrality, provenance, the exit-code
    contract, heartbeating, containment, an unmeasurable tree, handing the
    caller's session status back, refusing a finished caller's lock as
-   coverage, and nesting inside a run's own session.
+   coverage, nesting inside a run's own session, and digesting a comma-listed
+   scope as claimed.
 4. **Multi-process races** — real concurrent OS processes, across 12 scenarios:
    eleven through a tight barrier, and one (**M**) an interleaving in time
    between a running protected suite and a writer trying to get in.

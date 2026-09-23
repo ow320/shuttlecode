@@ -161,14 +161,19 @@ function entryOf(mf, name) {
 // common case ("this repo's company/** and qa/**") is one line of manifest.
 function claimsFor(mf, entry) {
   const raw = entry.claims && entry.claims.length ? entry.claims : [{ repo: mf.repo, paths: entry.paths || ['**'] }];
-  return raw.map((c) => ({
+  const out = raw.map((c) => ({
     repo: c.repo || mf.repo,
-    paths: (c.paths || ['**']).slice(),
+    // Split exactly as `claim` splits, so the digest covers the same patterns
+    // the claim holds -- not one literal string with commas in it.
+    paths: (c.paths || ['**']).flatMap((p) => L.splitPathList(p)),
     mode: 'TEST',
     stableTree: true,
     scope: c.scope || null,
     exclusive: (c.exclusive || []).slice(),
   }));
+  const empty = out.find((c) => !c.paths.length);
+  if (empty) fail('INVALID', 'a claim for ' + empty.repo + ' in ' + mf.file + ' lists no path pattern');
+  return out;
 }
 
 // ---- tree baseline ------------------------------------------------------

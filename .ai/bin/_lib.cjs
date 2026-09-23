@@ -375,9 +375,12 @@ function splitPathList(str) {
 function resolveClaimPaths(rawPaths, repoPath, repoKey) {
   // Every entry is itself a list: `--path 'apps/**,packages/**'` is two patterns,
   // and is stored as two (an unbalanced brace keeps it whole, and is refused below).
-  const paths = (rawPaths && rawPaths.length ? rawPaths : ['**']).map(String)
+  // `**` is the default only when no paths were given at all. Paths that were
+  // given and split to nothing (`','`, `' , '`) are a mistake, not "everything".
+  const given = !!(rawPaths && rawPaths.length);
+  const paths = (given ? rawPaths : ['**']).map(String)
     .flatMap((x) => (x.includes(',') ? splitPathList(x) : [x]));
-  if (!paths.length) return { error: 'empty path pattern in claim for ' + repoKey };
+  if (!paths.length) return { error: 'path list for ' + repoKey + ' ' + JSON.stringify(rawPaths) + ' names no pattern; omit it to mean the whole repository' };
   if (paths.some((x) => !x.trim())) return { error: 'empty path pattern in claim for ' + repoKey };
   for (let i = 0; i < paths.length; i++) {
     // An absolute spelling of a file inside this repository is that file.
