@@ -1,0 +1,136 @@
+#!/usr/bin/env node
+'use strict';
+// Read-only workspace coordination report.
+// Touches no application repository: git is invoked with --no-optional-locks
+// and only for status/branch/HEAD queries.
+//
+//   .ai/bin/status            human-readable report
+//   .ai/bin/status --json     machine-readable
+//   .ai/bin/status --write    also refresh .ai/status/ (ephemeral snapshot)
+
+const fs = require('fs');
+const path = require('path');
+const L = require('./_lib.cjs');
+
+const argv = process.argv.slice(2);
+const asJson = argv.includes('--json');
+const write = argv.includes('--write');
+
+const state = L.loadState();
+const repos = L.discoverRepos();
+const repoByKey = new Map(repos.map((r) => [r.repo, r]));
+
+const sessions = state.sessions.map((s) => ({
+  sessionId: s.sessionId, agent: s.agent, role: s.role, pid: s.pid ?? null,
+  workOrder: s.workOrder || null, task: s.task || '', status: s.status,
+  heartbeatAgeMin: Math.round(L.ageMinutes(s.heartbeatAt)),
+  liveness: L.liveness(s), repos: s.repos || [], waitingOn: s.waitingOn || null,
+  parseError: s._parseError || null,
+}));
+
+const active = sessions.filter((s) => !L.TERMINAL_SESSION_STATUS.has(s.status));
+const stale = active.filter((s) => s.liveness === 'STALE_UNVERIFIED');
+
+const locks = state.locks.map((k) => ({
+  file: k._name, sessionId: k.sessionId, workOrder: k.workOrder || null,
+  repo: k.repo, paths: k.paths, mode: k.mode, stableTree: !!k.stableTree,
+  env: k.env || null, exclusive: k.exclusive || [],
+  liveness: L.liveness(k._session),
+  heartbeatAgeMin: Math.round(L.ageMinutes(k.heartbeatAt)),
+  parseError: k._parseError || null,
+}));
+const holding = locks.filter((k) => k.liveness !== 'TERMINAL');
+
+const workOrders = state.workOrders
+  .map((w) => ({ id: w.id, title: w.title, status: w.status, owner: w.owner || null,
+    repos: w.repos || [], blockers: w.blockers || [] }))
+  .sort((a, b) => String(a.id).localeCompare(String(b.id)));
+const activeWos = workOrders.filter((w) => ['ACTIVE', 'BLOCKED', 'READY_FOR_HANDOFF', 'UNKNOWN'].includes(w.status));
+
+const stableTreeTests = holding.filter((k) => k.mode === 'TEST' && k.stableTree);
+const deploys = holding.filter((k) => k.mode === 'DEPLOY');
+
+// Unregistered activity: real work with no coordination record. Reported as
+// UNKNOWN. Never reclassified, never cleaned up automatically.
+const registeredPids = new Set(active.map((s) => s.pid).filter((p) => typeof p === 'number'));
+const unknownProcesses = L.claudePids().filter((p) => !registeredPids.has(p.pid));
+const lockedRepos = new Set(holding.map((k) => k.repo));
+const unknownDirty = repos.filter((r) => r.dirtyCount > 0 && !lockedRepos.has(r.repo));
+
+const report = {
+  generatedAt: new Date().toISOString(),
+  workspaceRoot: L.ROOT,
+  staleThresholdMinutes: L.STALE_MINUTES,
+  activeSessions: active, staleSessions: stale, allSessions: sessions,
+  activeWorkOrders: activeWos, allWorkOrders: workOrders,
+  locks: holding,
+  stableTreeTestInProgress: stableTreeTests.length > 0,
+  stableTreeTests,
+  deploymentInProgress: deploys.length > 0,
+  deployments: deploys,
+  repos,
+  unregistered: { processes: unknownProcesses, dirtyRepos: unknownDirty.map((r) => ({ repo: r.repo, branch: r.branch, dirtyCount: r.dirtyCount })) },
+};
+
+function text() {
+  const out = [];
+  const pad = (s, n) => String(s).padEnd(n);
+  out.push('WORKSPACE COORDINATION STATUS  ' + report.generatedAt);
+  out.push(L.ROOT + '   (stale threshold: ' + L.STALE_MINUTES + ' min)');
+  out.push('');
+  out.push('ACTIVE SESSIONS (' + active.length + ')');
+  if (!active.length) out.push('  none registered');
+  for (const s of active) {
+    out.push('  ' + pad(s.sessionId, 22) + pad(s.status, 12) + pad(s.liveness, 18) +
+      'hb ' + s.heartbeatAgeMin + 'm  ' + (s.workOrder || '-') + '  ' + (s.task || ''));
+    if (s.waitingOn) out.push('      waiting: ' + (s.waitingOn.reason || '') + ' | resume when: ' + (s.waitingOn.resumeWhen || '?'));
+  }
+  out.push('');
+  out.push('ACTIVE WORK ORDERS (' + activeWos.length + ')');
+  if (!activeWos.length) out.push('  none');
+  for (const w of activeWos) out.push('  ' + pad(w.id, 10) + pad(w.status, 20) + w.title + (w.owner ? '  [' + w.owner + ']' : ''));
+  out.push('');
+  out.push('LOCKS HELD (' + holding.length + ')');
+  if (!holding.length) out.push('  none');
+  for (const k of holding) {
+    out.push('  ' + pad(k.repo + ':' + k.paths.join(','), 44) + pad(k.mode + (k.stableTree ? '/stable-tree' : '') + (k.env ? '/' + k.env : ''), 22) +
+      pad(k.liveness, 18) + k.sessionId);
+    if (k.exclusive.length) out.push('      exclusive: ' + k.exclusive.join(', '));
+  }
+  out.push('');
+  out.push('STABLE-TREE TEST IN PROGRESS : ' + (report.stableTreeTestInProgress ? 'YES -> ' + stableTreeTests.map((k) => k.repo).join(', ') : 'no'));
+  out.push('DEPLOYMENT IN PROGRESS       : ' + (report.deploymentInProgress ? 'YES -> ' + deploys.map((k) => k.repo + '/' + k.env).join(', ') : 'no'));
+  if (stale.length) {
+    out.push('');
+    out.push('STALE HEARTBEATS (' + stale.length + ') -- investigate, do NOT clean up');
+    for (const s of stale) out.push('  ' + s.sessionId + '  last heartbeat ' + s.heartbeatAgeMin + 'm ago  status=' + s.status);
+  }
+  out.push('');
+  out.push('REPOSITORIES');
+  for (const r of repos) {
+    if (r.kind === 'plain') { out.push('  ' + pad(r.repo, 28) + 'plain directory (not version controlled)'); continue; }
+    out.push('  ' + pad(r.repo, 28) + pad(r.kind, 10) + pad(r.branch, 34) + pad(r.head || '', 10) +
+      (r.dirtyCount ? 'dirty:' + r.dirtyCount : 'clean'));
+  }
+  const groups = new Map();
+  for (const r of repos) if (r.gitCommonDir) { if (!groups.has(r.gitCommonDir)) groups.set(r.gitCommonDir, []); groups.get(r.gitCommonDir).push(r.repo); }
+  for (const [, keys] of groups) if (keys.length > 1) out.push('  linked worktrees of one repository: ' + keys.join(' + '));
+  if (unknownProcesses.length || unknownDirty.length) {
+    out.push('');
+    out.push('UNREGISTERED ACTIVITY -- classified UNKNOWN, never assumed abandoned');
+    for (const p of unknownProcesses) out.push('  process pid ' + p.pid + ' up ' + p.etime + ' has no session record');
+    for (const r of unknownDirty) out.push('  repo ' + r.repo + ' (' + r.branch + ') has ' + r.dirtyCount + ' uncommitted change(s) and no lock');
+  }
+  out.push('');
+  out.push('WHAT MAY I TOUCH? Run: .ai/bin/claim-check --repo <key> --paths "<glob>" --mode WRITE');
+  return out.join('\n');
+}
+
+if (write) {
+  const dir = path.join(L.AI_DIR, 'status');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'workspace-status.json'), JSON.stringify(report, null, 2) + '\n');
+  fs.writeFileSync(path.join(dir, 'WORKSPACE.md'),
+    '# Workspace status (generated)\n\nRegenerate with `.ai/bin/status --write`. This file is ephemeral and git-ignored;\nit is a convenience snapshot, never the source of truth. The source of truth is\n`.ai/sessions/`, `.ai/locks/`, `.ai/work-orders/` plus live git and process state.\n\n```\n' + text() + '\n```\n');
+}
+console.log(asJson ? JSON.stringify(report, null, 2) : text());

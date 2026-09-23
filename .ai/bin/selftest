@@ -1,0 +1,179 @@
+#!/usr/bin/env node
+'use strict';
+// Verification suite for the conflict engine.
+//
+// Runs claim-check against DISPOSABLE fixture sessions and locks in a temp
+// directory (AI_DIR override). It never reads or writes live coordination
+// state and never modifies an application repository. The real workspace root
+// is used only for read-only repo discovery, so that linked-worktree cases
+// exercise real git topology.
+//
+// The suite contains cases expected to ALLOW and cases expected to BLOCK, so
+// an engine stuck in either direction fails it.
+//
+//   .ai/bin/selftest            run and print the table
+//   exit 0 all passed | 1 one or more failed
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { execFileSync } = require('child_process');
+
+const REAL_ROOT = path.resolve(__dirname, '..', '..');
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-selftest-'));
+for (const d of ['sessions', 'locks', 'work-orders']) fs.mkdirSync(path.join(tmp, d), { recursive: true });
+
+const iso = (minutesAgo) => new Date(Date.now() - minutesAgo * 60000).toISOString();
+
+function session(id, status, hbMinutesAgo) {
+  fs.writeFileSync(path.join(tmp, 'sessions', id + '.json'), JSON.stringify({
+    sessionId: id, agent: 'fixture', role: 'engineer', workOrder: 'WO-9999',
+    task: 'fixture', status, startedAt: iso(120), heartbeatAt: iso(hbMinutesAgo),
+    workspaceRoot: REAL_ROOT, repos: [], branch: {}, startingHead: {}, claimedPaths: [], notes: 'fixture',
+  }, null, 2));
+}
+
+function lock(id, sid, o) {
+  const repoPath = path.join(REAL_ROOT, o.repo === '.' ? '' : o.repo);
+  let gitCommonDir = null;
+  try {
+    gitCommonDir = path.resolve(repoPath, execFileSync('git', ['--no-optional-locks', 'rev-parse', '--git-common-dir'],
+      { cwd: repoPath, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim());
+  } catch { /* not a repo: leave null */ }
+  fs.writeFileSync(path.join(tmp, 'locks', sid + '-' + id + '.json'), JSON.stringify({
+    sessionId: sid, lockId: id, workOrder: 'WO-9999', repo: o.repo, repoPath, gitCommonDir,
+    paths: o.paths || ['**'], mode: o.mode, stableTree: !!o.stableTree, env: o.env || null,
+    exclusive: o.exclusive || [], reason: 'fixture', createdAt: iso(60), heartbeatAt: iso(o.hb ?? 1),
+  }, null, 2));
+}
+
+function ask(args) {
+  const res = require('child_process').spawnSync(process.execPath, [path.join(__dirname, 'claim-check'), ...args, '--json'], {
+    encoding: 'utf8', env: { ...process.env, AI_DIR: tmp, AI_WORKSPACE_ROOT: REAL_ROOT, AI_STALE_MINUTES: '20' },
+  });
+  if (!res.stdout) throw new Error('claim-check produced no output: ' + res.stderr);
+  return JSON.parse(res.stdout);
+}
+
+function reset() {
+  for (const d of ['sessions', 'locks']) {
+    for (const f of fs.readdirSync(path.join(tmp, d))) fs.unlinkSync(path.join(tmp, d, f));
+  }
+}
+
+const cases = [
+  {
+    id: 'A', name: 'Overlapping WRITE inside a broader WRITE claim, same repo',
+    setup() { session('s-a', 'ACTIVE', 1); lock('src', 's-a', { repo: 'forged-coach', paths: ['src/**'], mode: 'WRITE' }); },
+    ask: ['--repo', 'forged-coach', '--paths', 'src/booking/**', '--mode', 'WRITE', '--session', 's-b'],
+    expect: 'BLOCKED',
+  },
+  {
+    id: 'B', name: 'Unrelated repo while another session holds forged-coach',
+    setup() { session('s-a', 'ACTIVE', 1); lock('src', 's-a', { repo: 'forged-coach', paths: ['src/**'], mode: 'WRITE' }); },
+    ask: ['--repo', 'agency-site', '--paths', 'docs/**', '--mode', 'WRITE', '--session', 's-b'],
+    expect: 'ALLOW',
+  },
+  {
+    id: 'C', name: 'Stable-tree TEST blocks new writes in the same repo',
+    setup() { session('s-a', 'TESTING', 1); lock('emu', 's-a', { repo: 'forged-coach', paths: ['**'], mode: 'TEST', stableTree: true }); },
+    ask: ['--repo', 'forged-coach', '--paths', 'src/lib/x.ts', '--mode', 'WRITE', '--session', 's-b'],
+    expect: 'BLOCKED',
+  },
+  {
+    id: 'C2', name: 'A TEST that does NOT need a stable tree does not block writes',
+    setup() { session('s-a', 'TESTING', 1); lock('unit', 's-a', { repo: 'forged-coach', paths: ['**'], mode: 'TEST', stableTree: false }); },
+    ask: ['--repo', 'forged-coach', '--paths', 'src/lib/x.ts', '--mode', 'WRITE', '--session', 's-b'],
+    expect: 'ALLOW',
+  },
+  {
+    id: 'D', name: 'Stale heartbeat, no terminal status: preserve and report, do not take over',
+    setup() { session('s-a', 'ACTIVE', 240); lock('src', 's-a', { repo: 'forged-coach', paths: ['src/**'], mode: 'WRITE', hb: 240 }); },
+    ask: ['--repo', 'forged-coach', '--paths', 'src/booking/**', '--mode', 'WRITE', '--session', 's-b'],
+    expect: 'BLOCKED_STALE_UNVERIFIED',
+  },
+  {
+    id: 'E', name: 'Second deployment to an environment already being deployed',
+    setup() { session('s-a', 'ACTIVE', 1); lock('deploy', 's-a', { repo: 'icon-badminton-site', paths: ['**'], mode: 'DEPLOY', env: 'icon-production' }); },
+    ask: ['--repo', 'icon-badminton-site', '--mode', 'DEPLOY', '--env', 'icon-production', '--session', 's-b'],
+    expect: 'BLOCKED',
+  },
+  {
+    // Same checkout, so the two deploys contend for one working tree and one
+    // build output directory even though the target environments differ.
+    id: 'E2', name: 'Second deploy from the SAME checkout to a different environment',
+    setup() { session('s-a', 'ACTIVE', 1); lock('deploy', 's-a', { repo: 'icon-badminton-site', paths: ['**'], mode: 'DEPLOY', env: 'icon-production' }); },
+    ask: ['--repo', 'icon-badminton-site', '--mode', 'DEPLOY', '--env', 'icon-staging', '--session', 's-b'],
+    expect: 'BLOCKED',
+  },
+  {
+    id: 'E3', name: 'Deploy of a different repo while another repo deploys',
+    setup() { session('s-a', 'ACTIVE', 1); lock('deploy', 's-a', { repo: 'icon-badminton-site', paths: ['**'], mode: 'DEPLOY', env: 'icon-production' }); },
+    ask: ['--repo', 'agency-site', '--mode', 'DEPLOY', '--env', 'agency-live', '--session', 's-b'],
+    expect: 'ALLOW',
+  },
+  {
+    id: 'F', name: 'READ never blocks',
+    setup() { session('s-a', 'ACTIVE', 1); lock('src', 's-a', { repo: 'forged-coach', paths: ['**'], mode: 'WRITE' }); },
+    ask: ['--repo', 'forged-coach', '--paths', 'src/**', '--mode', 'READ', '--session', 's-b'],
+    expect: 'ALLOW',
+  },
+  {
+    id: 'G', name: 'MIGRATION in a linked worktree of the same repository',
+    setup() { session('s-a', 'ACTIVE', 1); lock('src', 's-a', { repo: 'forged-coach', paths: ['src/**'], mode: 'WRITE' }); },
+    ask: ['--repo', 'forged', '--paths', 'refs', '--mode', 'MIGRATION', '--session', 's-b'],
+    expect: 'BLOCKED',
+  },
+  {
+    id: 'G2', name: 'Ordinary writes in two linked worktrees do not collide',
+    setup() { session('s-a', 'ACTIVE', 1); lock('src', 's-a', { repo: 'forged-coach', paths: ['src/**'], mode: 'WRITE' }); },
+    ask: ['--repo', 'forged', '--paths', 'src/**', '--mode', 'WRITE', '--session', 's-b'],
+    expect: 'ALLOW',
+  },
+  {
+    id: 'H', name: 'Single-holder resource claimed by two different repos',
+    setup() { session('s-a', 'TESTING', 1); lock('emu', 's-a', { repo: 'forged-coach', paths: ['**'], mode: 'TEST', stableTree: true, exclusive: ['firestore-emulator:8080'] }); },
+    ask: ['--repo', 'icon-badminton-site', '--paths', '**', '--mode', 'TEST', '--exclusive', 'firestore-emulator:8080', '--session', 's-b'],
+    expect: 'BLOCKED',
+  },
+  {
+    id: 'I', name: 'Lock left behind by a session that declared itself COMPLETE',
+    setup() { session('s-a', 'COMPLETE', 300); lock('src', 's-a', { repo: 'forged-coach', paths: ['src/**'], mode: 'WRITE', hb: 300 }); },
+    ask: ['--repo', 'forged-coach', '--paths', 'src/booking/**', '--mode', 'WRITE', '--session', 's-b'],
+    expect: 'ALLOW',
+  },
+  {
+    id: 'J', name: 'Lock whose owning session record is missing entirely',
+    setup() { lock('src', 's-ghost', { repo: 'forged-coach', paths: ['src/**'], mode: 'WRITE', hb: 5 }); },
+    ask: ['--repo', 'forged-coach', '--paths', 'src/booking/**', '--mode', 'WRITE', '--session', 's-b'],
+    expect: 'BLOCKED_STALE_UNVERIFIED',
+  },
+];
+
+let failed = 0;
+const rows = [];
+for (const c of cases) {
+  reset();
+  c.setup();
+  let got, detail = '';
+  try {
+    const r = ask(c.ask);
+    got = r.decision;
+    detail = (r.conflicts[0] && (r.conflicts[0].kind + ': ' + r.conflicts[0].detail)) || 'no conflicting claim';
+  } catch (err) { got = 'ERROR'; detail = err.message; }
+  const pass = got === c.expect;
+  if (!pass) failed++;
+  rows.push({ id: c.id, pass, expect: c.expect, got, name: c.name, detail });
+}
+
+const pad = (s, n) => String(s).padEnd(n);
+console.log('CONFLICT ENGINE VERIFICATION   fixtures: ' + tmp);
+console.log('');
+for (const r of rows) {
+  console.log((r.pass ? 'PASS  ' : 'FAIL  ') + pad(r.id, 4) + pad(r.expect, 26) + (r.pass ? '' : 'got ' + r.got + '  ') + r.name);
+  console.log('        ' + r.detail);
+}
+console.log('');
+console.log((rows.length - failed) + '/' + rows.length + ' passed' + (failed ? '  -- ' + failed + ' FAILED' : ''));
+fs.rmSync(tmp, { recursive: true, force: true });
+process.exit(failed ? 1 : 0);

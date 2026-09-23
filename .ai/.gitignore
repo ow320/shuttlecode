@@ -1,0 +1,13 @@
+# Live runtime coordination state: high-churn, machine-local, meaningless once
+# the session ends. The SYSTEM is versioned; the momentary state is not.
+sessions/*
+!sessions/.gitkeep
+locks/*
+!locks/.gitkeep
+status/*
+!status/.gitkeep
+
+# Versioned deliberately, do not add here:
+#   README.md, .gitignore, schemas/, templates/, bin/
+#   work-orders/*.json   (the durable record of what was asked and decided)
+#   handoffs/*.md        (the durable record of what was done)

@@ -1,0 +1,19 @@
+{
+  "sessionId": "s-20260923-0019-175d",
+  "agent": "claude-opus-5 (Claude Code, desktop app)",
+  "role": "engineer",
+  "pid": 38572,
+  "workOrder": "WO-0001",
+  "task": "One line describing what this session is doing",
+  "status": "ACTIVE",
+  "startedAt": "2026-09-23T00:19:10Z",
+  "heartbeatAt": "2026-09-23T00:19:10Z",
+  "workspaceRoot": "/Users/oscar/Training App",
+  "repos": ["forged-coach"],
+  "branch": { "forged-coach": "feature/forged-sports-coach" },
+  "startingHead": { "forged-coach": "02ab12c" },
+  "claimedPaths": ["forged-coach:src/booking/**"],
+  "waitingOn": null,
+  "notes": "",
+  "endedAt": null
+}

@@ -1,0 +1,17 @@
+{
+  "sessionId": "s-20260923-0019-175d",
+  "lockId": "booking",
+  "workOrder": "WO-0002",
+  "repo": "forged-coach",
+  "repoPath": "/Users/oscar/Training App/forged-coach",
+  "gitCommonDir": "/Users/oscar/Training App/forged/.git",
+  "paths": ["src/booking/**"],
+  "mode": "WRITE",
+  "stableTree": false,
+  "env": null,
+  "exclusive": [],
+  "reason": "WO-0002: rework the booking slot validator",
+  "createdAt": "2026-09-23T00:19:10Z",
+  "heartbeatAt": "2026-09-23T00:19:10Z",
+  "expiresHint": null
+}

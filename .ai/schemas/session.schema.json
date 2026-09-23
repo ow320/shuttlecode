@@ -1,0 +1,62 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://forged.local/ai/schemas/session.schema.json",
+  "title": "Workspace session record",
+  "description": "One file per working session at .ai/sessions/<sessionId>.json. Written by the session that owns it; read by every other agent. Never edited by another session except to append to 'observedBy'.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["sessionId", "agent", "status", "startedAt", "heartbeatAt", "workspaceRoot"],
+  "properties": {
+    "sessionId": {
+      "type": "string",
+      "pattern": "^s-[0-9]{8}-[0-9]{4}-[0-9a-f]{4}$",
+      "description": "s-YYYYMMDD-HHMM-xxxx, UTC, xxxx random hex. Unique per session."
+    },
+    "agent": { "type": "string", "description": "Model/tool identity, e.g. 'claude-opus-5 (Claude Code)'." },
+    "role": { "type": "string", "description": "Free text, e.g. 'engineer', 'QA', 'CTO', 'owner'." },
+    "pid": { "type": ["integer", "null"], "description": "OS pid of the agent process when knowable. Used as ONE input to liveness checks, never as proof of abandonment on its own." },
+    "workOrder": { "type": ["string", "null"], "pattern": "^(WO-[0-9]{4})?$", "description": "Owning work order, or null while INSPECTING." },
+    "task": { "type": "string", "description": "One line describing what this session is doing." },
+    "status": {
+      "type": "string",
+      "enum": ["INSPECTING", "ACTIVE", "TESTING", "WAITING", "BLOCKED", "READY_FOR_HANDOFF", "COMPLETE", "ABANDONED"],
+      "description": "ABANDONED is only ever written by the session itself, or by a human owner after investigation. An agent must not mark another session ABANDONED."
+    },
+    "startedAt": { "type": "string", "format": "date-time" },
+    "heartbeatAt": { "type": "string", "format": "date-time", "description": "Refresh while working. See README 'Heartbeats and stale sessions'." },
+    "workspaceRoot": { "type": "string" },
+    "repos": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Repo keys this session expects to touch. '.' is the parent workspace repo."
+    },
+    "branch": {
+      "type": "object",
+      "additionalProperties": { "type": "string" },
+      "description": "repoKey -> branch name at session start."
+    },
+    "startingHead": {
+      "type": "object",
+      "additionalProperties": { "type": "string" },
+      "description": "repoKey -> short commit sha at session start. Used to detect HEAD movement under you."
+    },
+    "claimedPaths": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Human-readable mirror of this session's locks, as 'repoKey:glob'. Locks in .ai/locks are authoritative."
+    },
+    "waitingOn": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "description": "Set when status is WAITING or BLOCKED.",
+      "properties": {
+        "sessions": { "type": "array", "items": { "type": "string" } },
+        "locks": { "type": "array", "items": { "type": "string" } },
+        "reason": { "type": "string" },
+        "resumeWhen": { "type": "string", "description": "The concrete condition that makes it safe to resume." }
+      }
+    },
+    "notes": { "type": "string" },
+    "endedAt": { "type": ["string", "null"], "format": "date-time" }
+  }
+}

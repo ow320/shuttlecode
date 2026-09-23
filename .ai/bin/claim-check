@@ -1,0 +1,79 @@
+#!/usr/bin/env node
+'use strict';
+// Ask whether a claim may proceed. Read-only: writes nothing, anywhere.
+//
+//   .ai/bin/claim-check --repo forged-coach --paths "src/booking/**" --mode WRITE
+//   .ai/bin/claim-check --repo icon-badminton-site --mode DEPLOY --env icon-production
+//   .ai/bin/claim-check --repo forged --paths "**" --mode TEST --stable-tree
+//
+// Exit 0 ALLOW | 10 BLOCKED | 11 BLOCKED_STALE_UNVERIFIED (investigate, do not
+// assume abandoned) | 2 usage error.
+
+const L = require('./_lib.cjs');
+
+const MODES = ['READ', 'WRITE', 'TEST', 'MIGRATION', 'DEPLOY'];
+const argv = process.argv.slice(2);
+function opt(name, def) {
+  const i = argv.indexOf('--' + name);
+  return i === -1 ? def : argv[i + 1];
+}
+const flag = (name) => argv.includes('--' + name);
+
+if (flag('help') || !argv.length) {
+  console.log('usage: claim-check --repo <key> [--paths "<glob>[,<glob>]"] --mode <' + MODES.join('|') + '>');
+  console.log('                   [--stable-tree] [--env <name>] [--exclusive "<res>[,<res>]"]');
+  console.log('                   [--session <sessionId>] [--json]');
+  process.exit(argv.length ? 0 : 2);
+}
+
+const repo = opt('repo');
+const mode = String(opt('mode', '')).toUpperCase();
+if (!repo) { console.error('claim-check: --repo is required (use "." for the parent workspace repo)'); process.exit(2); }
+if (!MODES.includes(mode)) { console.error('claim-check: --mode must be one of ' + MODES.join(', ')); process.exit(2); }
+if (mode === 'DEPLOY' && !opt('env')) { console.error('claim-check: --env is required for DEPLOY (environments are global single-holder resources)'); process.exit(2); }
+
+const known = L.discoverRepos().find((r) => r.repo === repo);
+if (!known) console.error('claim-check: warning -- "' + repo + '" is not a directory under ' + L.ROOT + '; checking anyway');
+
+const request = {
+  sessionId: opt('session', null),
+  repo,
+  repoPath: known ? known.path : null,
+  gitCommonDir: known ? known.gitCommonDir || null : null,
+  paths: String(opt('paths', '**')).split(',').map((s) => s.trim()).filter(Boolean),
+  mode,
+  stableTree: flag('stable-tree'),
+  env: opt('env', null),
+  exclusive: String(opt('exclusive', '')).split(',').map((s) => s.trim()).filter(Boolean),
+};
+
+const state = L.loadState();
+const result = L.evaluateClaim(request, state);
+const payload = { request, ...result, evaluatedAt: new Date().toISOString() };
+
+if (flag('json')) {
+  console.log(JSON.stringify(payload, null, 2));
+} else {
+  const what = repo + ':' + request.paths.join(',') + '  ' + mode +
+    (request.stableTree ? '/stable-tree' : '') + (request.env ? '/' + request.env : '');
+  console.log(result.decision + '  ' + what);
+  for (const c of result.conflicts) {
+    console.log('  conflicts with ' + c.lock);
+    console.log('    held by   : ' + (c.sessionId || '?') + '  (' + (c.workOrder || 'no work order') + ')  liveness=' + c.live +
+      (Number.isFinite(c.heartbeatAgeMin) ? '  heartbeat ' + c.heartbeatAgeMin + 'm ago' : ''));
+    if (c.mode) console.log('    claim     : ' + c.repo + ':' + (c.paths || []).join(',') + '  ' + c.mode);
+    console.log('    why       : ' + c.detail);
+    if (c.overlap) console.log('    overlap   : ' + c.overlap);
+  }
+  if (result.decision === 'ALLOW') {
+    console.log('  no conflicting claim. Create your lock, then re-read git status before writing:');
+    console.log('  a lock is a coordination boundary, not permission to overwrite anything you find inside it.');
+  } else if (result.decision === 'BLOCKED_STALE_UNVERIFIED') {
+    console.log('');
+    console.log('  At least one blocking claim has a stale heartbeat. That is NOT authority to');
+    console.log('  take it over. Cross-check process existence, branch/HEAD movement, recent');
+    console.log('  commits and work-order state first; if it stays ambiguous, report UNKNOWN');
+    console.log('  and wait or work elsewhere. Unknown work is preserved by default.');
+  }
+}
+process.exit(result.decision === 'ALLOW' ? 0 : result.decision === 'BLOCKED' ? 10 : 11);

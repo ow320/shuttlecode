@@ -1,0 +1,52 @@
+#!/usr/bin/env node
+'use strict';
+// Refresh a session's heartbeat, and optionally its status.
+// Writes ONLY the named session's own record and its own locks; it refuses to
+// touch any other session's files.
+//
+//   .ai/bin/heartbeat <sessionId>
+//   .ai/bin/heartbeat <sessionId> --status TESTING
+//   .ai/bin/heartbeat <sessionId> --status COMPLETE --release   (delete own locks)
+
+const fs = require('fs');
+const path = require('path');
+const L = require('./_lib.cjs');
+
+const STATUSES = ['INSPECTING', 'ACTIVE', 'TESTING', 'WAITING', 'BLOCKED', 'READY_FOR_HANDOFF', 'COMPLETE', 'ABANDONED'];
+const argv = process.argv.slice(2);
+const sid = argv.find((a) => !a.startsWith('--'));
+const si = argv.indexOf('--status');
+const status = si === -1 ? null : argv[si + 1];
+const release = argv.includes('--release');
+
+if (!sid) { console.error('usage: heartbeat <sessionId> [--status <' + STATUSES.join('|') + '>] [--release]'); process.exit(2); }
+if (status && !STATUSES.includes(status)) { console.error('heartbeat: unknown status ' + status); process.exit(2); }
+
+const file = path.join(L.AI_DIR, 'sessions', sid + '.json');
+if (!fs.existsSync(file)) { console.error('heartbeat: no session record at ' + file); process.exit(2); }
+
+const now = new Date().toISOString();
+const s = JSON.parse(fs.readFileSync(file, 'utf8'));
+s.heartbeatAt = now;
+if (status) {
+  s.status = status;
+  if (L.TERMINAL_SESSION_STATUS.has(status)) s.endedAt = now;
+}
+fs.writeFileSync(file, JSON.stringify(s, null, 2) + '\n');
+
+const lockDir = path.join(L.AI_DIR, 'locks');
+let touched = 0, removed = 0;
+for (const f of fs.existsSync(lockDir) ? fs.readdirSync(lockDir) : []) {
+  if (!f.endsWith('.json')) continue;
+  const p = path.join(lockDir, f);
+  let k;
+  try { k = JSON.parse(fs.readFileSync(p, 'utf8')); } catch { continue; }
+  if (k.sessionId !== sid) continue; // never touch another session's lock
+  if (release) { fs.unlinkSync(p); removed++; continue; }
+  k.heartbeatAt = now;
+  fs.writeFileSync(p, JSON.stringify(k, null, 2) + '\n');
+  touched++;
+}
+if (release) { s.claimedPaths = []; fs.writeFileSync(file, JSON.stringify(s, null, 2) + '\n'); }
+console.log('heartbeat ' + sid + ' -> ' + s.status + ' at ' + now +
+  (touched ? '  (' + touched + ' lock(s) refreshed)' : '') + (removed ? '  (' + removed + ' lock(s) released)' : ''));

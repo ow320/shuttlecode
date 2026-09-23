@@ -1,0 +1,37 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://forged.local/ai/schemas/work-order.schema.json",
+  "title": "Work order",
+  "description": "One file per work order at .ai/work-orders/WO-XXXX.json. IDs are monotonically increasing and never reused.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "title", "status", "createdAt", "updatedAt"],
+  "properties": {
+    "id": { "type": "string", "pattern": "^WO-[0-9]{4}$" },
+    "title": { "type": "string" },
+    "description": { "type": "string" },
+    "owner": { "type": ["string", "null"], "description": "Owning sessionId, or null when unassigned." },
+    "requestedBy": { "type": "string", "description": "Who asked for the work, e.g. 'owner'." },
+    "repos": { "type": "array", "items": { "type": "string" } },
+    "scope": { "type": "array", "items": { "type": "string" }, "description": "'repoKey:glob' entries." },
+    "status": {
+      "type": "string",
+      "enum": ["PROPOSED", "ACTIVE", "BLOCKED", "READY_FOR_HANDOFF", "COMPLETE", "CANCELLED", "UNKNOWN"],
+      "description": "UNKNOWN records real work whose ownership or purpose could not be established. Never guess a classification to make a record look tidy."
+    },
+    "dependencies": { "type": "array", "items": { "type": "string" } },
+    "blockers": { "type": "array", "items": { "type": "string" } },
+    "createdAt": { "type": "string", "format": "date-time" },
+    "updatedAt": { "type": "string", "format": "date-time" },
+    "results": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "commits": { "type": "array", "items": { "type": "string" }, "description": "'repoKey@sha — subject'." },
+        "tests": { "type": "array", "items": { "type": "string" } },
+        "handoffs": { "type": "array", "items": { "type": "string" } },
+        "notes": { "type": "string" }
+      }
+    }
+  }
+}

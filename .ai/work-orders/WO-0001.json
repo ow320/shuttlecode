@@ -1,0 +1,20 @@
+{
+  "id": "WO-0001",
+  "title": "Bootstrap multi-agent workspace coordination",
+  "description": "Establish the shared coordination layer at /Users/oscar/Training App/.ai so that future Claude/AI sessions automatically detect each other, claim work, avoid collisions, wait when necessary and hand off safely. Workspace-level only: the scaffold must not modify any child repository. Scope is limited to concurrency coordination; repository organisation, merges, deploys and product work are out of scope and become later work orders.",
+  "owner": "s-20260923-0019-175d",
+  "requestedBy": "owner",
+  "repos": ["."],
+  "scope": [".:.ai/**", ".:CLAUDE.md", ".:.gitignore"],
+  "status": "ACTIVE",
+  "dependencies": [],
+  "blockers": [],
+  "createdAt": "2026-09-23T00:21:11Z",
+  "updatedAt": "2026-09-23T00:21:11Z",
+  "results": {
+    "commits": [],
+    "tests": [],
+    "handoffs": [],
+    "notes": "Verification cases A-E are executed by .ai/bin/selftest against throwaway fixtures; no application repo is touched."
+  }
+}
