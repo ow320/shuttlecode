@@ -48,6 +48,22 @@ replacing it. Claude Code does **not** load `AGENTS.md` — also verified.)
    reserves other sessions' handoffs along with your own, and holds up work it
    has no reason to touch.
 
+### Running a check that compares the repository against itself
+
+Do not wrap it in a `TEST` claim by hand, and do not run it bare. Repository-
+sensitive commands take their own stable-tree ownership:
+
+```bash
+npm run company:check        # already protected; claims, runs, verifies, releases
+.ai/bin/guarded list         # what is protected in this repository, and what is not
+```
+
+A protected command that cannot get the tree **does not run**, and says so.
+That is not a failing suite and must never be reported as one — no result was
+produced. `.ai/README.md` has the exit-code contract and the manifest format.
+If a repository has commands that produce authoritative evidence and no
+`.ai-protected.json`, that is the gap; add the manifest rather than a habit.
+
 ### What does *not* grant permission to write
 
 - **`.ai/bin/status`** — a report. Grants nothing.
@@ -124,7 +140,12 @@ acquisition is made atomic, crash and recovery behaviour, handoffs — is in
   `exclusive` resource on your lock (e.g. `firestore-emulator:8080`).
 - A long-running check that needs a stable working tree (emulator suites,
   integration runs, release certification) blocks writes in that repo. Do not
-  invalidate another session's test evidence by editing underneath it.
+  invalidate another session's test evidence by editing underneath it — and do
+  not assume a red suite means a product defect until you know it held the tree.
+- **A successful claim is never authority.** It says no coordinating session
+  will write these paths while you read them. Whether your role was allowed to
+  do this at all is a separate question, answered by the organization, not by
+  the filesystem. Authorization first, coordination second, execution third.
 
 ## Sessions that predate `.ai/`
 

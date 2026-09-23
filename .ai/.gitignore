@@ -7,6 +7,14 @@ locks/*
 status/*
 !status/.gitkeep
 
+# Provenance for one protected run of one command on one machine. Kept because
+# it is how a later reader tells a certified result from one that merely went
+# green; unversioned because it is a receipt per run, and a record that wants to
+# CITE a run copies the provenance it needs into its own evidence, the way
+# qa/evidence already hash-pins what it relies on.
+certifications/*
+!certifications/.gitkeep
+
 # Coordination mutex and other transient runtime artefacts. Machine-local by
 # definition: a mutex committed to git would be meaningless on another machine.
 runtime/

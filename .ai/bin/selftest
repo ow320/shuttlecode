@@ -895,13 +895,554 @@ for (const c of claimCases) {
 }
 
 // =========================================================================
-// 3. Multi-process races
+// 3. Guarded suites -- a command that protects its own evidence
+// =========================================================================
+// Everything here drives the REAL `.ai/bin/guarded` against a throwaway
+// workspace: a temporary root with its own `.ai/`, its own git repository and
+// its own `.ai-protected.json`. Nothing re-implements the wrapper, and every
+// acquisition inside it is a real `.ai/bin/claim` subprocess, so a case that
+// passes here is a statement about the command the Owner actually runs.
+
+const { execFileSync: exec2 } = require('child_process');
+
+function gitq(dir, args) {
+  exec2('git', args, { cwd: dir, stdio: 'ignore', env: { ...process.env,
+    GIT_AUTHOR_NAME: 'selftest', GIT_AUTHOR_EMAIL: 's@x', GIT_COMMITTER_NAME: 'selftest', GIT_COMMITTER_EMAIL: 's@x' } });
+}
+
+// A workspace with one repository in it, and the commands that repository
+// declares. `commands` is the manifest body verbatim, so a case can describe
+// exactly the protected/unprotected shape it wants to measure.
+function guardWs(commands, opts = {}) {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-guard-'));
+  const ai = path.join(ws, '.ai');
+  for (const d of ['sessions', 'locks', 'work-orders', 'runtime', 'certifications']) {
+    fs.mkdirSync(path.join(ai, d), { recursive: true });
+  }
+  for (const id of ['WO-9001', 'WO-9002']) {
+    fs.writeFileSync(path.join(ai, 'work-orders', id + '.json'), JSON.stringify({
+      id, title: 'guard fixture', status: 'ACTIVE', createdAt: iso(10), updatedAt: iso(10),
+    }));
+  }
+  const repo = path.join(ws, 'fixture');
+  fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+  fs.mkdirSync(path.join(repo, 'other'), { recursive: true });
+  fs.writeFileSync(path.join(repo, 'src', 'a.txt'), 'one\n');
+  fs.writeFileSync(path.join(repo, 'other', 'b.txt'), 'two\n');
+  fs.writeFileSync(path.join(repo, '.ai-protected.json'), JSON.stringify({ repo: 'fixture', commands }, null, 2));
+  gitq(repo, ['init', '-q', '-b', 'main']);
+  gitq(repo, ['add', '-A']);
+  gitq(repo, ['commit', '-qm', 'fixture']);
+  if (opts.second) {
+    const r2 = path.join(ws, 'other-repo');
+    fs.mkdirSync(r2, { recursive: true });
+    fs.writeFileSync(path.join(r2, 'z.txt'), 'z\n');
+    gitq(r2, ['init', '-q', '-b', 'main']);
+    gitq(r2, ['add', '-A']);
+    gitq(r2, ['commit', '-qm', 'fixture']);
+  }
+  return { ws, ai, repo };
+}
+
+const guardEnv = (g, extra) => ({
+  ...process.env, AI_DIR: g.ai, AI_WORKSPACE_ROOT: g.ws, AI_STALE_MINUTES: '20',
+  AI_SESSION_ID: '', AI_WORK_ORDER: '', AI_GUARDED: '', ...(extra || {}),
+});
+
+function guard(g, args, extra) {
+  const r = require('child_process').spawnSync(process.execPath, [path.join(__dirname, 'guarded'), ...args], {
+    encoding: 'utf8', cwd: g.repo, env: guardEnv(g, extra), timeout: 60000,
+  });
+  let json = null;
+  try { json = JSON.parse(r.stdout); } catch { /* human-mode or crash */ }
+  return { status: r.status, stdout: r.stdout || '', stderr: r.stderr || '', json };
+}
+
+// Take a claim in the fixture workspace, as some other session, for real.
+function otherClaim(g, sessionId, spec) {
+  const r = require('child_process').spawnSync(process.execPath, [path.join(__dirname, 'claim'),
+    '--session', sessionId, '--work-order', 'WO-9002', '--claim', spec, '--json'], {
+    encoding: 'utf8', env: guardEnv(g),
+  });
+  return { status: r.status, json: JSON.parse(r.stdout) };
+}
+
+const certFiles = (g) => fs.readdirSync(path.join(g.ai, 'certifications')).filter((f) => f.endsWith('.json'));
+const guardLocks = (g) => fs.readdirSync(path.join(g.ai, 'locks')).filter((f) => f.endsWith('.json'));
+const ranMarker = (g) => fs.existsSync(path.join(g.ws, 'ran.marker'));
+
+// A command body that proves it executed, in a way a wrapper cannot fake.
+const MARK = 'node -e "require(\'fs\').writeFileSync(process.env.GUARD_MARK||\'../ran.marker\',\'1\')"';
+
+// Run `guarded` as a real background process and observe it from outside.
+// A synchronous busy-wait cannot read a child's exit status -- the event loop
+// never turns -- so the shell records the status in a file, and the node
+// process's own pid is recorded separately so a signal can reach IT rather
+// than the wrapper that is waiting to write the status down.
+function guardBg(g, args, extra) {
+  const q = (x) => "'" + String(x).replace(/'/g, "'\\''") + "'";
+  const out = path.join(g.ws, 'out.json');
+  const codeFile = path.join(g.ws, 'code.txt');
+  const pidFile = path.join(g.ws, 'child.pid');
+  const cmd = [q(process.execPath), q(path.join(__dirname, 'guarded')), ...args.map(q)].join(' ') +
+    ' > ' + q(out) + ' 2> ' + q(path.join(g.ws, 'err.txt')) + ' & echo $! > ' + q(pidFile) +
+    '; wait $!; echo $? > ' + q(codeFile);
+  const sh = require('child_process').spawn('/bin/sh', ['-c', cmd], {
+    cwd: g.repo, env: guardEnv(g, extra), stdio: 'ignore',
+  });
+  sh.unref();
+  const poll = (ms, fn) => { for (let i = 0; i * 40 < ms; i++) { const v = fn(); if (v !== undefined) return v; L.sleepSync(40); } return undefined; };
+  return {
+    // The suite is demonstrably inside its protected section: it owns a lock
+    // and its command body has started.
+    waitStart: (ms = 15000) => poll(ms, () => (guardLocks(g).length && ranMarker(g)) ? true : undefined) === true,
+    waitEnd: (ms = 40000) => {
+      const c = poll(ms, () => fs.existsSync(codeFile) ? Number(fs.readFileSync(codeFile, 'utf8').trim()) : undefined);
+      L.sleepSync(80);
+      return c === undefined ? null : c;
+    },
+    interrupt: (sig) => {
+      const pid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+      process.kill(pid, sig || 'SIGINT');
+    },
+    json: () => { try { return JSON.parse(fs.readFileSync(out, 'utf8')); } catch { return null; } },
+  };
+}
+
+const guardCases = [
+  {
+    id: 'BA', name: 'Free tree: the suite acquires, runs, certifies, and hands ownership back',
+    run() {
+      const g = guardWs({ check: { run: MARK, stableTree: true, why: 'fixture' } });
+      const r = guard(g, ['run', 'check', '--json']);
+      const rec = r.json || {};
+      const certs = certFiles(g);
+      return {
+        g,
+        pass: r.status === 0 && rec.result === 'PASSED' && rec.testsRun === true && rec.certified === true &&
+          rec.stableTreeHeld === true && ranMarker(g) && certs.length === 1 && guardLocks(g).length === 0,
+        detail: rec.result + ', certified=' + rec.certified + ', command ran=' + ranMarker(g) +
+          ', ' + certs.length + ' certification record, ' + guardLocks(g).length + ' lock(s) left behind',
+      };
+    },
+  },
+  {
+    id: 'BB', name: 'Overlapping writer: the suite does not run, and nothing is certified',
+    run() {
+      const g = guardWs({ check: { run: MARK, stableTree: true, why: 'fixture' } });
+      otherClaim(g, 's-20260923-0101-00aa', 'repo=fixture;mode=WRITE;paths=src/**');
+      const r = guard(g, ['run', 'check', '--json']);
+      const rec = r.json || {};
+      return {
+        g,
+        pass: r.status === 20 && rec.result === 'WAITING_ON_CONCURRENT_WORK' &&
+          rec.testsRun === false && rec.certified === false &&
+          !ranMarker(g) && certFiles(g).length === 0 &&
+          (rec.blockingClaims || []).some((b) => b.sessionId === 's-20260923-0101-00aa'),
+        detail: rec.result + ' (exit ' + r.status + '), the command body never executed (' + !ranMarker(g) +
+          '), ' + certFiles(g).length + ' certification records written, blocker named: ' +
+          ((rec.blockingClaims || [])[0] || {}).sessionId,
+      };
+    },
+  },
+  {
+    id: 'BC', name: 'Unrelated writer: an independent scope is not serialized',
+    run() {
+      const g = guardWs({ check: { run: MARK, stableTree: true, why: 'fixture', claims: [{ repo: 'fixture', paths: ['src/**'] }] } }, { second: true });
+      otherClaim(g, 's-20260923-0101-00bb', 'repo=other-repo;mode=WRITE;paths=**');
+      otherClaim(g, 's-20260923-0101-00cc', 'repo=fixture;mode=WRITE;paths=other/**');
+      const r = guard(g, ['run', 'check', '--json']);
+      const rec = r.json || {};
+      return {
+        g,
+        pass: r.status === 0 && rec.certified === true && ranMarker(g),
+        detail: 'a writer in another repository and a writer in fixture:other/** both present; fixture:src/** still ran and certified (' +
+          rec.result + ')',
+      };
+    },
+  },
+  {
+    id: 'BD', name: 'A writer arriving mid-suite waits, then acquires once the suite releases',
+    run() {
+      const g = guardWs({ slow: { run: MARK + ' && node -e "setTimeout(()=>{},1500)"', stableTree: true, why: 'fixture' } });
+      const bg = guardBg(g, ['run', 'slow', '--json']);
+      const held = bg.waitStart();
+      const during = otherClaim(g, 's-20260923-0101-00dd', 'repo=fixture;mode=WRITE;paths=src/**');
+      const code = bg.waitEnd();
+      const after = otherClaim(g, 's-20260923-0101-00dd', 'repo=fixture;mode=WRITE;paths=src/**');
+      return {
+        g,
+        pass: held && during.status === 10 && during.json.result === 'BLOCKED' && code === 0 &&
+          (bg.json() || {}).certified === true && after.status === 0 && after.json.result === 'ACQUIRED',
+        detail: 'suite held the tree; a writer arriving during the run: ' + during.json.result + ' (exit ' + during.status +
+          '); suite finished ' + (bg.json() || {}).result + ' (exit ' + code + '); the same writer afterwards: ' + after.json.result,
+      };
+    },
+  },
+  {
+    id: 'BE', name: 'Genuine assertion failure is a FAILED result, not a WAITING one -- and still releases',
+    run() {
+      const g = guardWs({ check: { run: MARK + ' && node -e "process.exit(3)"', stableTree: true, why: 'fixture' } });
+      const r = guard(g, ['run', 'check', '--json']);
+      const rec = r.json || {};
+      const cert = certFiles(g).length === 1 &&
+        JSON.parse(fs.readFileSync(path.join(g.ai, 'certifications', certFiles(g)[0]), 'utf8')).result === 'FAILED';
+      return {
+        g,
+        pass: r.status === 3 && rec.result === 'FAILED' && rec.testsRun === true && rec.certified === false &&
+          ranMarker(g) && cert && guardLocks(g).length === 0,
+        detail: rec.result + ' with the command’s own exit code ' + r.status + ' (not a coordination code), testsRun=' +
+          rec.testsRun + ', evidence recorded, ' + guardLocks(g).length + ' lock(s) retained',
+      };
+    },
+  },
+  {
+    id: 'BF', name: 'Interrupt: a non-mutating runner releases; a mutating one keeps ownership and says so',
+    run() {
+      const out = [];
+      let ok = true;
+      let last = null;
+      for (const nonMutating of [true, false]) {
+        const g = guardWs({ slow: { run: MARK + ' && node -e "setTimeout(()=>{},20000)"', stableTree: true, nonMutating, why: 'fixture' } });
+        last = g;
+        const bg = guardBg(g, ['run', 'slow', '--json']);
+        const started = bg.waitStart();
+        bg.interrupt('SIGINT');
+        const code = bg.waitEnd();
+        const rec = bg.json();
+        const locks = guardLocks(g).length;
+        const sess = fs.readdirSync(path.join(g.ai, 'sessions')).map((f) =>
+          JSON.parse(fs.readFileSync(path.join(g.ai, 'sessions', f), 'utf8')));
+        const blockedWithNote = sess.some((x) => x.status === 'BLOCKED' && /interrupted/i.test(JSON.stringify(x.notes || '')));
+        const good = started && code === 25 && rec && rec.result === 'INTERRUPTED' && rec.certified === false &&
+          rec.testsRun === false && certFiles(g).length === 0 &&
+          (nonMutating ? locks === 0 : (locks > 0 && blockedWithNote));
+        ok = ok && good;
+        out.push((nonMutating ? 'non-mutating' : 'mutating') + ': exit ' + code + ' (' + (rec || {}).result + '), ' +
+          locks + ' lock(s) kept' + (nonMutating ? '' : ', session marked BLOCKED naming the interrupt: ' + blockedWithNote));
+        if (nonMutating) fs.rmSync(g.ws, { recursive: true, force: true });
+      }
+      return { g: last, pass: ok, detail: out.join(' | ') + '; no certification written either way' };
+    },
+  },
+  {
+    id: 'BG', name: 'Nested sufficient claim: reused, not duplicated, and not released underneath the caller',
+    run() {
+      const g = guardWs({ check: { run: MARK, stableTree: true, why: 'fixture', claims: [{ repo: 'fixture', paths: ['src/**'] }] } });
+      const caller = 's-20260923-0101-00ee';
+      const held = otherClaim(g, caller, 'repo=fixture;mode=TEST;stableTree=true;paths=**');
+      const before = guardLocks(g).length;
+      const r = guard(g, ['run', 'check', '--json'], { AI_SESSION_ID: caller, AI_WORK_ORDER: 'WO-9002' });
+      const rec = r.json || {};
+      const after = guardLocks(g).length;
+      return {
+        g,
+        pass: held.status === 0 && r.status === 0 && rec.certified === true && ranMarker(g) &&
+          before === 1 && after === 1 && rec.protection.reusedCallerClaim === 1,
+        detail: 'caller owned fixture:** TEST/stable-tree; the suite needed fixture:src/** and reused it (' +
+          rec.protection.reusedCallerClaim + ' claim reused, ' + before + ' lock before, ' + after +
+          ' after) -- no deadlock, no duplicate, caller still owns it',
+      };
+    },
+  },
+  {
+    id: 'BH', name: 'Nested insufficient claim: expands when free, waits when the delta conflicts',
+    run() {
+      // (a) caller owns less than the suite needs, and the rest is free.
+      const a = guardWs({ check: { run: MARK, stableTree: true, why: 'fixture', claims: [{ repo: 'fixture', paths: ['**'] }] } });
+      const caller = 's-20260923-0101-00ff';
+      otherClaim(a, caller, 'repo=fixture;mode=TEST;stableTree=true;paths=src/**');
+      const ra = guard(a, ['run', 'check', '--json'], { AI_SESSION_ID: caller, AI_WORK_ORDER: 'WO-9002' });
+      const expanded = ra.status === 0 && (ra.json || {}).certified === true && guardLocks(a).length === 1;
+      fs.rmSync(a.ws, { recursive: true, force: true });
+
+      // (b) same shape, but a third session holds part of the delta.
+      const b = guardWs({ check: { run: MARK, stableTree: true, why: 'fixture', claims: [{ repo: 'fixture', paths: ['**'] }] } });
+      otherClaim(b, caller, 'repo=fixture;mode=TEST;stableTree=true;paths=src/**');
+      otherClaim(b, 's-20260923-0101-0aaa', 'repo=fixture;mode=WRITE;paths=other/**');
+      const rb = guard(b, ['run', 'check', '--json'], { AI_SESSION_ID: caller, AI_WORK_ORDER: 'WO-9002' });
+      const waited = rb.status === 20 && (rb.json || {}).result === 'WAITING_ON_CONCURRENT_WORK' && !ranMarker(b);
+      return {
+        g: b,
+        pass: expanded && waited,
+        detail: 'free delta -> expanded atomically and certified (' + expanded +
+          '); conflicting delta -> WAITING, and the caller’s narrower ownership never became authority to run wider (' + waited + ')',
+      };
+    },
+  },
+  {
+    id: 'BI', name: 'Two compatible suites run at once; an exclusive resource still serializes them',
+    run() {
+      // TEST vs TEST is compatible in the conflict matrix and must stay so.
+      const g = guardWs({ check: { run: MARK, stableTree: true, why: 'fixture' } });
+      const reader = otherClaim(g, 's-20260923-0101-0bbb', 'repo=fixture;mode=TEST;stableTree=true;paths=**');
+      const r = guard(g, ['run', 'check', '--json']);
+      const bothRan = reader.status === 0 && r.status === 0 && (r.json || {}).certified === true;
+      fs.rmSync(g.ws, { recursive: true, force: true });
+
+      const h = guardWs({ check: { run: MARK, stableTree: true, why: 'fixture', claims: [{ repo: 'fixture', paths: ['**'], exclusive: ['firestore-emulator:8080'] }] } });
+      otherClaim(h, 's-20260923-0101-0ccc', 'repo=fixture;mode=TEST;stableTree=true;paths=**;exclusive=firestore-emulator:8080');
+      const r2 = guard(h, ['run', 'check', '--json']);
+      const serialized = r2.status === 20 && !ranMarker(h);
+      fs.rmSync(h.ws, { recursive: true, force: true });
+
+      // Nesting must not mistake a tree for a port. A caller owning the whole
+      // tree WITHOUT the emulator does not cover a suite that needs it, so the
+      // suite has to claim it -- and is blocked when someone else holds it.
+      const k = guardWs({ check: { run: MARK, stableTree: true, why: 'fixture', claims: [{ repo: 'fixture', paths: ['**'], exclusive: ['firestore-emulator:8080'] }] } });
+      const caller = 's-20260923-0101-0eaa';
+      otherClaim(k, caller, 'repo=fixture;mode=TEST;stableTree=true;paths=**');
+      otherClaim(k, 's-20260923-0101-0ebb', 'repo=fixture;mode=TEST;stableTree=true;paths=**;exclusive=firestore-emulator:8080');
+      const r3 = guard(k, ['run', 'check', '--json'], { AI_SESSION_ID: caller, AI_WORK_ORDER: 'WO-9002' });
+      const portNotCovered = r3.status === 20 && !ranMarker(k);
+      return {
+        g: k,
+        pass: bothRan && serialized && portNotCovered,
+        detail: 'two stable-tree readers of the same tree both ran (' + bothRan +
+          '); the same pair contending for firestore-emulator:8080 did not (' + serialized +
+          '); and a caller owning the whole tree but not the port did not count as covering it (' + portNotCovered + ')',
+      };
+    },
+  },
+  {
+    id: 'BJ', name: 'The tree moving under a protected run withholds certification, however green the suite went',
+    run() {
+      // The command mutates its own protected scope mid-run -- standing in for
+      // a writer that got past the claim. The suite exits 0; the answer is
+      // still refused, because it was measured against two different trees.
+      const g = guardWs({
+        check: {
+          run: MARK + ' && node -e "require(\'fs\').writeFileSync(\'src/a.txt\',\'moved\\n\')"',
+          stableTree: true, why: 'fixture',
+        },
+      });
+      const r = guard(g, ['run', 'check', '--json']);
+      const rec = r.json || {};
+      const record = certFiles(g).length === 1
+        ? JSON.parse(fs.readFileSync(path.join(g.ai, 'certifications', certFiles(g)[0]), 'utf8')) : {};
+      return {
+        g,
+        pass: r.status === 24 && rec.result === 'COORDINATION_INVARIANT_VIOLATION' &&
+          rec.exitCode === 0 && rec.certified === false && rec.stableTreeHeld === false &&
+          record.movedDuringRun && record.movedDuringRun.length === 1,
+        detail: 'command exited ' + rec.exitCode + ' (green) but the protected scope moved, so result=' +
+          rec.result + ' (exit ' + r.status + '), certified=' + rec.certified +
+          ', and the record names what moved: ' + JSON.stringify((record.movedDuringRun || [])[0]),
+      };
+    },
+  },
+  {
+    id: 'BK', name: 'A command declared concurrent stays concurrent',
+    run() {
+      const g = guardWs({ report: { run: MARK, stableTree: false, why: 'a report, not a verdict' } });
+      otherClaim(g, 's-20260923-0101-0ddd', 'repo=fixture;mode=WRITE;paths=**');
+      const r = guard(g, ['run', 'report', '--json']);
+      const rec = r.json || {};
+      return {
+        g,
+        pass: r.status === 0 && ranMarker(g) && rec.protection === 'none' && rec.certified === false &&
+          certFiles(g).length === 0,
+        detail: 'a writer owned the whole repository and the report ran anyway (protection=' + rec.protection +
+          '), claiming nothing: certified=' + rec.certified + ', ' + certFiles(g).length + ' certification records',
+      };
+    },
+  },
+  {
+    id: 'BL', name: 'AI_GUARDED=off runs unprotected, says so loudly, and certifies nothing',
+    run() {
+      const g = guardWs({ check: { run: MARK, stableTree: true, why: 'fixture' } });
+      otherClaim(g, 's-20260923-0101-0eee', 'repo=fixture;mode=WRITE;paths=**');
+      const r = guard(g, ['run', 'check', '--json'], { AI_GUARDED: 'off' });
+      const rec = r.json || {};
+      return {
+        g,
+        pass: ranMarker(g) && r.status === 0 && rec.certified === false &&
+          /NON-CERTIFYING \/ UNSAFE CONCURRENT RUN/.test(r.stderr) &&
+          /AI_GUARDED=off/.test(rec.protection || '') && certFiles(g).length === 0,
+        detail: 'ran with a writer holding the tree, under the banner, protection="' + rec.protection +
+          '", certified=' + rec.certified + ', ' + certFiles(g).length +
+          ' certification records -- so its output can never be cited as evidence',
+      };
+    },
+  },
+  {
+    id: 'BM', name: 'Coordination is role-neutral: a claim is not authority',
+    run() {
+      // The same protected command, asked for by two roles from opposite
+      // branches of the company. If the coordination layer ever started
+      // granting or withholding on the strength of a role, these two would
+      // diverge -- and a CMO agent obtaining a claim would be one step from
+      // engineering authority. They must be identical.
+      const shapes = [];
+      let last = null;
+      for (const role of ['software-engineer', 'cmo']) {
+        const g = guardWs({ check: { run: MARK, stableTree: true, why: 'fixture' } });
+        last = g;
+        const r = guard(g, ['run', 'check', '--json'], { AI_ROLE: role });
+        const rec = r.json || {};
+        shapes.push(JSON.stringify({
+          status: r.status, result: rec.result, certified: rec.certified,
+          claims: rec.protection && rec.protection.claims,
+        }));
+        if (role === 'software-engineer') fs.rmSync(g.ws, { recursive: true, force: true });
+      }
+      const src = fs.readFileSync(path.join(__dirname, 'guarded'), 'utf8');
+      // The role reaches the provenance record as a label and reaches nothing else.
+      const readsAuthority = /authority\.json|roles\/|permissions|allowedPaths/.test(src);
+      const decidesOnRole = /AI_ROLE/.test(src.replace(/role: process\.env\.AI_ROLE \|\| null,/, ''));
+      return {
+        g: last,
+        pass: shapes[0] === shapes[1] && /"certified":true/.test(shapes[0]) && !readsAuthority && !decidesOnRole,
+        detail: 'identical (and certified) outcome for software-engineer and cmo (' + (shapes[0] === shapes[1]) +
+          '); the wrapper reads no authority record (' + !readsAuthority +
+          ') and branches on no role (' + !decidesOnRole + '). Ownership answers "may I read this safely now", never "may I".',
+      };
+    },
+  },
+  {
+    id: 'BN', name: 'Provenance says enough to re-establish that the evidence was valid',
+    run() {
+      const g = guardWs({ check: { run: MARK, stableTree: true, why: 'fixture' } });
+      guard(g, ['run', 'check', '--json'], { AI_WORK_ORDER: 'WO-9001', AI_ROLE: 'qa-engineer' });
+      const rec = JSON.parse(fs.readFileSync(path.join(g.ai, 'certifications', certFiles(g)[0]), 'utf8'));
+      const want = ['command', 'run', 'repo', 'startedAt', 'finishedAt', 'sessionId', 'workOrder', 'role',
+        'protection', 'exclusiveResources', 'baseline', 'stableTreeHeld', 'movedDuringRun', 'exitCode',
+        'result', 'testsRun', 'certified'];
+      const missing = want.filter((k) => !(k in rec));
+      const b = rec.baseline[0] || {};
+      return {
+        g,
+        pass: missing.length === 0 && rec.workOrder === 'WO-9001' && rec.role === 'qa-engineer' &&
+          !!b.head && !!b.digest && b.files > 0 && rec.protection.claims[0].stableTree === true,
+        detail: missing.length ? 'missing: ' + missing.join(', ')
+          : 'all ' + want.length + ' fields present: work order, role, session, claim shape, starting head ' +
+            String(b.head).slice(0, 8) + ', a content digest over ' + b.files + ' file(s), and whether the tree held',
+      };
+    },
+  },
+  {
+    id: 'BO', name: 'Every documented outcome has its own exit code',
+    run() {
+      const seen = {};
+      let last = null;
+      // PASSED
+      let g = guardWs({ c: { run: 'node -e 0', stableTree: true, why: 'f' } });
+      seen.PASSED = guard(g, ['run', 'c', '--json']).status; fs.rmSync(g.ws, { recursive: true, force: true });
+      // FAILED (the command's own code, in the 1..19 band)
+      g = guardWs({ c: { run: 'node -e "process.exit(7)"', stableTree: true, why: 'f' } });
+      seen.FAILED = guard(g, ['run', 'c', '--json']).status; fs.rmSync(g.ws, { recursive: true, force: true });
+      // WAITING
+      g = guardWs({ c: { run: 'node -e 0', stableTree: true, why: 'f' } });
+      otherClaim(g, 's-20260923-0101-0f11', 'repo=fixture;mode=WRITE;paths=**');
+      seen.WAITING_ON_CONCURRENT_WORK = guard(g, ['run', 'c', '--json']).status;
+      fs.rmSync(g.ws, { recursive: true, force: true });
+      // BLOCKED_STALE_UNVERIFIED
+      g = guardWs({ c: { run: 'node -e 0', stableTree: true, why: 'f' } });
+      otherClaim(g, 's-20260923-0101-0f22', 'repo=fixture;mode=WRITE;paths=**');
+      for (const f of guardLocks(g)) {
+        const p2 = path.join(g.ai, 'locks', f);
+        const j = JSON.parse(fs.readFileSync(p2, 'utf8'));
+        j.heartbeatAt = iso(600); fs.writeFileSync(p2, JSON.stringify(j));
+      }
+      for (const f of fs.readdirSync(path.join(g.ai, 'sessions'))) {
+        const p2 = path.join(g.ai, 'sessions', f);
+        const j = JSON.parse(fs.readFileSync(p2, 'utf8'));
+        j.heartbeatAt = iso(600); j.pid = 999999; fs.writeFileSync(p2, JSON.stringify(j));
+      }
+      seen.BLOCKED_STALE_UNVERIFIED = guard(g, ['run', 'c', '--json']).status;
+      fs.rmSync(g.ws, { recursive: true, force: true });
+      // INVALID
+      g = guardWs({ c: { run: 'node -e 0', stableTree: true, why: 'f' } });
+      seen.INVALID = guard(g, ['run', 'nope', '--json']).status;
+      fs.rmSync(g.ws, { recursive: true, force: true });
+      // INVARIANT VIOLATION
+      g = guardWs({ c: { run: 'node -e "require(\'fs\').writeFileSync(\'src/a.txt\',\'x\')"', stableTree: true, why: 'f' } });
+      last = g;
+      seen.COORDINATION_INVARIANT_VIOLATION = guard(g, ['run', 'c', '--json']).status;
+
+      const want = { PASSED: 0, FAILED: 7, WAITING_ON_CONCURRENT_WORK: 20, BLOCKED_STALE_UNVERIFIED: 21,
+        INVALID: 23, COORDINATION_INVARIANT_VIOLATION: 24 };
+      const wrong = Object.keys(want).filter((k) => seen[k] !== want[k]);
+      const codes = Object.values(seen);
+      return {
+        g: last,
+        pass: wrong.length === 0 && new Set(codes).size === codes.length,
+        detail: wrong.length ? 'wrong: ' + wrong.map((k) => k + '=' + seen[k] + ' (want ' + want[k] + ')').join(', ')
+          : Object.entries(seen).map(([k, v]) => k + '=' + v).join(', ') + ' -- all distinct, and a blocked suite is not a failed one',
+      };
+    },
+  },
+  {
+    id: 'BQ', name: 'A long protected run heartbeats its own claim, and stops when it ends',
+    run() {
+      const g = guardWs({ slow: { run: MARK + ' && node -e "setTimeout(()=>{},1400)"', stableTree: true, why: 'fixture' } });
+      const bg = guardBg(g, ['run', 'slow', '--json'], { AI_GUARDED_HEARTBEAT_MS: '200' });
+      bg.waitStart();
+      const beat = () => {
+        const f = guardLocks(g)[0];
+        return f ? JSON.parse(fs.readFileSync(path.join(g.ai, 'locks', f), 'utf8')).heartbeatAt : null;
+      };
+      const first = beat();
+      L.sleepSync(700);
+      const later = beat();
+      const code = bg.waitEnd();
+      // It beat while running, and the interval is gone with the process: the
+      // claim is released, so there is nothing left to keep alive.
+      return {
+        g,
+        pass: !!first && !!later && later > first && code === 0 && guardLocks(g).length === 0,
+        detail: 'lock heartbeat advanced during the run (' + String(first).slice(11, 23) + ' -> ' +
+          String(later).slice(11, 23) + '), and the run ended with the claim released, so nothing goes on beating',
+      };
+    },
+  },
+  {
+    id: 'BP', name: 'Containment is directional, and never mistaken for overlap',
+    run() {
+      // globCovers underpins the nesting decision: answering true for a pair
+      // that is not contained would run a suite over paths nobody owns. It is
+      // a different question from `overlaps`, which is symmetric and stays so.
+      const yes = [['**', 'anything/at/all'], ['company/**', 'company/lib/x.mjs'], ['company/**', 'company/**'],
+        ['src', 'src/a.ts'], ['src', 'src'], ['a/b/**', 'a/b/c/**']];
+      const no = [['company/lib/**', 'company/**'], ['src', 'srcbar.ts'], ['src/*.ts', 'src/a.ts'],
+        ['a/**/b', 'a/x/b'], ['company/**', 'qa/**']];
+      const badYes = yes.filter(([h, r]) => !L.globCovers(h, r));
+      const badNo = no.filter(([h, r]) => L.globCovers(h, r));
+      // And the conflict engine is untouched by any of it.
+      const engineIntact = L.pathsOverlap(['src/**'], ['src/booking/**']) &&
+        !L.pathsOverlap(['company/**'], ['qa/**']) &&
+        L.pathsOverlap(['company/lib/**'], ['company/**']);
+      return {
+        pass: !badYes.length && !badNo.length && engineIntact,
+        detail: yes.length + ' contained pairs accepted, ' + no.length +
+          ' uncontained pairs refused (including src/*.ts, which overlaps src/a.ts but does not contain it), ' +
+          'and the conflict engine still calls src/** and src/booking/** overlapping',
+      };
+    },
+  },
+];
+
+console.log('');
+console.log('3. GUARDED SUITES');
+console.log('');
+let guardFailed = 0;
+for (const c of guardCases) {
+  let r;
+  try { r = c.run(); } catch (err) { r = { pass: false, detail: 'threw: ' + (err && err.message) }; }
+  if (!r.pass) guardFailed++;
+  console.log((r.pass ? 'PASS  ' : 'FAIL  ') + pad(c.id, 4) + c.name);
+  console.log('        ' + r.detail);
+  if (r.g) fs.rmSync(r.g.ws, { recursive: true, force: true });
+}
+
+// =========================================================================
+// 4. Multi-process races
 // =========================================================================
 let raceFailed = 0;
 let raceSummary = 'skipped (--no-race)';
 if (!process.argv.includes('--no-race')) {
   console.log('');
-  console.log('3. MULTI-PROCESS RACES');
+  console.log('4. MULTI-PROCESS RACES');
   console.log('');
   const races = process.argv.includes('--races') ? process.argv[process.argv.indexOf('--races') + 1] : '100';
   const r = require('child_process').spawnSync(process.execPath, [path.join(__dirname, 'racetest'), '--races', races], { encoding: 'utf8' });
@@ -911,13 +1452,14 @@ if (!process.argv.includes('--no-race')) {
   raceSummary = (body[body.length - 1] || '').trim();
 }
 
-const totalCases = rows.length + claimCases.length;
-const totalFailed = failed + claimFailed + raceFailed;
+const totalCases = rows.length + claimCases.length + guardCases.length;
+const totalFailed = failed + claimFailed + guardFailed + raceFailed;
 console.log('');
 console.log('SUMMARY');
 console.log('  conflict engine     ' + (rows.length - failed) + '/' + rows.length);
 console.log('  claim transactions  ' + (claimCases.length - claimFailed) + '/' + claimCases.length);
+console.log('  guarded suites      ' + (guardCases.length - guardFailed) + '/' + guardCases.length);
 console.log('  multi-process races ' + raceSummary);
-console.log('  ' + (totalCases - failed - claimFailed) + '/' + totalCases + ' cases passed' +
+console.log('  ' + (totalCases - failed - claimFailed - guardFailed) + '/' + totalCases + ' cases passed' +
   (totalFailed ? '   -- FAILURES PRESENT' : ''));
 process.exit(totalFailed ? 1 : 0);

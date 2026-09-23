@@ -1,0 +1,605 @@
+#!/usr/bin/env node
+'use strict';
+// Run a repository-sensitive command underneath the ownership its evidence
+// needs -- so that nobody has to remember to.
+//
+//   .ai/bin/guarded run company:check          acquire, run, verify, release
+//   .ai/bin/guarded list                       the manifest, and what each needs
+//   .ai/bin/guarded scope company:check        the resolved claim, without running
+//
+// ## Why this exists
+//
+// A suite that compares the repository against itself -- "head is X", "nothing
+// under qa/ changed between A and B", "the protected set is exactly these
+// files" -- is only measuring something if the repository holds still for the
+// length of the run. In this workspace it routinely does not: several sessions
+// write at once. Every such failure across WO-0014, WO-0015 and WO-0016 was a
+// suite losing its evidence to a concurrent write, and each one cost somebody
+// an investigation into a product defect that did not exist.
+//
+// The coordination layer has had the mechanism the whole time: a TEST claim
+// with stableTree, which makes writers wait (README, conflict matrix). What was
+// missing is that the commands did not take it themselves. So the protection
+// depended on a human remembering, and a human who forgets gets a red suite
+// rather than a warning.
+//
+// ## The invariant
+//
+//   A suite may claim repository-consistency evidence only if it held
+//   stable-tree ownership of every path that evidence depends on, for the
+//   whole run.
+//
+// If it cannot hold that, it does not run. A blocked suite is NOT a failed
+// suite, and this command keeps those two results apart in its output, its
+// JSON and its exit code.
+//
+// ## What it is not
+//
+// It is not a second lock engine. Every acquisition below is a real
+// `.ai/bin/claim` subprocess and every release is a real one. It is not an
+// authority check either: owning a path says another process will not write it
+// while you read, and says nothing whatever about whether your role was
+// allowed to run this. Authorization first, coordination second, execution
+// third -- never coordination as a substitute for the first.
+//
+// ## Exit codes (the contract)
+//
+//   0       ran, and the command succeeded. Certified when protected.
+//   20      WAITING_ON_CONCURRENT_WORK -- did not run; a live claim holds the scope
+//   21      BLOCKED_STALE_UNVERIFIED   -- did not run; conflicting claim is stale
+//   22      COORDINATION_UNAVAILABLE   -- did not run; mutex or engine failure
+//   23      INVALID                    -- did not run; bad manifest or request
+//   24      COORDINATION_INVARIANT_VIOLATION -- ran, but the tree moved; NOT certified
+//   25      INTERRUPTED                -- killed mid-run; no result
+//   other   ran, and the command failed. A genuine result, and the child's own
+//           exit code, passed through unchanged (128+ if a signal killed it).
+//
+// 20-25 is the guard's band; everything else is the command speaking.
+// Machine consumers should read `result` from `--json` rather than inferring
+// from the code: a child process is free to exit 20 for its own reasons, and
+// only the JSON says whether tests ran.
+//
+// ## AI_GUARDED=off
+//
+// Skips acquisition entirely and runs anyway, under a banner. It is a
+// FALSIFICATION AFFORDANCE, the same kind as AI_PATH_OVERLAP=legacy: a test
+// that claims writers now wait has to be shown failing against the behaviour
+// it replaced, and re-implementing the unprotected path inside the test would
+// only prove the test agrees with itself. Its output is never certification
+// evidence -- no record is written and `certified` is false.
+
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { spawn, spawnSync, execFileSync } = require('child_process');
+const L = require('./_lib.cjs');
+
+const BIN = __dirname;
+const MANIFEST = '.ai-protected.json';
+// Five minutes, well inside the twenty-minute stale window. Overridable only
+// so a test can observe the beat without waiting five minutes for one.
+const HEARTBEAT_MS = Number(process.env.AI_GUARDED_HEARTBEAT_MS || 5 * 60 * 1000);
+const MUTEX_RETRIES = 6;
+
+const argv = process.argv.slice(2);
+const has = (n) => argv.includes('--' + n);
+const opt = (n, d) => { const i = argv.indexOf('--' + n); return i === -1 ? d : argv[i + 1]; };
+const asJson = has('json');
+
+const CODES = {
+  WAITING_ON_CONCURRENT_WORK: 20,
+  BLOCKED_STALE_UNVERIFIED: 21,
+  COORDINATION_UNAVAILABLE: 22,
+  INVALID: 23,
+  COORDINATION_INVARIANT_VIOLATION: 24,
+  INTERRUPTED: 25,
+};
+
+function fail(result, message, extra) {
+  const payload = { result, testsRun: false, certified: false, error: message, ...(extra || {}) };
+  if (asJson) console.log(JSON.stringify(payload, null, 2));
+  else console.error('guarded: ' + message);
+  process.exit(CODES[result] || 23);
+}
+
+// ---- the manifest -------------------------------------------------------
+// Lives in the repository that owns the commands, not here. The coordination
+// layer has no business knowing one project's command list, and a repository
+// that grows a new certification suite should not need a change in `.ai/`.
+function findManifest(startDir) {
+  let dir = path.resolve(startDir);
+  for (;;) {
+    const f = path.join(dir, MANIFEST);
+    if (fs.existsSync(f)) return f;
+    const up = path.dirname(dir);
+    if (up === dir || dir === L.ROOT) return null;
+    dir = up;
+  }
+}
+
+function loadManifest(startDir) {
+  const file = findManifest(startDir);
+  if (!file) fail('INVALID', 'no ' + MANIFEST + ' found at or above ' + startDir);
+  let m;
+  try { m = JSON.parse(fs.readFileSync(file, 'utf8')); }
+  catch (e) { fail('INVALID', file + ' is not valid JSON: ' + e.message); }
+  if (!m || typeof m !== 'object' || !m.commands) fail('INVALID', file + ' has no "commands"');
+  const repoDir = path.dirname(file);
+  // Compare through realpath. A workspace reached by a symlink -- /tmp on macOS
+  // is one, and so is any checkout under a linked directory -- otherwise looks
+  // like a repository the coordination layer has never heard of, and the
+  // command refuses to run for a reason that has nothing to do with ownership.
+  const real = (x) => { try { return fs.realpathSync(x); } catch { return path.resolve(x); } };
+  const here = real(repoDir);
+  const known = L.discoverRepos().find((r) => real(r.path) === here);
+  if (!known) fail('INVALID', repoDir + ' is not a repository the workspace knows about');
+  if (m.repo && m.repo !== known.repo) {
+    fail('INVALID', file + ' declares repo "' + m.repo + '" but sits in "' + known.repo + '"');
+  }
+  return { file, repo: known.repo, repoDir, manifest: m };
+}
+
+function entryOf(mf, name) {
+  const e = mf.manifest.commands[name];
+  if (!e) {
+    fail('INVALID', 'no protected command "' + name + '" in ' + mf.file,
+      { known: Object.keys(mf.manifest.commands) });
+  }
+  if (!e.run) fail('INVALID', '"' + name + '" has no "run" command in ' + mf.file);
+  if (!e.why) fail('INVALID', '"' + name + '" must say "why" it is or is not protected');
+  return e;
+}
+
+// The claim request an entry needs. Defaulted from the entry's own repo so the
+// common case ("this repo's company/** and qa/**") is one line of manifest.
+function claimsFor(mf, entry) {
+  const raw = entry.claims && entry.claims.length ? entry.claims : [{ repo: mf.repo, paths: entry.paths || ['**'] }];
+  return raw.map((c) => ({
+    repo: c.repo || mf.repo,
+    paths: (c.paths || ['**']).slice(),
+    mode: 'TEST',
+    stableTree: true,
+    scope: c.scope || null,
+    exclusive: (c.exclusive || []).slice(),
+  }));
+}
+
+// ---- tree baseline ------------------------------------------------------
+// What "unchanged" is measured against. Two facts per repository: HEAD, and a
+// content digest of the protected paths -- tracked and untracked alike, hashed
+// by content rather than by `status` lines, because a file edited twice during
+// a run leaves the same porcelain line both times.
+//
+// The digest is taken over each claimed glob's LITERAL HEAD, which is a
+// superset of the glob. That is on purpose: the claim engine also conflicts on
+// the literal head, so anything inside the head is exactly what a writer was
+// made to wait for. Digesting less than the claim protects would let a change
+// the claim was holding back slip past the check.
+function pathspecs(globs) {
+  return globs.map((g) => {
+    const { head, exact } = L.literalHead(g);
+    if (exact) return head;
+    const cut = head.replace(/[^/]*$/, '');   // back to the last complete segment
+    return cut === '' ? '.' : cut;
+  });
+}
+
+function gitOut(dir, args) {
+  const r = spawnSync('git', args, { cwd: dir, encoding: 'utf8', timeout: 30000, maxBuffer: 64 * 1024 * 1024 });
+  if (r.status !== 0) return null;
+  return r.stdout;
+}
+
+function treeDigest(repoDir, globs, includeIgnored) {
+  const specs = pathspecs(globs);
+  const listed = gitOut(repoDir, ['ls-files', '-c', '-o', '--exclude-standard', '-z', '--', ...specs]);
+  if (listed === null) return { head: null, digest: null, files: 0, error: 'git ls-files failed' };
+  const names = listed.split('\0').filter(Boolean);
+  // Generated output is gitignored and so invisible to the sweep above -- but a
+  // suite that asserts over a build root is reading exactly that, and a
+  // concurrent build moving it underneath is one of the failures this command
+  // exists to catch. A command declares those paths itself; nothing guesses,
+  // because a command that WRITES its own build output would then flag itself.
+  for (const spec of includeIgnored || []) {
+    const ig = gitOut(repoDir, ['ls-files', '-o', '-i', '--exclude-standard', '-z', '--', spec]);
+    if (ig) names.push(...ig.split('\0').filter(Boolean));
+  }
+  const files = [...new Set(names)].sort();
+  const h = crypto.createHash('sha256');
+  for (const f of files) {
+    h.update(f);
+    h.update('\0');
+    try {
+      const st = fs.lstatSync(path.join(repoDir, f));
+      if (st.isSymbolicLink()) { h.update('L' + fs.readlinkSync(path.join(repoDir, f))); }
+      else if (st.isFile()) { h.update(crypto.createHash('sha1').update(fs.readFileSync(path.join(repoDir, f))).digest('hex')); }
+      else { h.update('?'); }
+    } catch { h.update('-gone-'); }
+    h.update('\n');
+  }
+  return {
+    head: (gitOut(repoDir, ['rev-parse', 'HEAD']) || '').trim() || null,
+    digest: h.digest('hex'),
+    files: files.length,
+    pathspecs: specs,
+    includedIgnored: includeIgnored || [],
+  };
+}
+
+function baselineFor(claims, includeIgnored) {
+  const repos = L.discoverRepos();
+  const out = [];
+  for (const c of claims) {
+    const known = repos.find((r) => r.repo === c.repo);
+    if (!known) fail('INVALID', 'unknown repository "' + c.repo + '"');
+    const ignored = (includeIgnored || []).filter((x) => !x.repo || x.repo === c.repo).map((x) => x.spec || x);
+    out.push({ repo: c.repo, repoDir: known.path, paths: c.paths, ignored, ...treeDigest(known.path, c.paths, ignored) });
+  }
+  return out;
+}
+
+function compareBaseline(before) {
+  const moved = [];
+  for (const b of before) {
+    const now = treeDigest(b.repoDir, b.paths, b.ignored);
+    if (b.head !== now.head) moved.push({ repo: b.repo, what: 'HEAD', from: b.head, to: now.head });
+    else if (b.digest !== now.digest) moved.push({ repo: b.repo, what: 'protected paths', files: now.files });
+  }
+  return moved;
+}
+
+// ---- ownership ----------------------------------------------------------
+function callClaim(args) {
+  const r = spawnSync(process.execPath, [path.join(BIN, 'claim'), ...args, '--json'],
+    { encoding: 'utf8', timeout: 60000 });
+  let json = null;
+  try { json = JSON.parse(r.stdout); } catch { /* engine crashed before printing */ }
+  return { status: r.status, json, stderr: r.stderr || '' };
+}
+
+// Which of the required claims is a claim this session ALREADY holds wide
+// enough to cover? Those are reused rather than re-taken -- the nesting case:
+// a dispatcher that already owns the tree for its QA round invokes a protected
+// suite inside it and must not deadlock, duplicate or release the caller's
+// ownership underneath it.
+function alreadyCovered(sessionId, claims) {
+  if (!sessionId) return new Map();
+  const state = L.loadState();
+  const mine = state.locks.filter((k) => k.sessionId === sessionId && k.mode === 'TEST' && k.stableTree);
+  const cover = new Map();
+  for (const c of claims) {
+    // Paths are not the whole of ownership. A caller holding the tree does not
+    // thereby hold the emulator port, and treating its claim as sufficient
+    // would let a nested suite bind a port another repository is using -- a
+    // collision the coordination layer exists to catch and would never see,
+    // because no claim was ever made for it.
+    const hit = mine.find((k) => k.repo === c.repo && L.claimCovers(k.paths, c.paths) &&
+      c.exclusive.every((x) => (k.exclusive || []).includes(x)));
+    if (hit) cover.set(c, hit);
+  }
+  return cover;
+}
+
+function acquire(sessionId, workOrder, claims, reason) {
+  const specs = claims.map((c) => [
+    'repo=' + c.repo, 'mode=TEST', 'stableTree=true',
+    'paths=' + c.paths.join(','),
+    c.scope ? 'scope=' + c.scope : null,
+    c.exclusive.length ? 'exclusive=' + c.exclusive.join(',') : null,
+    'reason=' + reason,
+  ].filter(Boolean).join(';'));
+
+  const base = [];
+  if (sessionId) base.push('--session', sessionId);
+  if (workOrder) base.push('--work-order', workOrder);
+  base.push('--agent', process.env.AI_AGENT || 'guarded suite runner');
+  base.push('--status', 'TESTING');
+  base.push('--pid', String(process.pid));
+  for (const s of specs) base.push('--claim', s);
+
+  for (let attempt = 0; ; attempt++) {
+    const r = callClaim(base);
+    if (r.status === 12 && attempt < MUTEX_RETRIES) { L.sleepSync(120 * (attempt + 1)); continue; }
+    return r;
+  }
+}
+
+function release(sessionId, lockIds) {
+  if (!sessionId || !lockIds.length) return;
+  callClaim(['--session', sessionId, '--release', lockIds.join(',')]);
+}
+
+function heartbeat(sessionId, extra) {
+  spawnSync(process.execPath, [path.join(BIN, 'heartbeat'), sessionId, ...(extra || []), '--json'],
+    { encoding: 'utf8', timeout: 20000 });
+}
+
+// ---- human output -------------------------------------------------------
+function printBlocked(name, res) {
+  const lines = ['', name.toUpperCase().replace(/[:_]/g, ' ') + ' NOT RUN', ''];
+  lines.push('Stable-tree ownership could not be acquired.');
+  lines.push('');
+  lines.push('Blocked by:');
+  for (const b of (res.json && res.json.blocked) || []) {
+    for (const c of b.conflicts || []) {
+      lines.push('  session:    ' + (c.sessionId || 'unknown'));
+      lines.push('  work order: ' + (c.workOrder || 'none recorded'));
+      lines.push('  scope:      ' + (c.overlap || b.claim));
+      if (Number.isFinite(c.heartbeatAgeMin)) lines.push('  heartbeat:  ' + c.heartbeatAgeMin + 'm ago (' + c.live + ')');
+      lines.push('');
+    }
+  }
+  lines.push('No certification result was produced.');
+  if (res.json && res.json.result === 'BLOCKED_STALE_UNVERIFIED') {
+    lines.push('');
+    lines.push('The conflicting claim is stale. Stale is not abandoned: check the process,');
+    lines.push('HEAD movement and the work order before concluding anything. Never steal it.');
+  }
+  lines.push('');
+  console.error(lines.join('\n'));
+}
+
+// ---- provenance ---------------------------------------------------------
+// Enough to re-establish that the evidence was valid, and no more. The point
+// is that a later reader can tell a certified run from one that merely went
+// green; a log of everything the suite printed would not help them do that.
+function writeProvenance(record) {
+  const dir = path.join(L.AI_DIR, 'certifications');
+  fs.mkdirSync(dir, { recursive: true });
+  const slug = (record.command || 'run').replace(/[^A-Za-z0-9]+/g, '-');
+  const stamp = record.startedAt.replace(/[:.]/g, '').replace(/-/g, '').slice(0, 18); // to the millisecond: two runs of one command in the same second must not overwrite each other's receipt
+  const file = path.join(dir, stamp + '-' + record.repo + '-' + slug + '.json');
+  L.atomicWriteJson(file, record);
+  return path.relative(L.ROOT, file);
+}
+
+// ---- run ----------------------------------------------------------------
+async function runCommand(name, extraArgs) {
+  const mf = loadManifest(process.cwd());
+  const entry = entryOf(mf, name);
+  const cwd = entry.cwd ? path.join(mf.repoDir, entry.cwd) : mf.repoDir;
+  const command = entry.run + (extraArgs.length ? ' ' + extraArgs.join(' ') : '');
+  const startedAt = new Date().toISOString();
+
+  // --- unprotected by declaration -----------------------------------------
+  // Not every command's answer depends on the tree holding still. Serialising
+  // those would make the workspace slower for no evidence at all, which is its
+  // own way of getting the trade-off wrong.
+  if (entry.stableTree !== true) {
+    const code = await execute(command, cwd, {});
+    if (asJson) {
+      console.log(JSON.stringify({
+        result: code === 0 ? 'PASSED' : 'FAILED', testsRun: true, certified: false,
+        protection: 'none', why: entry.why, command, exitCode: code,
+      }, null, 2));
+    }
+    return code;
+  }
+
+  const claims = claimsFor(mf, entry);
+  const reason = 'guarded: ' + name;
+
+  // --- the deliberate escape hatch ----------------------------------------
+  if (process.env.AI_GUARDED === 'off') {
+    console.error('\n' + '='.repeat(72));
+    console.error('NON-CERTIFYING / UNSAFE CONCURRENT RUN');
+    console.error('AI_GUARDED=off: stable-tree ownership was NOT acquired.');
+    console.error('Another session may write these paths while this runs. Whatever this');
+    console.error('prints is not certification evidence and no record will be written.');
+    console.error('='.repeat(72) + '\n');
+    const code = await execute(command, cwd, {});
+    if (asJson) {
+      console.log(JSON.stringify({
+        result: code === 0 ? 'PASSED' : 'FAILED', testsRun: true, certified: false,
+        protection: 'NONE (AI_GUARDED=off)', command, exitCode: code,
+      }, null, 2));
+    }
+    return code;
+  }
+
+  // --- ownership ----------------------------------------------------------
+  const callerSession = process.env.AI_SESSION_ID || null;
+  const workOrder = process.env.AI_WORK_ORDER || entry.workOrder || null;
+  const covered = alreadyCovered(callerSession, claims);
+  const needed = claims.filter((c) => !covered.has(c));
+
+  let sessionId = callerSession;
+  let ephemeral = false;
+  let acquiredLockIds = [];
+  let claimResult = needed.length ? null : { result: 'ALREADY_OWNED', reused: true };
+
+  if (needed.length) {
+    const res = acquire(sessionId, workOrder, needed, reason);
+    const r = res.json || {};
+    if (res.status !== 0) {
+      const map = { 10: 'WAITING_ON_CONCURRENT_WORK', 11: 'BLOCKED_STALE_UNVERIFIED', 12: 'COORDINATION_UNAVAILABLE', 2: 'INVALID', 3: 'COORDINATION_UNAVAILABLE' };
+      const result = map[res.status] || 'COORDINATION_UNAVAILABLE';
+      if (asJson) {
+        console.log(JSON.stringify({
+          result, testsRun: false, certified: false, command, why: entry.why,
+          blockingClaims: (r.blocked || []).flatMap((b) => (b.conflicts || []).map((c) => ({
+            claim: b.claim, sessionId: c.sessionId || null, workOrder: c.workOrder || null,
+            overlap: c.overlap || null, liveness: c.live || null, heartbeatAgeMin: c.heartbeatAgeMin ?? null,
+          }))),
+        }, null, 2));
+      } else if (res.status === 10 || res.status === 11) printBlocked(name, res);
+      else console.error('guarded: coordination unavailable -- ' + (r.error || res.stderr || 'exit ' + res.status));
+      return CODES[result];
+    }
+    sessionId = r.sessionId;
+    ephemeral = !callerSession;
+    acquiredLockIds = (r.locks || []).filter((l) => l.state === 'ACQUIRED').map((l) => l.lockId);
+    claimResult = { result: r.result, lockIds: (r.locks || []).map((l) => l.lockId), reused: acquiredLockIds.length === 0 };
+  }
+
+  // --- baseline, run, verify ----------------------------------------------
+  const before = baselineFor(claims, entry.includeIgnored);
+  let timer = setInterval(() => heartbeat(sessionId, ['--status', 'TESTING']), HEARTBEAT_MS);
+  let interrupted = null;
+  let code = null;
+  let child = null;
+
+  const onSignal = (sig) => { interrupted = sig; if (child) { try { child.kill(sig); } catch { /* already gone */ } } };
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
+
+  try {
+    code = await execute(command, cwd, {
+      AI_SESSION_ID: sessionId,
+      AI_WORK_ORDER: workOrder || '',
+      AI_GUARDED_ACTIVE: '1',
+    }, (c) => { child = c; });
+  } finally {
+    clearInterval(timer);
+    process.removeListener('SIGINT', onSignal);
+    process.removeListener('SIGTERM', onSignal);
+  }
+
+  // --- interrupted --------------------------------------------------------
+  if (interrupted) {
+    const safe = entry.nonMutating !== false;
+    if (safe) {
+      release(sessionId, acquiredLockIds);
+      if (ephemeral) heartbeat(sessionId, ['--status', 'COMPLETE']);
+    } else {
+      heartbeat(sessionId, ['--status', 'BLOCKED', '--notes',
+        'interrupted (' + interrupted + ') during a mutating protected run of ' + name +
+        '; ownership KEPT because restoration state is unverified. Inspect the tree, then release by hand.']);
+    }
+    const payload = {
+      result: 'INTERRUPTED', testsRun: false, certified: false, command, signal: interrupted,
+      ownershipReleased: safe, sessionId,
+    };
+    if (asJson) console.log(JSON.stringify(payload, null, 2));
+    else {
+      console.error('\nINTERRUPTED (' + interrupted + '). No certification result was produced.');
+      console.error(safe
+        ? '  The runner is declared non-mutating and its ownership has been released.'
+        : '  Ownership was KEPT: this runner mutates, and its restoration state is unverified.\n' +
+          '  Inspect the tree, then release with: .ai/bin/heartbeat ' + sessionId + ' --status COMPLETE --release');
+    }
+    return CODES.INTERRUPTED;
+  }
+
+  // --- did the tree hold still? -------------------------------------------
+  const moved = compareBaseline(before);
+
+  const record = {
+    command: name, run: command, repo: mf.repo, startedAt, finishedAt: new Date().toISOString(),
+    sessionId, workOrder: workOrder || null, ephemeralSession: ephemeral,
+    role: process.env.AI_ROLE || null,
+    protection: { mode: 'TEST', stableTree: true, claims, claimResult, reusedCallerClaim: [...covered.keys()].length },
+    exclusiveResources: claims.flatMap((c) => c.exclusive),
+    baseline: before.map((b) => ({ repo: b.repo, head: b.head, digest: b.digest, files: b.files, pathspecs: b.pathspecs, includedIgnored: b.ignored })),
+    stableTreeHeld: moved.length === 0,
+    movedDuringRun: moved,
+    exitCode: code,
+    result: moved.length ? 'COORDINATION_INVARIANT_VIOLATION' : (code === 0 ? 'PASSED' : 'FAILED'),
+    testsRun: true,
+    certified: moved.length === 0 && code === 0,
+  };
+
+  // Evidence is captured BEFORE ownership goes back. Releasing first would open
+  // the window this whole command exists to close.
+  // A run that EXECUTED always leaves a record -- green, red, or invariant
+  // violation. A run that was BLOCKED leaves none, because it produced no
+  // evidence and a record of one would be a record of nothing.
+  const provenanceFile = writeProvenance(record);
+  record.provenance = provenanceFile;
+
+  release(sessionId, acquiredLockIds);
+  if (ephemeral) heartbeat(sessionId, ['--status', 'COMPLETE']);
+
+  if (asJson) console.log(JSON.stringify(record, null, 2));
+
+  if (moved.length) {
+    console.error('\n' + '='.repeat(72));
+    console.error('COORDINATION INVARIANT VIOLATION -- NOT CERTIFIED');
+    console.error('');
+    console.error('This run held a stable-tree TEST claim, and the protected scope changed');
+    console.error('underneath it anyway. That should not be possible for a session that went');
+    console.error('through .ai/bin/claim, so the result is withheld rather than reported:');
+    for (const m of moved) console.error('  ' + m.repo + ': ' + m.what + (m.from ? ' ' + m.from.slice(0, 8) + ' -> ' + String(m.to).slice(0, 8) : ''));
+    console.error('');
+    console.error('The command itself exited ' + code + '. That answer is not trustworthy.');
+    console.error('Provenance: ' + provenanceFile);
+    console.error('='.repeat(72) + '\n');
+    return CODES.COORDINATION_INVARIANT_VIOLATION;
+  }
+
+  if (!asJson) {
+    console.error('\nguarded: ' + name + ' ' + (code === 0 ? 'PASSED' : 'FAILED (exit ' + code + ')') +
+      ' under stable-tree ownership of ' + claims.map((c) => c.repo + ':' + c.paths.join(',')).join(' + '));
+    console.error('         provenance: ' + provenanceFile);
+  }
+  return code;
+}
+
+function execute(command, cwd, env, onChild) {
+  return new Promise((resolve) => {
+    const c = spawn(command, { shell: true, cwd, stdio: 'inherit', env: { ...process.env, ...env } });
+    if (onChild) onChild(c);
+    c.on('close', (code, signal) => resolve(signal ? 128 : (code === null ? 1 : code)));
+    c.on('error', () => resolve(1));
+  });
+}
+
+// ---- list / scope -------------------------------------------------------
+function listCommands() {
+  const mf = loadManifest(process.cwd());
+  const rows = Object.entries(mf.manifest.commands).map(([name, e]) => ({
+    command: name, repo: mf.repo, stableTree: e.stableTree === true,
+    scope: e.stableTree === true ? claimsFor(mf, e).map((c) => c.repo + ':' + c.paths.join(',')) : [],
+    exclusive: e.stableTree === true ? claimsFor(mf, e).flatMap((c) => c.exclusive) : [],
+    nonMutating: e.nonMutating !== false, why: e.why,
+  }));
+  if (asJson) { console.log(JSON.stringify({ manifest: path.relative(L.ROOT, mf.file), commands: rows }, null, 2)); return 0; }
+  console.log('PROTECTED COMMANDS  ' + path.relative(L.ROOT, mf.file) + '\n');
+  for (const r of rows) {
+    console.log('  ' + (r.stableTree ? '[stable-tree]' : '[concurrent] ') + '  ' + r.command);
+    if (r.scope.length) console.log('      scope     ' + r.scope.join('\n                '));
+    if (r.exclusive.length) console.log('      exclusive ' + r.exclusive.join(', '));
+    console.log('      why       ' + r.why);
+    console.log('');
+  }
+  return 0;
+}
+
+function showScope(name) {
+  const mf = loadManifest(process.cwd());
+  const entry = entryOf(mf, name);
+  const claims = entry.stableTree === true ? claimsFor(mf, entry) : [];
+  const out = {
+    command: name, repo: mf.repo, run: entry.run, stableTree: entry.stableTree === true,
+    why: entry.why, nonMutating: entry.nonMutating !== false, claims,
+    baseline: claims.length ? baselineFor(claims, entry.includeIgnored).map((b) => ({ repo: b.repo, head: b.head, files: b.files, pathspecs: b.pathspecs, includedIgnored: b.ignored })) : [],
+  };
+  console.log(JSON.stringify(out, null, 2));
+  return 0;
+}
+
+// ---- entry --------------------------------------------------------------
+(async () => {
+  if (has('help') || !argv.length) {
+    const lines = fs.readFileSync(__filename, 'utf8').split('\n').slice(2);
+    const help = [];
+    for (const l of lines) { if (!l.startsWith('//')) break; help.push(l.replace(/^\/\/ ?/, '')); }
+    console.log(help.join('\n'));
+    process.exit(argv.length ? 0 : 2);
+  }
+  const [cmd, name] = argv;
+  const dashdash = argv.indexOf('--');
+  const extra = dashdash === -1 ? [] : argv.slice(dashdash + 1);
+  switch (cmd) {
+    case 'run':
+      if (!name) fail('INVALID', 'usage: guarded run <command-name>');
+      process.exit(await runCommand(name, extra));
+      break;
+    case 'list': process.exit(listCommands()); break;
+    case 'scope':
+      if (!name) fail('INVALID', 'usage: guarded scope <command-name>');
+      process.exit(showScope(name));
+      break;
+    default: fail('INVALID', 'unknown subcommand "' + cmd + '" (run | list | scope)');
+  }
+})().catch((e) => { fail('COORDINATION_UNAVAILABLE', 'unexpected failure: ' + (e && e.stack || e)); });

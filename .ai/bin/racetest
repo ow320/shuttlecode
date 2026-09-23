@@ -227,7 +227,13 @@ const sabotage = has('sabotage');
 // evidence of anything.
 const legacyOverlap = has('legacy-overlap');
 if (legacyOverlap) process.env.AI_PATH_OVERLAP = 'legacy';
-const control = sabotage || legacyOverlap;
+// Third falsification control: run scenario M's protected suite the way every
+// certification command ran before WO-0020 -- with no stable-tree claim at all.
+// A writer then walks straight into a running suite, which is the defect, and
+// M must go red. A concurrency test that also passes against the unprotected
+// command would be measuring nothing.
+const noGuard = has('no-guard');
+const control = sabotage || legacyOverlap || noGuard;
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-racetest-'));
 const maxContenders = Math.max(...SCENARIOS.map((s) => s.contenders.length));
 
@@ -310,16 +316,114 @@ for (const sc of SCENARIOS) {
   if (!ok) hardFail = true;
 }
 
+// ------------------------------------------------- M. guarded stable-tree
+// A different shape from the barrier races above, and deliberately so. The
+// property is not "exactly one of N simultaneous claims wins" but "a writer
+// arriving while a protected suite is running WAITS, and gets in afterwards" --
+// an interleaving in time, between two real operating-system processes: the
+// suite runs through `.ai/bin/guarded` exactly as `npm run company:check` does,
+// and the writer goes through `.ai/bin/claim` exactly as another agent would.
+const guardRaces = Number(opt('guard-races', 60));
+if (guardRaces > 0) {
+  const gws = path.join(dir, 'guard-ws');
+  const grepo = path.join(gws, 'fixture');
+  fs.mkdirSync(path.join(grepo, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(grepo, 'src', 'a.txt'), 'one\n');
+  fs.writeFileSync(path.join(grepo, '.ai-protected.json'), JSON.stringify({
+    repo: 'fixture',
+    commands: {
+      suite: {
+        // Marks that it started, then stays inside its protected section long
+        // enough for a writer to genuinely try to get in.
+        run: 'node -e "require(\'fs\').writeFileSync(\'../started\',\'1\');setTimeout(()=>{},300)"',
+        stableTree: true, why: 'race fixture',
+      },
+    },
+  }, null, 2));
+  const genv = { GIT_AUTHOR_NAME: 'race', GIT_AUTHOR_EMAIL: 'r@x', GIT_COMMITTER_NAME: 'race', GIT_COMMITTER_EMAIL: 'r@x' };
+  for (const args of [['init', '-q', '-b', 'main'], ['add', '-A'], ['commit', '-qm', 'fixture']]) {
+    require('child_process').execFileSync('git', args, { cwd: grepo, stdio: 'ignore', env: { ...process.env, ...genv } });
+  }
+
+  const gai = path.join(gws, '.ai');
+  const baseEnv = {
+    ...process.env, AI_DIR: gai, AI_WORKSPACE_ROOT: gws, AI_STALE_MINUTES: '20',
+    AI_SESSION_ID: '', AI_WORK_ORDER: '',
+  };
+  const q = (x) => "'" + String(x).replace(/'/g, "'\\''") + "'";
+  const tally = { races: guardRaces, winners: {}, doubleWinners: 0, zeroWinners: 0, partialOwnership: 0, errors: [] };
+  let wroteIn = 0;      // writer got in while the suite was running -- the defect
+  let lockedOut = 0;    // writer could not get in afterwards either -- also wrong
+  let uncertified = 0;
+
+  for (let race = 0; race < guardRaces; race++) {
+    fs.rmSync(gai, { recursive: true, force: true });
+    for (const d of ['sessions', 'locks', 'work-orders', 'runtime', 'certifications']) fs.mkdirSync(path.join(gai, d), { recursive: true });
+    fs.writeFileSync(path.join(gai, 'work-orders', 'WO-9999.json'), JSON.stringify({
+      id: 'WO-9999', title: 'guard race fixture', status: 'ACTIVE',
+      createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+    }));
+    fs.rmSync(path.join(gws, 'started'), { force: true });
+    fs.rmSync(path.join(gws, 'code'), { force: true });
+    fs.rmSync(path.join(gws, 'out.json'), { force: true });
+
+    const env = { ...baseEnv, AI_GUARDED: noGuard ? 'off' : '' };
+    const cmd = [q(process.execPath), q(path.join(__dirname, 'guarded')), 'run', 'suite', '--json'].join(' ') +
+      ' > ' + q(path.join(gws, 'out.json')) + ' 2>/dev/null; echo $? > ' + q(path.join(gws, 'code'));
+    const sh = spawn('/bin/sh', ['-c', cmd], { cwd: grepo, env, stdio: 'ignore' });
+    sh.unref();
+
+    // The suite is demonstrably inside its command body.
+    const deadline = Date.now() + 20000;
+    while (!fs.existsSync(path.join(gws, 'started')) && !fs.existsSync(path.join(gws, 'code')) && Date.now() < deadline) {
+      Atomics.wait(_nap, 0, 0, 1);
+    }
+
+    const writer = (sess) => {
+      const r = require('child_process').spawnSync(process.execPath, [path.join(__dirname, 'claim'),
+        '--session', sess, '--work-order', 'WO-9999',
+        '--claim', 'repo=fixture;mode=WRITE;paths=src/**', '--json'], { encoding: 'utf8', env: baseEnv });
+      return r.status;
+    };
+    const during = writer('s-20260923-2000-' + String(race % 9000 + 1000));
+
+    const d2 = Date.now() + 40000;
+    while (!fs.existsSync(path.join(gws, 'code')) && Date.now() < d2) Atomics.wait(_nap, 0, 0, 1);
+    const code = fs.existsSync(path.join(gws, 'code')) ? Number(fs.readFileSync(path.join(gws, 'code'), 'utf8').trim()) : null;
+    let rec = null;
+    try { rec = JSON.parse(fs.readFileSync(path.join(gws, 'out.json'), 'utf8')); } catch { /* none */ }
+
+    const after = writer('s-20260923-2100-' + String(race % 9000 + 1000));
+
+    if (during === 0) { wroteIn++; tally.doubleWinners++; }
+    if (after !== 0) { lockedOut++; tally.zeroWinners++; }
+    if (code !== 0 || !rec || rec.certified !== true) { uncertified++; tally.partialOwnership++; }
+    const k = during === 0 ? '2' : '1';
+    tally.winners[k] = (tally.winners[k] || 0) + 1;
+  }
+  if (wroteIn) tally.errors.push(wroteIn + ' race(s): a writer acquired WHILE the protected suite was running');
+  if (lockedOut) tally.errors.push(lockedOut + ' race(s): the writer could not acquire even after the suite released');
+  if (uncertified) tally.errors.push(uncertified + ' race(s): the suite did not finish certified');
+  const ok = !tally.errors.length;
+  results.push({
+    key: 'guarded-stable-tree', expect: 'one',
+    name: 'M. A writer arriving during a guarded suite waits, and gets in afterwards',
+    tally, ok,
+  });
+  if (!ok) hardFail = true;
+}
+
 fs.writeFileSync(path.join(dir, 'stop'), '');
 for (const w of workers) w.kill();
 fs.rmSync(dir, { recursive: true, force: true });
 
 if (has('json')) {
-  console.log(JSON.stringify({ sabotage, legacyOverlap, results: results.map((r) => ({ key: r.key, expect: r.expect, ok: r.ok, ...r.tally })) }, null, 2));
+  console.log(JSON.stringify({ sabotage, legacyOverlap, noGuard, results: results.map((r) => ({ key: r.key, expect: r.expect, ok: r.ok, ...r.tally })) }, null, 2));
 } else {
   console.log('MULTI-PROCESS RACE TEST' +
     (sabotage ? '   [SABOTAGE CONTROL: non-atomic acquirer]' : '') +
-    (legacyOverlap ? '   [CONTROL: superseded path-overlap rule]' : ''));
+    (legacyOverlap ? '   [CONTROL: superseded path-overlap rule]' : '') +
+    (noGuard ? '   [CONTROL: protected suites run without a stable-tree claim]' : ''));
   console.log('');
   for (const r of results) {
     const dist = Object.entries(r.tally.winners).sort().map(([k, v]) => k + ' winner(s) x' + v).join(', ');
@@ -334,7 +438,8 @@ if (has('json')) {
   console.log('');
   console.log(total + ' races across ' + results.length + ' scenarios -- ' + (hardFail ? 'FAILURES PRESENT' : 'all behaved'));
   if (control) {
-    const what = sabotage ? 'sabotage control' : 'superseded-rule control';
+    const what = sabotage ? 'sabotage control'
+      : legacyOverlap ? 'superseded-rule control' : 'unguarded-suite control';
     console.log('');
     console.log(hardFail
       ? 'Expected: the ' + what + ' FAILED, so this harness can detect the behaviour it rules out.'

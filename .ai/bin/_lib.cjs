@@ -589,6 +589,46 @@ function releaseClaim(sessionId, lockIds) {
 }
 
 // ---- handoff identity ---------------------------------------------------
+// ---- coverage: does a claim I already hold protect this path? -----------
+// DISTINCT FROM `overlaps`, and deliberately so. `overlaps` answers "could two
+// patterns ever touch the same file?" and is symmetric; it is the conflict
+// question and nothing here changes it. This answers "is every file `req` can
+// match already inside `held`?" -- containment, which is directional and much
+// stricter. A guarded suite uses it for one purpose only: to avoid taking a
+// second, narrower lock when its caller already owns a wide enough one.
+//
+// It is deliberately INCOMPLETE and errs to `false`. Answering `false` for a
+// pair that is in fact covered costs one redundant lock under the same session,
+// which never self-blocks (see the sessionId skip in evaluateClaim). Answering
+// `true` for a pair that is NOT covered would run a suite over paths nobody
+// owns, which is the whole defect this exists to prevent. So only two shapes
+// are recognised, both provable by the literal head:
+//
+//   held has no wildcard   -> a path: it covers itself and its subtree.
+//   held ends in `/**`     -> an open prefix: it covers everything beneath it.
+//
+// Anything else (`src/*.ts`, `a/**/b.js`, a head with an interior `?`) is
+// answered `false` rather than reasoned about.
+function globCovers(held, req) {
+  const h = normGlob(held);
+  const r = normGlob(req);
+  if (h === '**' || h === '') return true;
+  const hi = h.search(/[*?[]/);
+  if (hi === -1) {
+    // exact path: itself, or anything below it
+    return r === h || r.startsWith(h + '/');
+  }
+  if (!h.endsWith('/**') || h.slice(0, -3).search(/[*?[]/) !== -1) return false;
+  const prefix = h.slice(0, -3); // 'company/**' -> 'company'
+  return r === prefix || r.startsWith(prefix + '/');
+}
+
+// Every path in `reqPaths` is inside at least one path of `heldPaths`.
+function claimCovers(heldPaths, reqPaths) {
+  if (!heldPaths || !heldPaths.length || !reqPaths || !reqPaths.length) return false;
+  return reqPaths.every((r) => heldPaths.some((h) => globCovers(h, r)));
+}
+
 // A handoff is a distinct resource, not a share of a directory. Its filename is
 // derived from the work order and the session that produced it, both of which
 // are known long before the work finishes -- so the writer can claim the exact
@@ -667,7 +707,7 @@ module.exports = {
   acquireClaim, releaseClaim, lockIdFor, sameClaim,
   readJsonDir, loadState, ageMinutes, liveness,
   normGlob, literalHead, headsOverlap, overlaps, pathsOverlap, modeConflict, conflictBetween, evaluateClaim, scopeOf,
-  portOf, exclusiveOverlap,
+  portOf, exclusiveOverlap, globCovers, claimCovers,
   HANDOFF_DIR, handoffIdentity, updateWorkOrder,
   discoverRepos, claudePids, git,
 };

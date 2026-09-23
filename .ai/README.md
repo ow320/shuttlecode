@@ -117,9 +117,10 @@ else wanting a different field of it would wait that long.
 | `README.md` | this protocol | yes |
 | `schemas/` | JSON Schemas for the three record types | yes |
 | `templates/` | handoff template, example records | yes |
-| `bin/` | `claim` (the only way to acquire ownership), `status`, `claim-preview`, `claim-check` (deprecated alias), `heartbeat`, `workorder`, `handoff`, `selftest`, `racetest` | yes |
+| `bin/` | `claim` (the only way to acquire ownership), `status`, `claim-preview`, `claim-check` (deprecated alias), `heartbeat`, `workorder`, `handoff`, `guarded`, `selftest`, `racetest` | yes |
 | `work-orders/WO-XXXX.json` | what was asked, decided, and delivered | yes |
 | `handoffs/<WO>-<sid>.md` | what was actually done, for the next session | yes |
+| `certifications/<ts>-<repo>-<cmd>.json` | provenance for one protected run: what it held, and whether the tree held still | **no** — ephemeral |
 | `sessions/<sid>.json` | who is working right now | **no** — ephemeral |
 | `locks/<sid>-<lockId>.json` | what is claimed right now | **no** — ephemeral |
 | `status/` | generated snapshot from `bin/status --write` | **no** — ephemeral |
@@ -474,23 +475,140 @@ child repositories.
 
 ---
 
+## A suite protects its own evidence
+
+A check that compares the repository against itself — *head is X*, *nothing
+under `qa/` changed between A and B*, *the protected set is exactly these
+files* — is only measuring something if the repository holds still while it
+runs. In this workspace it often does not, and the results were not merely
+noisy: **every suite failure across WO-0014, WO-0015 and WO-0016 turned out to
+be a suite losing its evidence to a concurrent write**, and each one cost
+somebody an investigation into a product defect that was never there.
+
+The mechanism was always here — `TEST` with `stableTree`, which makes writers
+wait. What was missing is that commands did not take it for themselves, so the
+protection depended on a person remembering, and forgetting produced a red
+suite rather than a warning.
+
+### The invariant
+
+> A suite may claim repository-consistency evidence only if it held stable-tree
+> ownership of every path that evidence depends on, for the whole run.
+
+If it cannot hold that, **it does not run**. A blocked suite is not a failed
+suite, and nothing downstream may read it as one.
+
+### How
+
+```bash
+.ai/bin/guarded run company:check     # acquire, run, verify, record, release
+.ai/bin/guarded list                  # what is protected here, and what is not
+.ai/bin/guarded scope company:check   # the resolved claim, without running
+```
+
+`guarded` is not a second lock engine. Every acquisition it performs is a real
+`.ai/bin/claim` subprocess and every release is a real one; it adds the
+lifecycle around them:
+
+| step | what happens |
+|---|---|
+| resolve | read `<repo>/.ai-protected.json` — the manifest lives with the commands, because `.ai/` has no business knowing one project's command list |
+| reuse | if the calling session already owns a wide enough `TEST`/`stableTree` claim, use it. No deadlock, no duplicate lock, and it is **not** released afterwards — it is the caller's |
+| acquire | otherwise claim the delta, atomically. Blocked means the suite does not run |
+| baseline | record HEAD and a content digest of the protected paths |
+| run | the command, with `AI_SESSION_ID` in its environment so a nested protected command sees the ownership |
+| heartbeat | every five minutes, well inside the stale window |
+| verify | recompute HEAD and the digest. If anything moved, **withhold certification** however green the suite went |
+| record | `certifications/` gets the provenance: claim, scope, starting and ending head, counts, and whether the tree held |
+| release | in `finally`, and only the locks this run created |
+
+A manifest entry declares its own scope and, just as importantly, *why*. A
+command that does not depend on repository stability stays concurrent and says
+so: serialising it would cost other sessions time and buy no evidence.
+
+### Exit codes
+
+| code | meaning |
+|---|---|
+| `0` | ran; the command succeeded. Certified, when protected |
+| `20` | `WAITING_ON_CONCURRENT_WORK` — did not run; a live claim holds the scope |
+| `21` | `BLOCKED_STALE_UNVERIFIED` — did not run; investigate, never steal |
+| `22` | `COORDINATION_UNAVAILABLE` — did not run; mutex or engine failure |
+| `23` | `INVALID` — did not run; bad manifest or request |
+| `24` | `COORDINATION_INVARIANT_VIOLATION` — ran, but the scope moved. Not certified |
+| `25` | `INTERRUPTED` — no result |
+| anything else | ran; the command failed. A genuine red result — the child's own code, passed through unchanged |
+
+`20`–`25` is the guard's band; every other code is the command speaking.
+
+Machine consumers read `result` from `--json`, not the code: a child process is
+free to exit `20` for its own reasons, and only the JSON says whether tests ran.
+
+### Interrupt, mutation, exclusive resources
+
+On Ctrl-C a **non-mutating** runner releases its claim; a runner declared
+`nonMutating: false` **keeps** it and marks the session `BLOCKED` with the
+reason, because a half-finished mutating run whose restoration nobody verified
+is exactly the state a second writer must not walk into.
+
+Mutation suites need reading carefully rather than filing under "QA, therefore
+read-only". Measured for Forged's: `company/tests/mutation-harness.mjs` copies
+the module under test into `os.tmpdir()` and mutates the copy, so it needs
+`TEST`/`stableTree` over the *source* — a differential against a moving
+original measures nothing — and does **not** need `WRITE` on any tracked path.
+A harness that mutated tracked files in place would need both, plus explicit
+restoration validation before release.
+
+Stable-tree ownership never replaces an exclusive resource. Two suites can
+each hold a consistent tree and still collide on `firestore-emulator:8080`, so
+a suite that needs the emulator declares both.
+
+### What it is not
+
+A successful claim says no coordinating session will write these paths while
+you read them. It says **nothing** about whether your role was allowed to run
+this at all. Authorization first, coordination second, execution third — never
+coordination as a substitute for the first. `guarded` reads no authority
+record and branches on no role; the role reaches the provenance record as a
+label and nothing else.
+
+Two honest limits. The protection binds sessions that go through
+`.ai/bin/claim`; a process that writes without claiming is not stopped by it —
+it is *detected*, by the invariant check, which then refuses to certify. And
+`AI_GUARDED=off` runs the command with no claim at all, under a banner, writing
+no record: it is a falsification affordance of the same kind as
+`AI_PATH_OVERLAP=legacy`, so that a test claiming writers now wait can be shown
+failing against the behaviour it replaced. Nothing else may set either.
+
+---
+
 ## Verification
 
 ```bash
-.ai/bin/selftest              # everything: 32 cases + 240 multi-process races
-.ai/bin/selftest --no-race    # decision logic only, ~1s
-.ai/bin/racetest --races 1000 # scale the headline race
-.ai/bin/racetest --sabotage   # falsification control (see below)
+.ai/bin/selftest                   # everything: 63 cases + the race scenarios
+.ai/bin/selftest --no-race         # decision logic only, ~30s
+.ai/bin/racetest --races 1000      # scale the headline race
+.ai/bin/racetest --sabotage        # falsification: non-atomic acquirer
+.ai/bin/racetest --legacy-overlap  # falsification: superseded path-overlap rule
+.ai/bin/racetest --no-guard        # falsification: suites with no stable-tree claim
 ```
 
-Three suites:
+Four suites:
 
 1. **Conflict engine** — 14 cases over the decision logic.
-2. **Claim transactions** — 18 cases over atomicity, idempotency, malformed
-   input, mutex contention and recovery, crash remnants, and the advisory/
-   acquisition boundary.
-3. **Multi-process races** — real concurrent OS processes competing for the same
-   claim through a tight barrier, across 8 scenarios.
+2. **Claim transactions** — 33 cases over atomicity, idempotency, malformed
+   input, mutex contention and recovery, crash remnants, handoff granularity,
+   and the advisory/acquisition boundary.
+3. **Guarded suites** — 16 cases driving the real `.ai/bin/guarded` against a
+   throwaway workspace with its own git repository and manifest: free tree,
+   overlapping writer, unrelated writer, genuine failure, interrupt (both
+   mutation shapes), nested sufficient and insufficient claims, compatible
+   readers, exclusive resources, tree movement mid-run, the concurrent
+   declaration, `AI_GUARDED=off`, role-neutrality, provenance, and the exit-code
+   contract.
+4. **Multi-process races** — real concurrent OS processes, across 12 scenarios:
+   eleven through a tight barrier, and one (**M**) an interleaving in time
+   between a running protected suite and a writer trying to get in.
 
 Everything runs against throwaway fixtures in a temp directory, never touches
 live coordination state, and never modifies an application repository. The real
@@ -499,11 +617,16 @@ genuine.
 
 **The suites can fail.** The conflict engine suite contains cases expected to
 allow *and* cases expected to block, so an engine stuck in either direction
-fails. And `racetest --sabotage` swaps in a deliberately non-atomic acquirer —
-the exact read-decide-write sequence this system exists to replace — and asserts
-that the harness *reports double winners*. If the sabotage run ever passes, the
-harness has stopped proving anything and must be fixed before its green results
-mean anything.
+fails. And there are three falsification controls, each of which must go **red**:
+
+| control | swaps in | must break |
+|---|---|---|
+| `--sabotage` | a deliberately non-atomic acquirer — the read-decide-write sequence this system replaced | double winners appear |
+| `--legacy-overlap` | the real acquirer, run through the path-overlap rule WO-0016 replaced | scenario L: two unrelated handoffs serialise |
+| `--no-guard` | protected suites run with no stable-tree claim, as every certification command did before WO-0020 | scenario M: a writer walks into a running suite |
+
+If a control ever passes, the harness has stopped proving anything and must be
+fixed before its green results mean anything.
 
 ---
 
