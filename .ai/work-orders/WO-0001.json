@@ -4,17 +4,35 @@
   "description": "Establish the shared coordination layer at /Users/oscar/Training App/.ai so that future Claude/AI sessions automatically detect each other, claim work, avoid collisions, wait when necessary and hand off safely. Workspace-level only: the scaffold must not modify any child repository. Scope is limited to concurrency coordination; repository organisation, merges, deploys and product work are out of scope and become later work orders.",
   "owner": "s-20260923-0019-175d",
   "requestedBy": "owner",
-  "repos": ["."],
-  "scope": [".:.ai/**", ".:CLAUDE.md", ".:.gitignore"],
-  "status": "ACTIVE",
+  "repos": [
+    "."
+  ],
+  "scope": [
+    ".:.ai/**",
+    ".:CLAUDE.md",
+    ".:.gitignore"
+  ],
+  "status": "COMPLETE",
   "dependencies": [],
   "blockers": [],
   "createdAt": "2026-09-23T00:21:11Z",
-  "updatedAt": "2026-09-23T00:21:11Z",
+  "updatedAt": "2026-09-23T00:29:51Z",
   "results": {
-    "commits": [],
-    "tests": [],
-    "handoffs": [],
-    "notes": "Verification cases A-E are executed by .ai/bin/selftest against throwaway fixtures; no application repo is touched."
+    "commits": [
+      ".@6993af0 \u2014 Add the .ai workspace coordination layer",
+      ".@59d09cf \u2014 Record WO-0001 results and close the bootstrap session"
+    ],
+    "tests": [
+      ".ai/bin/selftest \u2014 PASS 14/14 (conflict engine cases A\u2013J, exit 0)",
+      "CLAUDE.md inheritance into a child git repo \u2014 PASS (tools denied, answer came from inherited context)",
+      "Negative control outside the workspace \u2014 PASS (NO_TOKEN_IN_CONTEXT)",
+      "Child CLAUDE.md does not suppress the parent \u2014 PASS (both loaded)",
+      "Real-workspace inheritance from technic-ppf-studio \u2014 PASS (repo left clean)",
+      ".ai/bin/status against live state \u2014 PASS (found the forged/forged-coach worktree link, 7 unregistered processes, 3 unregistered dirty repos)"
+    ],
+    "handoffs": [
+      ".ai/handoffs/WO-0001-s-20260923-0019-175d.md"
+    ],
+    "notes": "Workspace root only; no child repository was modified. Verification corrected the design once: the suite's original expectation that a deploy to a different environment from the same checkout should be allowed was wrong (one working tree, one build output), so the rule was documented and tested as case E2 rather than changed to pass. Known gap: lock acquisition is a plain file write with no atomic compare-and-set, so a genuinely simultaneous claim is possible."
   }
 }
