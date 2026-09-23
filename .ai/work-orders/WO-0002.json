@@ -20,7 +20,7 @@
   "updatedAt": "2026-09-23T00:55:33Z",
   "results": {
     "commits": [
-      ".@<sha1> \u2014 Make claim acquisition atomic"
+      ".@8c2cc79 \u2014 Make claim acquisition atomic"
     ],
     "tests": [
       ".ai/bin/selftest conflict engine \u2014 PASS 14/14 (WO-0001 baseline unchanged)",
