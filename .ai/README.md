@@ -267,14 +267,17 @@ head is taken every pattern is **normalised**:
   **any** `..` at or after the first wildcard or brace segment — a bare `..`
   after `*`, or one hidden inside a brace list like `{b,..}` or `{a/..,b}`,
   climbs by an amount that depends on what matched, so no head can be stated;
-- a segment that mixes brace, bracket, extglob-parenthesis or backslash syntax
-  with a `.` is refused as `INVALID`, because it can *become* `..` once expanded
-  or unescaped — `.{.,x}`, `{.}{.}`, `[.][.]`, `@(.)@(.)`, `.\.`. This is
-  deliberately blunt: it also refuses harmless names such as a Next.js
-  `[...slug]` or `[id].tsx`; claim their directory (`app/blog/**`) instead.
-  `*` and `?` are taken never to match the special `.`/`..` entries, as in git
-  pathspecs, zsh, minimatch and bash with `globskipdots`, so `docs/*.md`,
-  `src/.*` and `a/?/b` are fine;
+- a `..` that is not written out but **assembled** is refused as `INVALID`:
+  braces are expanded (nested, single-item `{x}` included, at most 64
+  alternatives — more is `INVALID`, split the claim), and the pattern is
+  refused if any alternative has a segment that is `..` built partly from a
+  brace (`a/{b,..}`, `.{.,x}`, `{.}{.}`, `{a/.,.}.`), or a segment that could
+  match exactly `..` through a class, extglob or escape (`[.][.]`, `[!x][!x]`,
+  `@(.)@(.)`, `*(.)`, `.\.`). `*` and `?` are taken never to match the special
+  `.`/`..` entries, as in git pathspecs, zsh, minimatch and bash with
+  `globskipdots`. Everyday patterns are unaffected: `**/*.{ts,tsx}`,
+  `package{,-lock}.json`, `.env.{local,staging}`, `*.test.[jt]s`,
+  `app/[id].tsx`, `app/[...slug]/**`, `logo@(2x|3x).png`, `src/.*`;
 - heads are compared **case-insensitively**, and in Unicode NFC, because the
   workspace volume is APFS with default options, which is case- and
   normalisation-insensitive: `Company/lib/x` and `company/lib/x` are one file.
@@ -447,6 +450,11 @@ session from looking stale, but only its owner may change what it says. A
 
 `--json` emits the same information as a machine-readable object, so a
 dispatcher never has to parse prose.
+
+`claim-preview` validates paths exactly as `claim` does — it answers `INVALID`
+(exit `2`) for every pattern `claim` would refuse, and compares the same
+canonical paths. In `--paths a,b` and `--claim 'paths=a,b'`, commas inside a
+brace list do not split: `--paths '*.{json,md},src/**'` is two patterns.
 
 ### If a session crashes
 
@@ -728,7 +736,7 @@ Stated so nobody has to rediscover them:
 ## Verification
 
 ```bash
-.ai/bin/selftest                   # everything: 77 cases + the race scenarios
+.ai/bin/selftest                   # everything: 79 cases + the race scenarios
 .ai/bin/selftest --no-race         # decision logic only, ~30s
 .ai/bin/racetest --races 1000      # scale the headline race
 .ai/bin/racetest --sabotage        # falsification: non-atomic acquirer
@@ -739,14 +747,15 @@ Stated so nobody has to rediscover them:
 Four suites:
 
 1. **Conflict engine** — 14 cases over the decision logic.
-2. **Claim transactions** — 42 cases over atomicity, idempotency, malformed
+2. **Claim transactions** — 44 cases over atomicity, idempotency, malformed
    input, mutex contention and recovery, crash remnants, handoff granularity,
    the advisory/acquisition boundary, rollback on an I/O failure mid-commit
    (rename, write, and the mutex's own owner record), session ownership and its
    limits (ancestry, `--pid 1`, release, ending and status changes, the
    per-session ownership rule), finished sessions,
-   heartbeat atomicity, and path spelling (case, `..`, braces, absolute paths,
-   segments that expand to `..`).
+   heartbeat atomicity, path spelling (case, `..`, braces, absolute paths,
+   segments that expand to `..`, and the everyday patterns that must stay
+   usable), older locks with brace patterns, and preview/claim agreement.
 3. **Guarded suites** — 21 cases driving the real `.ai/bin/guarded` against a
    throwaway workspace with its own git repository and manifest: free tree,
    overlapping writer, unrelated writer, genuine failure, interrupt (both

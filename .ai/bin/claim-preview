@@ -13,7 +13,8 @@
 //   .ai/bin/claim-preview --repo icon-badminton-site --mode DEPLOY --env icon-production
 //   .ai/bin/claim-preview --repo forged --paths "**" --mode TEST --stable-tree
 //
-// Exit 0 WOULD_ALLOW | 10 WOULD_BLOCK | 11 WOULD_BLOCK_STALE_UNVERIFIED | 2 usage.
+// Exit 0 WOULD_ALLOW | 10 WOULD_BLOCK | 11 WOULD_BLOCK_STALE_UNVERIFIED | 2 usage,
+// or a path `claim` would refuse (INVALID; same validation as claim).
 // Exit 0 means "no conflict visible at this instant". It does not mean you own
 // anything. Run .ai/bin/claim before writing.
 
@@ -51,13 +52,25 @@ const request = {
   repo,
   repoPath: known ? known.path : null,
   gitCommonDir: known ? known.gitCommonDir || null : null,
-  paths: String(opt('paths', '**')).split(',').map((s) => s.trim()).filter(Boolean),
+  paths: L.splitPathList(opt('paths', '**')),
   mode,
   stableTree: flag('stable-tree'),
   scope: opt('scope', null),
   env: opt('env', null),
   exclusive: String(opt('exclusive', '')).split(',').map((s) => s.trim()).filter(Boolean),
 };
+
+// The same path validation as `claim`, so a preview never says WOULD_ALLOW for
+// a request `claim` would refuse, and compares the same canonical paths.
+const rp = L.resolveClaimPaths(request.paths, known ? known.path : null, repo);
+if (rp.error) {
+  if (flag('json')) {
+    console.log(JSON.stringify({ result: 'INVALID', advisoryOnly: true, ownershipAcquired: false, locksCreated: [],
+      sessionRegistered: false, error: rp.error, request }, null, 2));
+  } else console.error(SELF + ': INVALID -- ' + rp.error);
+  process.exit(2);
+}
+request.paths = rp.paths;
 
 const state = L.loadState();
 const raw = L.evaluateClaim(request, state);

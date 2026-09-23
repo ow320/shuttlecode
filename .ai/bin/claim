@@ -95,7 +95,7 @@ if (fromJson) {
       switch (k) {
         case 'repo': c.repo = v; break;
         case 'mode': c.mode = v.toUpperCase(); break;
-        case 'paths': c.paths = v.split(',').map((x) => x.trim()).filter(Boolean); break;
+        case 'paths': c.paths = L.splitPathList(v); break;
         case 'env': c.env = v || null; break;
         case 'scope': c.scope = v || null; break;
         case 'stableTree': c.stableTree = v === 'true'; break;
@@ -110,7 +110,7 @@ if (fromJson) {
     claims.push({
       repo: opt('repo'),
       mode: String(opt('mode', '')).toUpperCase(),
-      paths: all('path').length ? all('path') : (opt('paths') ? String(opt('paths')).split(',').map((s) => s.trim()) : ['**']),
+      paths: all('path').length ? all('path') : (opt('paths') ? L.splitPathList(opt('paths')) : ['**']),
       env: opt('env', null),
       scope: opt('scope', null),
       stableTree: has('stable-tree'),

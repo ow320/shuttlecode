@@ -122,21 +122,12 @@ function normalizePattern(g) {
   let wild = false;
   for (const seg of s.split('/')) {
     if (seg === '' || seg === '.') continue;
-    // A segment with brace, bracket, extglob-parenthesis or backslash syntax
-    // AND a '.' can come out as '..' once expanded or unescaped -- `.{.,x}`,
-    // `{.}{.}`, `[.][.]`, `@(.)@(.)`, `.\.` -- and no literal head survives a
-    // '..' of unknown position. Deliberately blunt: it refuses some harmless
-    // names too (a Next.js `[...slug]` or `[id].tsx`); claim their directory
-    // with `/**` instead. `*` and `?` are taken never to match the `.`/`..`
-    // entries, as in git pathspecs, zsh, minimatch and bash with globskipdots.
-    if (/[{}[\]()\\]/.test(seg) && seg.includes('.')) {
-      return { path: null, error: 'segment "' + seg + '" of "' + s + '" mixes brace/bracket/extglob/backslash syntax with "." and could expand to ".."; claim its directory instead' };
-    }
     if (WILDCARD.test(seg)) wild = true;
-    if (wild && seg.includes('..')) {
-      // From the first wildcard on, a '..' anywhere -- a bare segment, or
-      // inside a brace list like `{b,..}` -- climbs by an amount that depends
-      // on what matched, so no literal head can be stated for it.
+    if (wild && seg === '..') {
+      // From the first wildcard on, a written-out '..' climbs by an amount that
+      // depends on what matched, so no literal head can be stated for it. (A
+      // '..' hidden inside a brace, class or escape is hiddenDotDot's job; a
+      // '..' inside a name, like `[...slug]`, is just part of the name.)
       return { path: null, error: '".." at or after a wildcard/brace segment in "' + s + '" cannot be resolved to a literal head' };
     }
     if (seg === '..') {
@@ -146,7 +137,184 @@ function normalizePattern(g) {
     }
     out.push(seg);
   }
+  const hidden = hiddenDotDot(s);
+  if (hidden) return { path: null, error: hidden };
   return { path: out.join('/'), error: null };
+}
+
+// ---- '..' that only appears after expansion ------------------------------
+// A '..' written out is resolved above (or refused, after a wildcard). One that
+// is ASSEMBLED -- by brace expansion (`.{.,x}`, `{.}{.}`, `a/{b,..}`, `{a/.,.}.`),
+// a character class (`[.][.]`), an extglob (`@(.)@(.)`) or an escape (`.\\.`) --
+// cannot be seen in the raw text, and climbs out from under the head. So:
+//
+//   1. expand braces, nested, single-item braces included (bash leaves `{x}`
+//      literal; treating it as an alternative can only find MORE '..'), with
+//      at most BRACE_CAP alternatives -- more is refused rather than guessed;
+//   2. in every alternative, a segment that is exactly '..' and got any of its
+//      characters from inside a brace is refused;
+//   3. any other segment is refused if, as a glob, it could match exactly
+//      '..': every literal character is a '.', and classes, extglobs and
+//      escapes can supply dots to make exactly two.
+//
+// `*` and `?` are taken never to match the `.`/`..` directory entries, as in
+// git pathspecs, zsh, minimatch and bash with globskipdots -- so `*.md`, `**`,
+// `src/.*` stay usable. Ordinary brace lists (`*.{ts,tsx}`, `package{,-lock}.json`),
+// classes (`*.[jt]s`, `[id].tsx`, `[...slug]`) and extglobs (`logo@(2x|3x).png`)
+// never produce a segment that is exactly '..', and are accepted.
+const BRACE_CAP = 64;
+
+function braceClose(str, i) {
+  let d = 0;
+  for (let j = i; j < str.length; j++) {
+    const c = str[j];
+    if (c === '\\') { j++; continue; }
+    if (c === '{') d++;
+    else if (c === '}' && --d === 0) return j;
+  }
+  return -1;
+}
+function braceParts(str, a, b) {
+  const parts = [];
+  let d = 0;
+  let start = a;
+  for (let j = a; j < b; j++) {
+    const c = str[j];
+    if (c === '\\') { j++; continue; }
+    if (c === '{') d++;
+    else if (c === '}') d--;
+    else if (c === ',' && d === 0) { parts.push([start, j]); start = j + 1; }
+  }
+  parts.push([start, b]);
+  return parts;
+}
+/** [{ str, mask }] -- mask[i] is true where str[i] came from inside a brace. Throws past BRACE_CAP. */
+function expandBraces(str, a = 0, b = str.length, inBrace = false) {
+  let out = [{ str: '', mask: [] }];
+  const push = (text) => { for (const o of out) { o.str += text; for (let k = 0; k < text.length; k++) o.mask.push(inBrace); } };
+  for (let j = a; j < b;) {
+    const c = str[j];
+    if (c === '\\' && j + 1 < b) { push(str.slice(j, j + 2)); j += 2; continue; }
+    if (c === '{') {
+      const k = braceClose(str, j);
+      if (k !== -1 && k < b) {
+        const alts = [];
+        for (const [x, y] of braceParts(str, j + 1, k)) {
+          alts.push(...expandBraces(str, x, y, true));
+          if (alts.length > BRACE_CAP) throw new Error('BRACE_CAP');
+        }
+        if (out.length * alts.length > BRACE_CAP) throw new Error('BRACE_CAP');
+        const next = [];
+        for (const o of out) for (const al of alts) next.push({ str: o.str + al.str, mask: o.mask.concat(al.mask) });
+        out = next;
+        j = k + 1;
+        continue;
+      }
+    }
+    push(c);
+    j++;
+  }
+  return out;
+}
+
+/** Could this brace-free glob segment match exactly '..'? */
+function segmentCouldBeDotDot(seg) {
+  let sums = new Set([0]);
+  const add = (counts) => {
+    const next = new Set();
+    for (const x of sums) for (const c of counts) if (x + c <= 3) next.add(x + c);
+    sums = next;
+  };
+  const ANY = [0, 1, 2, 3];
+  for (let i = 0; i < seg.length;) {
+    const c = seg[i];
+    if (c === '\\') {
+      if (seg[i + 1] !== '.') return false; // an escaped non-dot, or a trailing backslash: a literal non-dot
+      add([1]); i += 2; continue;
+    }
+    if (c === '[') {
+      let j = i + 1;
+      if (seg[j] === '!' || seg[j] === '^') j++;
+      if (seg[j] === ']') j++; // a leading ']' is a member
+      const close = seg.indexOf(']', j);
+      if (close === -1) return false; // unterminated: a literal '['
+      const body = seg.slice(i + 1, close);
+      const negated = body[0] === '!' || body[0] === '^';
+      const members = negated ? body.slice(1) : body;
+      let hasDot = members.includes('.');
+      for (let r = 0; r + 2 < members.length; r++) {
+        if (members[r + 1] === '-' && members[r] <= '.' && members[r + 2] >= '.') hasDot = true;
+      }
+      if (negated ? hasDot : !hasDot) return false; // this position cannot be a dot
+      add([1]); i = close + 1; continue;
+    }
+    if ('?*+@!'.includes(c) && seg[i + 1] === '(') {
+      let d = 0;
+      let close = -1;
+      for (let j = i + 1; j < seg.length; j++) {
+        if (seg[j] === '\\') { j++; continue; }
+        if (seg[j] === '(') d++;
+        else if (seg[j] === ')' && --d === 0) { close = j; break; }
+      }
+      if (close === -1) return false; // unterminated: literal characters, the first not a dot
+      const body = seg.slice(i + 2, close);
+      if (c === '!' || /[.\\[]/.test(body)) add(ANY); // negation, or a body that can yield dots
+      else if (c === '?' || c === '*') add([0]);     // can vanish, can never be a dot
+      else return false;                             // @( / +( of non-dots
+      i = close + 1; continue;
+    }
+    if (c === '*' || c === '?') return false; // never the '.'/'..' entries (see above)
+    if (c !== '.') return false;              // a literal non-dot character
+    add([1]); i++;
+  }
+  return sums.has(2);
+}
+
+/** null, or why `pattern` can expand to a path containing a '..' segment. */
+function hiddenDotDot(pattern) {
+  let alts;
+  try { alts = expandBraces(pattern); }
+  catch { return '"' + pattern + '" expands to more than ' + BRACE_CAP + ' alternatives; split it into several claims'; }
+  for (const alt of alts) {
+    let pos = 0;
+    for (const seg of alt.str.split('/')) {
+      const fromBrace = alt.mask.slice(pos, pos + seg.length).some(Boolean);
+      pos += seg.length + 1;
+      if (seg === '..' && !fromBrace) continue; // written out: resolved (or refused) by normalizePattern itself
+      if (seg === '..' || segmentCouldBeDotDot(seg)) {
+        return '"' + pattern + '" can expand to a ".." segment (' + JSON.stringify(alt.str) + ') that climbs out from under its literal head; claim its directory instead';
+      }
+    }
+  }
+  return null;
+}
+
+/** Split a comma-separated path list at TOP-LEVEL commas only: `*.{json,md},src/**` is two patterns, not three. */
+function splitPathList(str) {
+  const s = String(str == null ? '' : str);
+  return braceParts(s, 0, s.length).map(([a, b]) => s.slice(a, b).trim()).filter(Boolean);
+}
+
+/**
+ * Validate and canonicalise the paths of one claim exactly as `claim` does, so
+ * that `claim-preview` refuses what `claim` refuses. Returns { paths } or
+ * { error }. `repoPath` may be null (unknown repo): absolute paths then fail.
+ */
+function resolveClaimPaths(rawPaths, repoPath, repoKey) {
+  const paths = (rawPaths && rawPaths.length ? rawPaths : ['**']).map(String);
+  if (paths.some((x) => !x.trim())) return { error: 'empty path pattern in claim for ' + repoKey };
+  for (let i = 0; i < paths.length; i++) {
+    // An absolute spelling of a file inside this repository is that file.
+    // Anything else absolute is outside it, or a different repository.
+    const rel = repoPath ? repoRelative(paths[i], repoPath) : (String(paths[i]).startsWith('/') ? null : paths[i]);
+    if (rel === null) {
+      return { error: 'path pattern for ' + repoKey + ': "' + paths[i] + '" is absolute and not inside ' + (repoPath || 'a known repository') + '; patterns are relative to the repository' };
+    }
+    paths[i] = rel;
+    const n = normalizePattern(paths[i]);
+    if (n.error) return { error: 'path pattern for ' + repoKey + ': ' + n.error };
+  }
+  return { paths };
 }
 
 /**
@@ -705,19 +873,9 @@ function acquireClaim(request) {
     }
     const known = repos.get(c.repo);
     if (!known) return { result: 'INVALID', exitCode: 2, error: 'unknown repo "' + c.repo + '" under ' + ROOT };
-    const paths = (c.paths && c.paths.length ? c.paths : ['**']).map(String);
-    if (paths.some((x) => !x.trim())) return { result: 'INVALID', exitCode: 2, error: 'empty path pattern in claim for ' + c.repo };
-    for (let i = 0; i < paths.length; i++) {
-      // An absolute spelling of a file inside this repository is that file.
-      // Anything else absolute is outside it, or a different repository.
-      const rel = repoRelative(paths[i], known.path);
-      if (rel === null) {
-        return { result: 'INVALID', exitCode: 2, error: 'path pattern for ' + c.repo + ': "' + paths[i] + '" is absolute and not inside ' + known.path + '; patterns are relative to the repository' };
-      }
-      paths[i] = rel;
-      const n = normalizePattern(paths[i]);
-      if (n.error) return { result: 'INVALID', exitCode: 2, error: 'path pattern for ' + c.repo + ': ' + n.error };
-    }
+    const rp = resolveClaimPaths(c.paths, known.path, c.repo);
+    if (rp.error) return { result: 'INVALID', exitCode: 2, error: rp.error };
+    const paths = rp.paths;
     resolved.push({
       sessionId: request.sessionId, lockId: c.lockId || null, workOrder: request.workOrder || null,
       repo: c.repo, repoPath: known.path, gitCommonDir: known.gitCommonDir || null,
@@ -1073,7 +1231,7 @@ module.exports = {
   OWNERSHIP_RULE, acquireClaim, releaseClaim, lockIdFor, sameClaim, rollback, sessionOwnership, tokenHash,
   processTable, ancestryOf, parseEtime,
   readJsonDir, loadState, ageMinutes, liveness,
-  normGlob, normalizePattern, repoRelative, WILDCARD, literalHead, headsOverlap, overlaps, pathsOverlap, modeConflict, conflictBetween, evaluateClaim, scopeOf,
+  normGlob, normalizePattern, repoRelative, resolveClaimPaths, splitPathList, expandBraces, segmentCouldBeDotDot, hiddenDotDot, BRACE_CAP, WILDCARD, literalHead, headsOverlap, overlaps, pathsOverlap, modeConflict, conflictBetween, evaluateClaim, scopeOf,
   portOf, exclusiveOverlap, globCovers, claimCovers,
   HANDOFF_DIR, handoffIdentity, updateWorkOrder,
   discoverRepos, claudePids, git,

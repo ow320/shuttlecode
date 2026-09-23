@@ -1083,17 +1083,31 @@ const claimCases = [
         'a/{b,..}/company/lib/x', 'zz/{..}/company/lib/y', 'x/{a/../..,b}/company/lib/z', '**/../company/lib/x',
         // '..' assembled by expansion or unescaping rather than written out
         'a/.{.,x}/company/lib/x', 'a/{.,x}./company/lib/x', 'a/{.}{.}/company/lib/x', 'a/{.,.}{.,.}/company/lib/x',
-        'a/[.][.]/company/lib/x', 'a/@(.)@(.)/company/lib/x', 'a/.\\./company/lib/x', 'x/{a/.,.}./company/lib/x'];
+        'a/[.][.]/company/lib/x', 'a/@(.)@(.)/company/lib/x', 'a/.\\./company/lib/x', 'x/{a/.,.}./company/lib/x',
+        // QA round 2/3 (p_m2): more ways to hide a '..'
+        'a/{x/..,y}/company/lib/x', 'a/*/../company/lib/x', 'a/{..}/company/lib/x', 'a/b/{../..,x}/company/lib/x',
+        'a/[!x][!x]/company/lib/x', 'a/*(.)/company/lib/x', 'a/[.].{x,}/company/lib/x',
+        // and more alternatives than anyone should be reasoning about
+        'x/{a,b}{c,d}{e,f}{g,h}{i,j}{k,l}{m,n}'];
       const bad = BAD.map((p) => [p, ask(p)]);
       // An absolute path to something free is acquired, and stored relative.
       const free = ask(repoDir + '/docs/readme.md');
-      // Ordinary wildcards next to a '.' stay usable.
-      const ordinary = ['docs/*.md', 'notes/**', 'a/?/b', 'src/.*'].map((p) => [p, ask(p).result]);
+      // Everyday patterns -- brace lists, classes, extglobs, route folders --
+      // stay usable (QA p_f1reg: every one of these was refused by the blunter
+      // rule this replaced). Claimed in another repository, so the held
+      // company/lib/** does not get in the way of the question.
+      const S3 = 's-20260923-0101-0003';
+      const ORDINARY = ['**/*.{ts,tsx}', 'src/**/*.{js,mjs,cjs}', '*.{json,md}', 'apps/web/app/(marketing)/page.tsx',
+        'apps/web/app/(marketing)/**', 'apps/web/app/[id]/page.tsx', 'apps/web/app/[id].tsx', 'apps/web/app/[...slug]/**',
+        'docs/{a,b}/**', 'docs/{a,b}.md', 'functions/src/**/*.test.[jt]s', 'public/logo@(2x|3x).png', 'notes/file(1).txt',
+        '.github/**', '.env.{local,staging}', '*.test.ts', 'src/?.ts', 'package{,-lock}.json', '{apps,packages}/**',
+        '.ai-protected.json', 'x/.{a,b}rc', 'docs/*.md', 'a/?/b', 'src/.*'];
+      const ordinary = ORDINARY.map((p) => [p, L.acquireClaim(req(S3, [{ repo: 'agency-site', mode: 'WRITE', paths: [p] }])).result]);
       const stored = free.result === 'ACQUIRED' ? free.locks[0].paths[0] : null;
       const wrong = [
         ...abs.filter(([, r]) => r !== 'BLOCKED').map(([p, r]) => p + '=' + r),
         ...bad.filter(([, r]) => r.result !== 'INVALID' || r.exitCode !== 2).map(([p, r]) => p + '=' + r.result),
-        ...ordinary.filter(([, r]) => r !== 'ACQUIRED').map(([p, r]) => p + '=' + r),
+        ...ordinary.filter(([, r]) => r !== 'ACQUIRED' && r !== 'ALREADY_OWNED').map(([p, r]) => p + '=' + r),
       ];
       return {
         pass: wrong.length === 0 && free.result === 'ACQUIRED' && stored === 'docs/readme.md',
@@ -1210,6 +1224,50 @@ const claimCases = [
         detail: 'tokened record with no ownershipRule, claimed from a grandchild: ' + oldClaim + ', ended from one: ' + oldEnd +
           ' (and it is not upgraded: ownershipRule=' + oldRec.ownershipRule + ') | new session stamped ownershipRule=' +
           newRec.ownershipRule + ': grandchild claim ' + newClaim + ', grandchild COMPLETE --release ' + newBeat,
+      };
+    },
+  },
+  {
+    id: 'CA', name: 'A lock written by older code with a brace pattern is compared by its real head, not as "**"',
+    run(root) {
+      // Written the way 5025e9b..45fc6d2 left it on disk: a pattern those
+      // versions refused to resolve and compared as '**' -- blocking the whole
+      // repository for everyone else.
+      fs.writeFileSync(path.join(root, 'sessions', S1 + '.json'), JSON.stringify({
+        sessionId: S1, agent: 'older claim', role: 'engineer', workOrder: 'WO-9999', status: 'ACTIVE',
+        startedAt: iso(30), heartbeatAt: iso(1), workspaceRoot: L.ROOT, repos: ['forged'], claimedPaths: [],
+      }));
+      fs.writeFileSync(path.join(root, 'locks', S1 + '-forged-0ld0ld00.json'), JSON.stringify({
+        sessionId: S1, lockId: 'forged-0ld0ld00', workOrder: 'WO-9999', repo: 'forged', paths: ['src/**/*.{ts,tsx}'],
+        mode: 'WRITE', stableTree: false, scope: 'worktree', env: null, exclusive: [], createdAt: iso(30), heartbeatAt: iso(1),
+      }));
+      const docs = L.acquireClaim(req(S2, [{ repo: 'forged', mode: 'WRITE', paths: ['docs/readme.md'] }]));
+      const src = L.acquireClaim(req(S2, [{ repo: 'forged', mode: 'WRITE', paths: ['src/a.ts'] }]));
+      return {
+        pass: docs.result === 'ACQUIRED' && src.result === 'BLOCKED',
+        detail: 'stored forged:src/**/*.{ts,tsx}: docs/readme.md -> ' + docs.result + ', src/a.ts -> ' + src.result,
+      };
+    },
+  },
+  {
+    id: 'CB', name: 'claim-preview refuses exactly what claim refuses, and reads brace lists whole',
+    run(root) {
+      const inputs = ['a/.{.,x}/company/lib/x', '../x', '/etc/passwd', path.join(L.ROOT, 'forged') + '/company/lib/x.mjs',
+        '*.{json,md}', 'a/[.][.]/x', 'src/**/*.{js,mjs,cjs}'];
+      const rows = inputs.map((p) => {
+        const pv = preview(root, ['--repo', 'forged', '--paths', p, '--mode', 'WRITE']);
+        const cl = spawn('claim', root, ['--session', S1, '--work-order', 'WO-9999', '--repo', 'forged', '--paths', p, '--mode', 'WRITE', '--json']);
+        let cj = {};
+        try { cj = JSON.parse(cl.stdout); } catch { /* */ }
+        spawn('claim', root, ['--session', S1, '--release-all']);
+        return { p, preview: pv.json.result, claim: cj.result, locks: (cj.locks || []).map((l) => l.paths.join('|')).join(',') };
+      });
+      const agree = rows.every((r) => (r.preview === 'INVALID') === (r.claim === 'INVALID'));
+      const braces = rows.find((r) => r.p === '*.{json,md}');
+      return {
+        pass: agree && rows.filter((r) => r.claim === 'INVALID').length === 4 && braces.locks === '*.{json,md}',
+        detail: rows.map((r) => r.p.replace(L.ROOT, '<ws>') + ': preview ' + r.preview + ' / claim ' + r.claim).join('; ') +
+          ' | "*.{json,md}" via --paths is one pattern: ' + braces.locks,
       };
     },
   },
