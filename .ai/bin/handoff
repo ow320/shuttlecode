@@ -78,7 +78,7 @@ function acquire(id) {
     sessionId: id.sessionId,
     workOrder: id.workOrder,
     agent: process.env.AI_AGENT || 'unidentified agent',
-    ownerToken: opt('owner-token') || process.env.AI_SESSION_TOKEN || null,
+    ownerToken: opt('owner-token') || null, // env AI_SESSION_TOKEN is honoured by the library, for an existing session only
     claims: [claimFor(id)],
   });
   return res;
@@ -162,7 +162,7 @@ switch (cmd) {
     }
 
     let releaseError = null;
-    try { L.releaseClaim(id.sessionId, lockIds); } // only this claim; the session keeps the rest
+    try { L.releaseClaim(id.sessionId, lockIds, { ownerToken: opt('owner-token') || null }); } // only this claim; the session keeps the rest
     catch (e) { releaseError = e.message; }
     if (releaseError) {
       console.error('handoff: WARNING -- the handoff claim was NOT released (' + releaseError + '); release it with: ' +

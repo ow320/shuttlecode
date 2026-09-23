@@ -114,20 +114,49 @@ const WILDCARD = /[*?[{!]|[+@]\(/;
 /** { path, error }: the lexically normalised pattern, or why it has none. */
 function normalizePattern(g) {
   const s = String(g).normalize('NFC');
+  // Absolute: relative to what? `claim` rewrites an absolute spelling of a file
+  // inside the claimed repository to its repo-relative form before this is
+  // reached, and refuses any other. Here it can only be a record on disk.
+  if (s.startsWith('/')) return { path: null, error: '"' + s + '" is an absolute path; patterns are relative to the repository' };
   const out = [];
   let wild = false;
   for (const seg of s.split('/')) {
     if (seg === '' || seg === '.') continue;
+    if (WILDCARD.test(seg)) wild = true;
+    if (wild && seg.includes('..')) {
+      // From the first wildcard on, a '..' anywhere -- a bare segment, or
+      // inside a brace list like `{b,..}` -- climbs by an amount that depends
+      // on what matched, so no literal head can be stated for it.
+      return { path: null, error: '".." at or after a wildcard/brace segment in "' + s + '" cannot be resolved to a literal head' };
+    }
     if (seg === '..') {
-      if (wild) return { path: null, error: '".." after a wildcard segment in "' + s + '" cannot be resolved to a literal head' };
       if (!out.length) return { path: null, error: '"' + s + '" climbs out of the repository with ".."' };
       out.pop();
       continue;
     }
-    if (WILDCARD.test(seg)) wild = true;
     out.push(seg);
   }
   return { path: out.join('/'), error: null };
+}
+
+/**
+ * A claimed pattern relative to its repository. A relative pattern is returned
+ * unchanged. An absolute one that spells a path inside `repoPath` (compared the
+ * way the volume compares: case- and NFC-insensitively, through realpath too)
+ * is rewritten relative to it; any other absolute pattern returns null.
+ */
+function repoRelative(pattern, repoPath) {
+  const p = String(pattern).normalize('NFC');
+  if (!p.startsWith('/')) return pattern;
+  const roots = new Set([path.resolve(repoPath)]);
+  try { roots.add(fs.realpathSync(repoPath)); } catch { /* missing: resolve() only */ }
+  const lp = p.toLowerCase().replace(/\/+/g, '/');
+  for (const r of roots) {
+    const lr = r.normalize('NFC').toLowerCase().replace(/\/+$/, '');
+    if (lp === lr || lp === lr + '/') return '**';
+    if (lp.startsWith(lr + '/')) return p.replace(/\/+/g, '/').slice(lr.length + 1);
+  }
+  return null;
 }
 
 function normGlob(g) {
@@ -414,14 +443,16 @@ function atomicWriteJson(file, obj) {
   const tmp = file + '.tmp-' + process.pid + '-' + Math.random().toString(36).slice(2, 8);
   const fd = fs.openSync(tmp, 'wx');
   try {
-    fs.writeSync(fd, JSON.stringify(obj, null, 2) + '\n');
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-  try {
+    try {
+      fs.writeSync(fd, JSON.stringify(obj, null, 2) + '\n');
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
     fs.renameSync(tmp, file);
   } catch (e) {
+    // Whatever failed -- the write, the fsync, the rename -- the temp file is
+    // ours and nobody else will ever clean it up.
     try { fs.unlinkSync(tmp); } catch { /* best effort: a remnant is invisible to readers anyway */ }
     throw e;
   }
@@ -499,19 +530,24 @@ function acquireMutex(sessionId, timeoutMs = MUTEX_TIMEOUT_MS) {
   for (;;) {
     try {
       fs.mkdirSync(dir); // <-- the atomic primitive. Exactly one contender wins.
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      if (Date.now() < deadline) { sleepSync(1 + Math.floor(Math.random() * 5)); continue; } // jitter, so contenders do not lockstep
+      const r = tryRecoverMutex(dir);
+      if (r.recovered) { recovered = r; continue; }
+      return { held: false, reason: r.reason, owner: r.owner || null };
+    }
+    try {
       atomicWriteJson(path.join(dir, 'owner.json'), {
         sessionId, pid: process.pid, host: os.hostname(), acquiredAt: new Date().toISOString(),
       });
       return { held: true, dir, recovered };
     } catch (e) {
-      if (e.code !== 'EEXIST') throw e;
+      // We won the mkdir but could not say so. A mutex with no owner record is
+      // one nobody may ever clear automatically, so give it straight back.
+      fs.rmSync(dir, { recursive: true, force: true });
+      throw e;
     }
-    if (Date.now() >= deadline) {
-      const r = tryRecoverMutex(dir);
-      if (r.recovered) { recovered = r; continue; }
-      return { held: false, reason: r.reason, owner: r.owner || null };
-    }
-    sleepSync(1 + Math.floor(Math.random() * 5)); // jitter, so contenders do not lockstep
   }
 }
 
@@ -542,25 +578,31 @@ function sameClaim(a, b) {
 // ---- session ownership --------------------------------------------------
 // A session id is a name, not a credential, and a second process that named an
 // existing session used to be treated as that session: its claims were never
-// blocked by the session's own locks, and it overwrote the recorded pid. Now a
-// claim against an EXISTING session must come from its owner. The owner is
-// recognised, in order, by:
+// blocked by the session's own locks, and it overwrote the recorded pid. Now an
+// act under an EXISTING session -- a claim, a release, a heartbeat that ends it
+// -- must come from its owner. The owner is recognised by:
 //
 //   1. the recorded pid is not alive (or was recycled: the live process with
-//      that number started after the pid was recorded) -- nothing to protect,
-//      and a session resumed after a restart keeps working, exactly as before;
-//   2. the caller passed --pid equal to the recorded pid (the dispatcher that
-//      registered it, claiming again);
-//   3. the recorded pid is this process or one of its ancestors (the agent's
-//      own shell, a nested `guarded`, `handoff write`);
-//   4. the caller presents the session's owner token (--owner-token, or env
+//      that number started after the pid was recorded) -- nothing to protect.
+//      A session registered WITHOUT --pid records the short-lived `claim`
+//      process, so it is always in this case and has no protection at all;
+//   2. the recorded pid is this process, or this process's DIRECT parent (a
+//      dispatcher that spawns `claim` itself);
+//   3. the caller presents the session's owner token (--owner-token, or env
 //      AI_SESSION_TOKEN), minted once when the session is created.
+//
+// Sessions recorded before tokens existed (no ownerTokenHash) additionally
+// accept, as before: --pid equal to the recorded pid, and the recorded pid
+// being ANY ancestor of this process. Ancestry is weak evidence -- every
+// subagent and every shell of one Claude CLI process descends from it, so it
+// cannot tell one agent from another -- which is why a session that HAS a token
+// no longer accepts it beyond the direct parent, and never accepts a bare
+// --pid, which any caller can type.
 //
 // Anything else is refused with SESSION_NOT_OWNED (exit 13). This is a guard
 // against accidental reuse -- a copied command, a stale env var -- not a
 // security boundary: the token's hash sits in a world-readable file and any
-// local process could forge a record. Sessions written before this rule have
-// no token; they keep working through rules 1-3.
+// local process could forge a record.
 const SESSION_STATUSES_WAITING = new Set(['WAITING', 'BLOCKED']);
 const PID_RECYCLE_SLACK_MS = 5000;
 const tokenHash = (t) => crypto.createHash('sha256').update(String(t)).digest('hex');
@@ -568,21 +610,23 @@ const tokenHash = (t) => crypto.createHash('sha256').update(String(t)).digest('h
 function newOwnerToken() { return crypto.randomBytes(18).toString('base64url'); }
 
 /**
- * Decide whether `request` may act as `session`. `ctx.table()` lazily returns
- * the process table. Returns { ok, proof, recordedLive } or { ok:false, ... }.
+ * Decide whether `request` ({ pid, ownerToken }) may act as `session`.
+ * `ctx.table()` lazily returns the process table. `opts.allowTerminal` lets a
+ * finished session's owner still release its leftover locks. Returns
+ * { ok, proof, recordedLive } or { ok:false, result, exitCode, error }.
  */
-function sessionOwnership(session, request, ctx) {
+function sessionOwnership(session, request, ctx, opts) {
   if (!session) return { ok: true, proof: 'new-session', recordedLive: false };
-  if (TERMINAL_SESSION_STATUS.has(session.status)) {
+  if (TERMINAL_SESSION_STATUS.has(session.status) && !(opts && opts.allowTerminal)) {
     return {
       ok: false, result: 'SESSION_TERMINAL', exitCode: 14,
       error: 'session ' + session.sessionId + ' is ' + session.status + '; a finished session is not resumed by claiming under it. Start a new session (omit --session, or use a new id).',
     };
   }
-  const recorded = session.pid;
+  const recorded = Number(session.pid) || null;
   if (recorded && recorded === process.pid) return { ok: true, proof: 'self', recordedLive: true };
   let recordedLive = false;
-  if (recorded && processAlive(recorded)) {
+  if (recorded && recorded > 1 && processAlive(recorded)) {
     recordedLive = true;
     const row = ctx.table().get(recorded);
     const recordedAt = Date.parse(session.pidRecordedAt || session.startedAt || '');
@@ -590,17 +634,25 @@ function sessionOwnership(session, request, ctx) {
       const startedMs = Date.now() - row.etimeSec * 1000;
       if (startedMs > recordedAt + PID_RECYCLE_SLACK_MS) recordedLive = false; // pid was recycled
     }
+  } else if (recorded === 1) {
+    recordedLive = true; // launchd: always alive, ancestor of everything -- only the token proves anything
   }
-  const token = request.ownerToken || null;
+  // The environment token counts as proof for an existing session only.
+  const token = request.ownerToken || process.env.AI_SESSION_TOKEN || null;
   const tokenOk = !!(token && session.ownerTokenHash && tokenHash(token) === session.ownerTokenHash);
   if (!recordedLive) return { ok: true, proof: tokenOk ? 'token' : 'recorded-pid-gone', recordedLive };
-  if (request.pid != null && Number(request.pid) === recorded) return { ok: true, proof: 'pid', recordedLive };
-  if (ancestryOf(process.pid, ctx.table()).has(recorded)) return { ok: true, proof: 'ancestry', recordedLive };
   if (tokenOk) return { ok: true, proof: 'token', recordedLive };
+  if (recorded > 1 && recorded === process.ppid) return { ok: true, proof: 'parent', recordedLive };
+  const legacy = !session.ownerTokenHash;
+  if (legacy && recorded > 1) {
+    if (request.pid != null && Number(request.pid) === recorded) return { ok: true, proof: 'pid', recordedLive };
+    if (ancestryOf(process.pid, ctx.table()).has(recorded)) return { ok: true, proof: 'ancestry', recordedLive };
+  }
   return {
     ok: false, result: 'SESSION_NOT_OWNED', exitCode: 13,
     error: 'session ' + session.sessionId + ' belongs to live pid ' + recorded +
-      ', which is neither this process, one of its ancestors, nor the --pid given' +
+      (legacy ? ', which is neither this process, one of its ancestors, nor the --pid given'
+        : ', which is neither this process nor its direct parent') +
       (token ? ', and the owner token presented does not match' : ', and no owner token was presented') +
       '. Use your own session (omit --session to mint one), or pass --owner-token / AI_SESSION_TOKEN if this really is that session.',
   };
@@ -637,8 +689,15 @@ function acquireClaim(request) {
     if (!known) return { result: 'INVALID', exitCode: 2, error: 'unknown repo "' + c.repo + '" under ' + ROOT };
     const paths = (c.paths && c.paths.length ? c.paths : ['**']).map(String);
     if (paths.some((x) => !x.trim())) return { result: 'INVALID', exitCode: 2, error: 'empty path pattern in claim for ' + c.repo };
-    for (const x of paths) {
-      const n = normalizePattern(x);
+    for (let i = 0; i < paths.length; i++) {
+      // An absolute spelling of a file inside this repository is that file.
+      // Anything else absolute is outside it, or a different repository.
+      const rel = repoRelative(paths[i], known.path);
+      if (rel === null) {
+        return { result: 'INVALID', exitCode: 2, error: 'path pattern for ' + c.repo + ': "' + paths[i] + '" is absolute and not inside ' + known.path + '; patterns are relative to the repository' };
+      }
+      paths[i] = rel;
+      const n = normalizePattern(paths[i]);
       if (n.error) return { result: 'INVALID', exitCode: 2, error: 'path pattern for ' + c.repo + ': ' + n.error };
     }
     resolved.push({
@@ -649,8 +708,8 @@ function acquireClaim(request) {
     });
   }
   for (const r of resolved) if (!r.lockId) r.lockId = lockIdFor(r);
-  if (request.ownerToken === undefined || request.ownerToken === null) {
-    request = { ...request, ownerToken: process.env.AI_SESSION_TOKEN || null };
+  if (request.pid != null && (!Number.isInteger(Number(request.pid)) || Number(request.pid) <= 1)) {
+    return { result: 'INVALID', exitCode: 2, error: 'pid must be an integer greater than 1 (pid 1 is an ancestor of every process), got "' + request.pid + '"' };
   }
 
   // The process table is needed only when the session already exists under a
@@ -661,11 +720,15 @@ function acquireClaim(request) {
   const table = () => _table || (_table = processTable());
   try {
     const pre = JSON.parse(fs.readFileSync(sessionFile, 'utf8'));
-    if (pre && pre.pid && pre.pid !== process.pid && Number(request.pid) !== pre.pid && processAlive(pre.pid)) table();
+    if (pre && pre.pid && pre.pid !== process.pid && pre.pid !== process.ppid && processAlive(pre.pid)) table();
   } catch { /* no record yet */ }
 
   // --- critical section ---------------------------------------------------
-  const mutex = acquireMutex(request.sessionId);
+  let mutex;
+  try { mutex = acquireMutex(request.sessionId); }
+  catch (err) {
+    return { result: 'INTERNAL_ERROR', exitCode: 3, error: String((err && err.stack) || err), rolledBack: true, rollbackErrors: [] };
+  }
   if (!mutex.held) {
     return { result: 'MUTEX_BUSY', exitCode: 12, error: mutex.reason, mutexOwner: mutex.owner };
   }
@@ -826,7 +889,12 @@ function rollback(written) {
 // under the mutex: otherwise a heartbeat that had just read a lock could write
 // it back after this removed it, and a released claim would reappear. Throws an
 // Error with code 'MUTEX_BUSY' if the mutex cannot be had.
-function releaseClaim(sessionId, lockIds) {
+//
+// Releasing is an act of the session, so it needs the same ownership as
+// claiming (`who` = { pid, ownerToken }), except that a finished session's
+// owner may still release what it left behind. Throws code
+// 'SESSION_NOT_OWNED' (exitCode 13) otherwise.
+function releaseClaim(sessionId, lockIds, who) {
   const mutex = acquireMutex('release-' + sessionId);
   if (!mutex.held) {
     const e = new Error('coordination mutex unavailable: ' + mutex.reason);
@@ -834,6 +902,16 @@ function releaseClaim(sessionId, lockIds) {
     throw e;
   }
   try {
+    let session = null;
+    try { session = JSON.parse(fs.readFileSync(path.join(AI_DIR, 'sessions', sessionId + '.json'), 'utf8')); } catch { /* no record */ }
+    let _t = null;
+    const own = sessionOwnership(session, who || {}, { table: () => _t || (_t = processTable()) }, { allowTerminal: true });
+    if (!own.ok) {
+      const e = new Error(own.error);
+      e.code = own.result;
+      e.exitCode = own.exitCode;
+      throw e;
+    }
     const dir = path.join(AI_DIR, 'locks');
     const removed = [];
     for (const f of fs.existsSync(dir) ? fs.readdirSync(dir) : []) {
@@ -973,7 +1051,7 @@ module.exports = {
   acquireClaim, releaseClaim, lockIdFor, sameClaim, rollback, sessionOwnership, tokenHash,
   processTable, ancestryOf, parseEtime,
   readJsonDir, loadState, ageMinutes, liveness,
-  normGlob, normalizePattern, WILDCARD, literalHead, headsOverlap, overlaps, pathsOverlap, modeConflict, conflictBetween, evaluateClaim, scopeOf,
+  normGlob, normalizePattern, repoRelative, WILDCARD, literalHead, headsOverlap, overlaps, pathsOverlap, modeConflict, conflictBetween, evaluateClaim, scopeOf,
   portOf, exclusiveOverlap, globCovers, claimCovers,
   HANDOFF_DIR, handoffIdentity, updateWorkOrder,
   discoverRepos, claudePids, git,

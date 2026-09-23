@@ -282,7 +282,13 @@ function callClaim(args) {
 function alreadyCovered(sessionId, claims) {
   if (!sessionId) return new Map();
   const state = L.loadState();
-  const mine = state.locks.filter((k) => k.sessionId === sessionId && k.mode === 'TEST' && k.stableTree);
+  // Only a lock that still binds anyone is coverage. A COMPLETE/ABANDONED
+  // session's leftover lock is inert -- the engine lets writers straight past
+  // it -- so reusing it would certify a run nobody was protecting. Nor is a
+  // lock whose session record is missing.
+  const owner = state.sessionById.get(sessionId);
+  if (!owner || L.TERMINAL_SESSION_STATUS.has(owner.status)) return new Map();
+  const mine = state.locks.filter((k) => k.sessionId === sessionId && !k._parseError && k.mode === 'TEST' && k.stableTree);
   const cover = new Map();
   for (const c of claims) {
     // Paths are not the whole of ownership. A caller holding the tree does not

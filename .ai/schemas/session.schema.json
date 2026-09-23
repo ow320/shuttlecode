@@ -32,7 +32,7 @@
         "integer",
         "null"
       ],
-      "description": "OS pid of the agent process when knowable. Used as ONE input to liveness checks, never as proof of abandonment on its own. A live recorded pid is never replaced by a later claim; a claim naming this session from a process that is not this pid, not a descendant of it, and not holding the owner token is refused (SESSION_NOT_OWNED)."
+      "description": "OS pid of the agent process when knowable. Used as ONE input to liveness checks, never as proof of abandonment on its own. A live recorded pid is never replaced by a later claim. Values <= 1 are refused. See README 'Session ownership' for which callers may act under a session whose recorded pid is alive (SESSION_NOT_OWNED otherwise)."
     },
     "workOrder": {
       "type": [

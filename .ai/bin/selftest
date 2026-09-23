@@ -905,15 +905,32 @@ const claimCases = [
           { repo: 'forged', mode: 'WRITE', paths: ['docs/**'] }]));
       } finally { fs.renameSync = realRename; }
       const after = snapshot(root);
-      const stray = ['locks', 'sessions'].flatMap((d) => fs.readdirSync(path.join(root, d)).filter((f) => f.includes('.tmp')));
+      // (c) the WRITE itself fails (ENOSPC on writeSync), not the rename: the
+      // temp file must not be left behind either.
+      // (d) the very first write -- the mutex's owner record -- fails: the
+      // mutex must be handed back, not stranded ownerless for every later claim.
+      const realWrite = fs.writeSync;
+      const failWrite = (nth) => { let n = 0; fs.writeSync = function () {
+        if (++n === nth) { const e = new Error('ENOSPC: no space left on device, write'); e.code = 'ENOSPC'; throw e; }
+        return realWrite.apply(this, arguments); }; };
+      let c, d;
+      try { failWrite(2); c = L.acquireClaim(req(S2, [{ repo: 'forged', mode: 'WRITE', paths: ['more/**'] }])); }
+      finally { fs.writeSync = realWrite; }
+      try { failWrite(1); d = L.acquireClaim(req(S2, [{ repo: 'forged', mode: 'WRITE', paths: ['more/**'] }])); }
+      finally { fs.writeSync = realWrite; }
+      const stray = ['locks', 'sessions', 'runtime'].flatMap((d) => fs.readdirSync(path.join(root, d)).filter((f) => f.includes('.tmp')));
       const mutexLeft = fs.existsSync(path.join(root, 'runtime', 'claim-mutex'));
       return {
         pass: a && a.result === 'INTERNAL_ERROR' && a.exitCode === 3 && a.rolledBack === true && aLocks === 0 && !aSession &&
-          b && b.result === 'INTERNAL_ERROR' && b.rolledBack === true && before === after && stray.length === 0 && !mutexLeft,
+          b && b.result === 'INTERNAL_ERROR' && b.rolledBack === true && before === after && stray.length === 0 && !mutexLeft &&
+          c && c.result === 'INTERNAL_ERROR' && c.rolledBack === true && d && d.result === 'INTERNAL_ERROR' &&
+          snapshot(root) === before,
         detail: '(a) 2nd lock rename fails -> ' + (a && a.result) + ' rolledBack=' + (a && a.rolledBack) + ', ' + aLocks +
           ' lock(s) and ' + (aSession ? 'a' : 'no') + ' session record left | (b) session rename fails after rewriting a held lock -> ' +
           (b && b.result) + ' rolledBack=' + (b && b.rolledBack) + ', records byte-identical to before: ' + (before === after) +
-          ', ' + stray.length + ' temp remnant(s), mutex released: ' + !mutexLeft,
+          ' | (c) a lock\'s writeSync fails -> ' + (c && c.result) + ' rolledBack=' + (c && c.rolledBack) +
+          ', (d) the mutex owner write fails -> ' + (d && d.result) + '; records unchanged: ' + (snapshot(root) === before) +
+          ' | ' + stray.length + ' temp remnant(s) in total, mutex released: ' + !mutexLeft,
       };
     },
   },
@@ -935,7 +952,8 @@ const claimCases = [
         const WIDE = ['--session', S1, '--work-order', 'WO-9999', '--repo', 'forged-coach', '--path', 'src/**', '--mode', 'WRITE', '--json'];
         const cli = spawnEnv('claim', root, WIDE, { AI_SESSION_TOKEN: '' });
         const wrongTok = spawnEnv('claim', root, [...WIDE, '--owner-token', 'not-the-token'], { AI_SESSION_TOKEN: '' });
-        // Proof of ownership: the token, or the registering pid itself.
+        // Proof of ownership is the token. A bare --pid equal to the recorded
+        // one is NOT, for a session that has a token: anyone can type it.
         const withTok = spawnEnv('claim', root, WIDE, { AI_SESSION_TOKEN: tok || '' });
         const byPid = L.acquireClaim(req(S1, [{ repo: 'forged-coach', mode: 'WRITE', paths: ['docs/**'] }], { pid: P }));
         const rec = JSON.parse(fs.readFileSync(sf, 'utf8'));
@@ -949,11 +967,11 @@ const claimCases = [
         return {
           pass: a.result === 'ACQUIRED' && !!tok && !rec0.includes(tok) &&
             hijack.result === 'SESSION_NOT_OWNED' && hijack.exitCode === 13 && rec1 === rec0 &&
-            cli.status === 13 && wrongTok.status === 13 && withTok.status === 0 && byPid.exitCode === 0 && rec.pid === P &&
+            cli.status === 13 && wrongTok.status === 13 && withTok.status === 0 && byPid.exitCode === 13 && rec.pid === P &&
             kid.status === 0 && hb.status === 0 && ho.status === 0,
           detail: 'S1 held by live pid ' + P + ': another process naming S1 -> ' + hijack.result + ' (exit ' + hijack.exitCode +
             '), record untouched: ' + (rec1 === rec0) + '; CLI without token ' + cli.status + ', wrong token ' + wrongTok.status +
-            ', with token ' + withTok.status + ', as pid ' + P + ' ' + byPid.exitCode + '; recorded pid still ' + rec.pid +
+            ', with token ' + withTok.status + ', bare --pid ' + P + ' ' + byPid.exitCode + '; recorded pid still ' + rec.pid +
             '; token stored only as a hash: ' + !!(tok && !rec0.includes(tok)) + ' | owner\'s descendants: claim ' + kid.status +
             ', heartbeat ' + hb.status + ', handoff write ' + ho.status,
         };
@@ -1029,7 +1047,7 @@ const claimCases = [
       L.acquireClaim(req(S1, [{ repo: 'forged', mode: 'WRITE', paths: ['company/lib/**'] }]));
       const ask = (p) => L.acquireClaim(req(S2, [{ repo: 'forged', mode: 'WRITE', paths: [p] }]));
       const SAME = ['Company/lib/x.mjs', 'docs/../company/lib/x.mjs', 'company//lib/x.mjs', './company/./lib/x.mjs',
-        'COMPANY/LIB/**', 'company/lib/../lib/x.mjs', 'company/{lib,other}/x.mjs', '/company/lib/x.mjs'];
+        'COMPANY/LIB/**', 'company/lib/../lib/x.mjs', 'company/{lib,other}/x.mjs'];
       const same = SAME.map((p) => [p, ask(p).result]);
       const ESCAPE = ['../forged-coach/src/x.ts', 'company/../../x', 'company/*/../x'];
       const escape = ESCAPE.map((p) => [p, ask(p)]);
@@ -1045,10 +1063,106 @@ const claimCases = [
       return {
         pass: bad.length === 0 && routeGroups,
         detail: bad.length ? 'wrong: ' + bad.join(', ')
-          : SAME.length + ' respellings of company/lib/x.mjs (case, //, ./, .., braces, leading /) all BLOCKED; ' +
+          : SAME.length + ' respellings of company/lib/x.mjs (case, //, ./, .., braces) all BLOCKED; ' +
             ESCAPE.length + ' escaping or unresolvable ".." patterns INVALID; ' + FREE.length +
             ' genuinely different paths still ACQUIRED; route groups app/(a) vs app/(b) independent: ' + routeGroups,
       };
+    },
+  },
+  {
+    id: 'AW', name: 'Absolute spellings and ".." inside a brace are the held path or refused, never a way past it',
+    run(root) {
+      const repoDir = path.join(L.ROOT, 'forged');
+      L.acquireClaim(req(S1, [{ repo: 'forged', mode: 'WRITE', paths: ['company/lib/**'] }]));
+      const ask = (p) => L.acquireClaim(req(S2, [{ repo: 'forged', mode: 'WRITE', paths: [p] }]));
+      // An absolute path to the held file, in two case spellings: that file.
+      const abs = [repoDir + '/company/lib/x.mjs', repoDir.toUpperCase() + '/Company/lib/x.mjs'].map((p) => [p, ask(p).result]);
+      // Absolute paths anywhere else, and '..' hidden inside a brace list or
+      // after a wildcard: no head can be stated, so the claim is refused.
+      const BAD = ['/company/lib/x.mjs', path.join(L.ROOT, 'forged-coach') + '/src/x.ts', '/etc/passwd',
+        'a/{b,..}/company/lib/x', 'zz/{..}/company/lib/y', 'x/{a/../..,b}/company/lib/z', '**/../company/lib/x'];
+      const bad = BAD.map((p) => [p, ask(p)]);
+      // An absolute path to something free is acquired, and stored relative.
+      const free = ask(repoDir + '/docs/readme.md');
+      const stored = free.result === 'ACQUIRED' ? free.locks[0].paths[0] : null;
+      const wrong = [
+        ...abs.filter(([, r]) => r !== 'BLOCKED').map(([p, r]) => p + '=' + r),
+        ...bad.filter(([, r]) => r.result !== 'INVALID' || r.exitCode !== 2).map(([p, r]) => p + '=' + r.result),
+      ];
+      return {
+        pass: wrong.length === 0 && free.result === 'ACQUIRED' && stored === 'docs/readme.md',
+        detail: wrong.length ? 'wrong: ' + wrong.join(', ')
+          : abs.length + ' absolute spellings of the held file BLOCKED; ' + BAD.length +
+            ' absolute-elsewhere or brace/wildcard ".." patterns INVALID; an absolute free path ACQUIRED and stored as "' + stored + '"',
+      };
+    },
+  },
+  {
+    id: 'AX', name: 'Ancestry is not ownership for a tokened session; pid 1 is never an owner',
+    run(root) {
+      // S1 is registered to THIS process. A claim run through a shell is this
+      // process's grandchild: under "any ancestor" it passed, and so would any
+      // subagent of one Claude CLI process. It must now bring the token.
+      const q = (x) => "'" + String(x).replace(/'/g, "'\\''") + "'";
+      const env = { ...process.env, AI_DIR: root, AI_WORKSPACE_ROOT: L.ROOT, AI_STALE_MINUTES: '20', AI_SESSION_TOKEN: '' };
+      const viaShell = (sid, p, extra) => require('child_process').spawnSync('/bin/sh', ['-c',
+        [process.execPath, path.join(__dirname, 'claim'), '--session', sid, '--work-order', 'WO-9999', '--repo', 'forged',
+          '--path', p, '--mode', 'WRITE', '--json'].map(q).join(' ') + '; exit $?'],
+      { encoding: 'utf8', env: { ...env, ...(extra || {}) } }).status;
+      const made = JSON.parse(spawnEnv('claim', root, ['--session', S1, '--work-order', 'WO-9999', '--repo', 'forged',
+        '--path', 'a/**', '--mode', 'WRITE', '--pid', String(process.pid), '--json'], { AI_SESSION_TOKEN: '' }).stdout);
+      const grand = viaShell(S1, 'b/**');
+      const grandTok = viaShell(S1, 'c/**', { AI_SESSION_TOKEN: made.ownerToken });
+      const child = spawnEnv('claim', root, ['--session', S1, '--work-order', 'WO-9999', '--repo', 'forged', '--path', 'd/**', '--mode', 'WRITE', '--json'], { AI_SESSION_TOKEN: '' }).status;
+      // A record from before tokens keeps its old, wider rule (backward compatible).
+      L.acquireClaim(req(S2, [{ repo: 'forged', mode: 'WRITE', paths: ['e/**'] }]));
+      const sf = path.join(root, 'sessions', S2 + '.json');
+      const legacy = JSON.parse(fs.readFileSync(sf, 'utf8'));
+      delete legacy.ownerTokenHash; delete legacy.pidRecordedAt;
+      fs.writeFileSync(sf, JSON.stringify(legacy));
+      const grandLegacy = viaShell(S2, 'f/**');
+      // pid 1 is alive forever and everyone's ancestor.
+      const S3 = 's-20260923-0101-0003';
+      const cli1 = spawnEnv('claim', root, ['--session', S3, '--work-order', 'WO-9999', '--repo', 'forged', '--path', 'g/**', '--mode', 'WRITE', '--pid', '1', '--json']).status;
+      const lib1 = L.acquireClaim(req(S3, [{ repo: 'forged', mode: 'WRITE', paths: ['g/**'] }], { pid: 1 }));
+      return {
+        pass: made.result === 'ACQUIRED' && grand === 13 && grandTok === 0 && child === 0 && grandLegacy === 0 &&
+          cli1 === 2 && lib1.result === 'INVALID',
+        detail: 'tokened session owned by this process: grandchild via a shell ' + grand + ', same with the token ' + grandTok +
+          ', direct child ' + child + '; a pre-token record still accepts the grandchild (' + grandLegacy + '); --pid 1 exits ' +
+          cli1 + ' from the CLI and is ' + lib1.result + ' in the library',
+      };
+    },
+  },
+  {
+    id: 'AY', name: 'Releasing, ending and reviving a session are acts of its owner; an inherited token names no new session',
+    run(root) {
+      const holder = require('child_process').spawn(process.execPath, ['-e', 'setTimeout(()=>{},60000)'], { stdio: 'ignore' });
+      try {
+        const a = L.acquireClaim(req(S1, BOOKING, { pid: holder.pid }));
+        const tok = a.ownerToken;
+        const relOther = spawnEnv('claim', root, ['--session', S1, '--release-all', '--json'], { AI_SESSION_TOKEN: '' }).status;
+        const endOther = spawnEnv('heartbeat', root, [S1, '--status', 'COMPLETE', '--release', '--json'], { AI_SESSION_TOKEN: '' }).status;
+        const heldStill = lockFiles(root).length;
+        const plainBeat = spawnEnv('heartbeat', root, [S1, '--json'], { AI_SESSION_TOKEN: '' }).status; // refreshing is not an act of ownership
+        const endOwner = spawnEnv('heartbeat', root, [S1, '--status', 'COMPLETE', '--json'], { AI_SESSION_TOKEN: tok }).status;
+        const revive = spawnEnv('heartbeat', root, [S1, '--status', 'ACTIVE', '--json'], { AI_SESSION_TOKEN: tok }).status;
+        const st = JSON.parse(fs.readFileSync(path.join(root, 'sessions', S1 + '.json'), 'utf8')).status;
+        const relOwner = spawnEnv('claim', root, ['--session', S1, '--release-all', '--json'], { AI_SESSION_TOKEN: tok }).status;
+        // An AI_SESSION_TOKEN inherited from a parent is proof for an existing
+        // session only; a NEW session gets its own.
+        const fresh = JSON.parse(spawnEnv('claim', root, ['--session', S2, '--work-order', 'WO-9999', '--repo', 'agency-site',
+          '--path', 'z/**', '--mode', 'WRITE', '--json'], { AI_SESSION_TOKEN: tok }).stdout);
+        return {
+          pass: !!tok && relOther === 13 && endOther === 13 && heldStill === 1 && plainBeat === 0 && endOwner === 0 &&
+            revive === 14 && st === 'COMPLETE' && relOwner === 0 && lockFiles(root).filter((f) => f.startsWith(S1)).length === 0 &&
+            fresh.result === 'ACQUIRED' && !!fresh.ownerToken && fresh.ownerToken !== tok,
+          detail: 'non-owner: release-all ' + relOther + ', heartbeat COMPLETE --release ' + endOther + ' (' + heldStill +
+            ' lock still held), plain heartbeat ' + plainBeat + ' | owner: COMPLETE ' + endOwner + ', then back to ACTIVE ' + revive +
+            ' (status stays ' + st + '), release-all ' + relOwner + ' | new session under an inherited token got its own: ' +
+            !!(fresh.ownerToken && fresh.ownerToken !== tok),
+        };
+      } finally { holder.kill(); }
     },
   },
   {
@@ -1631,6 +1745,28 @@ const guardCases = [
           sb.waitingOn.resumeWhen === 'owner replies',
         detail: 'reused claim: caller INSPECTING before, ' + sa.status + ' after | widened claim: caller WAITING before, ' +
           sb.status + ' after, waitingOn=' + JSON.stringify(sb.waitingOn),
+      };
+    },
+  },
+  {
+    id: 'BT', name: 'A finished caller\'s leftover lock is not coverage: the suite does not run on it',
+    run() {
+      // The caller held the tree, then declared itself COMPLETE without
+      // releasing. That lock no longer binds anyone -- a writer walks past it --
+      // so a nested suite that reused it would certify an unprotected run.
+      const g = guardWs({ check: { run: MARK, stableTree: true, why: 'fixture', claims: [{ repo: 'fixture', paths: ['src/**'] }] } });
+      const caller = 's-20260923-0101-0fac';
+      otherClaim(g, caller, 'repo=fixture;mode=TEST;stableTree=true;paths=**');
+      require('child_process').spawnSync(process.execPath, [path.join(__dirname, 'heartbeat'), caller, '--status', 'COMPLETE'],
+        { encoding: 'utf8', env: guardEnv(g) });
+      const writer = otherClaim(g, 's-20260923-0101-0fad', 'repo=fixture;mode=WRITE;paths=src/**');
+      const r = guard(g, ['run', 'check', '--json'], { AI_SESSION_ID: caller, AI_WORK_ORDER: 'WO-9002' });
+      const rec = r.json || {};
+      return {
+        g,
+        pass: writer.status === 0 && r.status !== 0 && rec.certified !== true && !ranMarker(g) && certFiles(g).length === 0,
+        detail: 'a writer got past the finished caller\'s lock (' + writer.json.result + '); the nested suite -> ' + rec.result +
+          ' (exit ' + r.status + '), ran=' + ranMarker(g) + ', certified=' + rec.certified,
       };
     },
   },

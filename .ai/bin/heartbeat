@@ -29,6 +29,12 @@
 // Runs inside the coordination mutex and writes through temp + rename; a lock
 // released meanwhile is never written back. Exit 12 if the mutex is busy
 // (nothing was written; retry), 2 on a bad request, 3 on a filesystem failure.
+//
+// --release, and a move to COMPLETE or ABANDONED, need the session's ownership
+// (the calling process or its direct parent is the recorded pid, the owner
+// token via --owner-token / AI_SESSION_TOKEN, or -- for sessions without a
+// token -- any ancestor): exit 13 otherwise. A COMPLETE/ABANDONED session is
+// never moved back to a working status: exit 14.
 
 const fs = require('fs');
 const path = require('path');
@@ -79,8 +85,22 @@ if (!mutex.held) {
   process.exit(12);
 }
 let failure = null;
+let refusal = null;
 try {
   s = JSON.parse(fs.readFileSync(file, 'utf8'));
+  // A finished session stays finished: COMPLETE/ABANDONED is the session's own
+  // final statement, and moving it back would re-arm every lock it left.
+  if (status && L.TERMINAL_SESSION_STATUS.has(s.status) && !L.TERMINAL_SESSION_STATUS.has(status)) {
+    refusal = { code: 14, result: 'SESSION_TERMINAL', error: 'session ' + sid + ' is ' + s.status + '; it cannot be moved back to ' + status + '. Start a new session.' };
+  }
+  // Ending a session or giving its ownership back is an act OF the session:
+  // the same ownership rule as claim (see _lib.cjs sessionOwnership).
+  if (!refusal && (release || (status && L.TERMINAL_SESSION_STATUS.has(status)))) {
+    let t = null;
+    const own = L.sessionOwnership(s, { ownerToken: opt('owner-token') }, { table: () => t || (t = L.processTable()) }, { allowTerminal: true });
+    if (!own.ok) refusal = { code: own.exitCode, result: own.result, error: own.error };
+  }
+  if (refusal) throw Object.assign(new Error(refusal.error), { refusal });
   s.heartbeatAt = now;
   if (status) {
     s.status = status;
@@ -121,9 +141,14 @@ try {
   if (release) s.claimedPaths = [];
   L.atomicWriteJson(file, s);
 } catch (e) {
-  failure = e;
+  if (e && e.refusal) refusal = e.refusal; else failure = e;
 } finally {
   L.releaseMutex(mutex);
+}
+if (refusal) {
+  if (asJson) console.log(JSON.stringify({ result: refusal.result, error: refusal.error }, null, 2));
+  else console.error('heartbeat: ' + refusal.result + ' -- nothing was written. ' + refusal.error);
+  process.exit(refusal.code);
 }
 if (failure) {
   if (asJson) console.log(JSON.stringify({ result: 'INTERNAL_ERROR', error: String(failure && failure.message) }, null, 2));

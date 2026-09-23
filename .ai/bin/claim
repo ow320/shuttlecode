@@ -24,7 +24,10 @@
 // `ownerToken` in --json). A later claim under an EXISTING session whose
 // recorded pid is alive must come from that pid, a descendant of it, or present
 // the token: --owner-token <t>, or env AI_SESSION_TOKEN. Pass --owner-token when
-// creating a session to choose the token yourself.
+// creating a session to choose the token yourself (AI_SESSION_TOKEN inherited
+// from a parent never becomes a new session's token). --release/--release-all
+// need the same ownership. A session registered WITHOUT --pid records this
+// short-lived process and so has no ownership protection at all.
 //
 // Exit codes (stable contract for a future dispatcher):
 //   0   ACQUIRED / ALREADY_OWNED   ownership held; you may write
@@ -136,7 +139,12 @@ if (has('release') || has('release-all')) {
   const ids = has('release-all') ? null : String(opt('release', '')).split(',').map((s) => s.trim()).filter(Boolean);
   if (!has('release-all') && !ids.length) die(2, '--release needs lock ids, or use --release-all');
   let removed;
-  try { removed = L.releaseClaim(sid, ids); } catch (e) {
+  try { removed = L.releaseClaim(sid, ids, { pid: request.pid, ownerToken: request.ownerToken || null }); } catch (e) {
+    if (e && (e.code === 'SESSION_NOT_OWNED' || e.code === 'SESSION_TERMINAL')) {
+      if (asJson) console.log(JSON.stringify({ result: e.code, error: e.message, released: [] }, null, 2));
+      else console.error('claim: ' + e.code + ' -- nothing was released. ' + e.message);
+      process.exit(e.exitCode || 13);
+    }
     if (e && e.code === 'MUTEX_BUSY') {
       if (asJson) console.log(JSON.stringify({ result: 'MUTEX_BUSY', error: e.message }, null, 2));
       else console.error('claim: ' + e.message + ' -- nothing was released; retry shortly');
@@ -160,7 +168,9 @@ if (!request.agent) request.agent = process.env.AI_AGENT || 'unidentified agent'
 // a dispatcher, say. Without it the record stores THIS process's pid, which exits
 // as soon as the claim is written, so liveness checks on it mean nothing.
 if (request.pid != null) {
-  if (!Number.isInteger(request.pid) || request.pid <= 0) die(2, '--pid must be a positive integer, got "' + opt('pid') + '"');
+  // pid 1 (launchd) is alive forever and an ancestor of every process: as an
+  // owner it would make every caller look like its descendant.
+  if (!Number.isInteger(request.pid) || request.pid <= 1) die(2, '--pid must be an integer greater than 1, got "' + opt('pid') + '"');
 }
 
 // ---- acquire ------------------------------------------------------------
