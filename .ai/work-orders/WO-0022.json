@@ -1,0 +1,19 @@
+{
+  "id": "WO-0022",
+  "title": "CTO reconciliation + ICON universal booking editor (Owner master WO 2026-09-23)",
+  "description": "",
+  "owner": null,
+  "requestedBy": "dispatcher",
+  "repos": [],
+  "scope": [],
+  "status": "COMPLETE",
+  "dependencies": [],
+  "blockers": [],
+  "createdAt": "2026-09-23T18:56:12.172Z",
+  "updatedAt": "2026-09-24T22:37:25.179Z",
+  "results": {
+    "handoffs": [
+      ".ai/handoffs/WO-0022-s-20260923-1857-c7a0.md"
+    ]
+  }
+}
