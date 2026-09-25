@@ -1405,6 +1405,27 @@ const claimCases = [
     },
   },
   {
+    // QA-WO67-10. A wildcard aimed inside tool-managed state was BROAD (admitted with a reason) because only its
+    // literal head was judged. Every spelling QA found is FORBIDDEN now, whatever reason is given.
+    id: 'CG', name: 'Overreach is judged on what a pattern can match, not its literal head: wildcards into tool-managed state are refused with any reason',
+    run(root) {
+      const code = (p, reason) => spawn('claim', root, ['--session', S1, '--work-order', 'WO-9999', '--repo', '.', '--mode', 'WRITE',
+        '--path', p, ...(reason ? ['--broad-reason', 'because'] : []), '--json']).status;
+      const aimed = ['.ai/lock?/*', '.ai/[l]ocks/x.json', '{.ai/locks/x.json,foo}', '.ai/*/s-1.json', '.a*/locks/x', '**/*.json', '.ai/*'];
+      const refused = aimed.map((p) => [p, code(p, true)]);
+      const wholeLayer = [['.ai/**', code('.ai/**', true)], ['**', code('**', true)]];
+      L.releaseClaim(S1);
+      const unaffected = [['*.md', code('*.md')], ['CLAUDE.md', code('CLAUDE.md')], ['.ai/README.md', code('.ai/README.md')], ['.ai/handoffs/WO-0001-x.md', code('.ai/handoffs/WO-0001-x.md')]];
+      L.releaseClaim(S1);
+      return {
+        pass: refused.every(([, c]) => c === 2) && wholeLayer.every(([, c]) => c === 0) && unaffected.every(([, c]) => c === 0),
+        detail: 'aimed at tool state, with a reason: ' + refused.map(([p, c]) => p + ' -> ' + c).join(', ') +
+          ' | whole layer with a reason: ' + wholeLayer.map(([p, c]) => p + ' -> ' + c).join(', ') +
+          ' | unaffected: ' + unaffected.map(([p, c]) => p + ' -> ' + c).join(', '),
+      };
+    },
+  },
+  {
     // WO-0067 tests 14, 15, 17, 18. One governance session against a live
     // release-critical claim (ICON) and a live product claim (Coach).
     id: 'CF', name: 'Wait, work elsewhere, resume: nothing contested is taken, unrelated work is not serialised, identity survives',

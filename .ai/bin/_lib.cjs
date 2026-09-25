@@ -432,21 +432,56 @@ function resolveClaimPaths(rawPaths, repoPath, repoKey) {
  */
 const TOOL_MANAGED = ['.ai/sessions', '.ai/locks', '.ai/runtime', '.ai/certifications', '.ai/status'];
 const SHARED_RECORDS = ['.ai/handoffs', '.ai/work-orders'];
+// The only patterns that may cover tool-managed state at all, and then only with a stated reason: the whole layer, or
+// the whole repository. Anything narrower that can still match inside it is aimed at it (QA-WO67-10).
+const WHOLE_LAYER = ['**', '.ai/**'];
+
+// Can this glob match `dir` itself or a path inside it? Segment by segment, case-insensitively: `**` reaches anywhere,
+// `*` and `?` stay inside one segment, a class is a class. Extglob and anything this cannot read is taken to match —
+// over-refusing costs a reworded claim, under-refusing costs a hand-made lock.
+function globCanEnter(glob, dir) {
+  const gs = String(glob).toLowerCase().split('/');
+  const ds = dir.toLowerCase().split('/');
+  const seg = (g, name) => {
+    if (/[@!+]\(/.test(g)) return true;
+    let re = '';
+    for (let i = 0; i < g.length; i++) {
+      const c = g[i];
+      if (c === '\\' && i + 1 < g.length) { re += g[i + 1].replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); i++; }
+      else if (c === '*') re += '[^/]*';
+      else if (c === '?') re += '[^/]';
+      else if (c === '[') { const k = g.indexOf(']', i + 2); if (k === -1) return true; re += '[' + g.slice(i + 1, k).replace(/^!/, '^') + ']'; i = k; }
+      else re += c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    }
+    try { return new RegExp('^' + re + '$').test(name); } catch { return true; }
+  };
+  for (let i = 0; i < ds.length; i++) {
+    if (i >= gs.length) return false;
+    if (gs[i] === '**') return true;
+    if (!seg(gs[i], ds[i])) return false;
+  }
+  return true;
+}
+
 function coordinationOverreach(repoKey, paths, mode) {
   if (repoKey !== '.' || String(mode).toUpperCase() === 'READ') return null;
   for (const p of paths || []) {
-    const lh = literalHead(p);
-    const h = lh.head.toLowerCase();
-    for (const d of TOOL_MANAGED) {
-      if (h === d || h.startsWith(d + '/')) {
-        return { kind: 'FORBIDDEN', pattern: p, covers: d, why: '"' + p + '" reaches inside ' + d + '/, which only the coordination tools write, under the mutex. Ownership is never acquired by claiming or writing these files' };
+    // Every brace alternative is judged: `{.ai/locks/x.json,foo}` is a claim on .ai/locks/x.json.
+    let alts;
+    try { alts = expandBraces(String(p)).map((o) => o.str); } catch { alts = [String(p)]; }
+    for (const alt of alts) {
+      const lh = literalHead(alt);
+      const h = lh.head.toLowerCase();
+      const tool = TOOL_MANAGED.find((d) => h === d || h.startsWith(d + '/') || globCanEnter(alt, d));
+      if (tool && !WHOLE_LAYER.includes(alt.toLowerCase())) {
+        return { kind: 'FORBIDDEN', pattern: p, covers: tool, why: '"' + p + '" can reach inside ' + tool + '/, which only the coordination tools write, under the mutex. Ownership is never acquired by claiming or writing these files; a claim on the whole layer (.ai/**) states its reason with --broad-reason' };
       }
+      if (tool) return { kind: 'BROAD', pattern: p, covers: tool, why: '"' + p + '" covers the whole coordination layer, which other sessions write concurrently. Claim the exact file you will write, or say why the whole layer is needed with --broad-reason' };
+      const shared = SHARED_RECORDS.find((d) => globCanEnter(alt, d));
+      if (!shared) continue;
+      if (lh.exact && h.startsWith(shared + '/')) continue;
+      return { kind: 'BROAD', pattern: p, covers: shared, why: '"' + p + '" covers ' + shared + '/, which other sessions write concurrently. Claim the exact file you will write (`handoff write` does this for a handoff), or say why the whole directory is needed with --broad-reason' };
     }
-    const hit = [...TOOL_MANAGED, ...SHARED_RECORDS].find((d) => headsOverlap(lh, { head: d, exact: true }));
-    if (!hit) continue;
-    const exactRecord = lh.exact && SHARED_RECORDS.some((d) => h.startsWith(d + '/'));
-    if (exactRecord) continue;
-    return { kind: 'BROAD', pattern: p, covers: hit, why: '"' + p + '" covers ' + hit + '/, which other sessions write concurrently. Claim the exact file you will write (`handoff write` does this for a handoff), or say why the whole directory is needed with --broad-reason' };
   }
   return null;
 }

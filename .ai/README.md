@@ -118,10 +118,15 @@ The parent repository `.` holds this layer's state, and a claim there is
 judged before any conflict is looked at:
 
 - **Tool-managed state is never claimed.** A `WRITE`/`TEST`/`MIGRATION`/`DEPLOY`
-  pattern reaching inside `.ai/sessions`, `.ai/locks`, `.ai/runtime`,
-  `.ai/certifications` or `.ai/status` is `INVALID` (exit `2`), whatever
-  reason is given: only `claim`, `heartbeat` and `guarded` write there, under
-  the mutex.
+  pattern that **can match** anything inside `.ai/sessions`, `.ai/locks`,
+  `.ai/runtime`, `.ai/certifications` or `.ai/status` is `INVALID` (exit `2`),
+  whatever reason is given: only `claim`, `heartbeat` and `guarded` write there,
+  under the mutex. It is judged on what the pattern can match, segment by
+  segment and after brace expansion — `.ai/lock?/*`, `.ai/[l]ocks/x`,
+  `{.ai/locks/x,foo}`, `.ai/*/s-1.json`, `.a*/locks/x` and `**/*.json` are all
+  refused — not on its literal head (QA-WO67-10). The only patterns that may
+  cover it are the whole layer and the whole repository, `.ai/**` and `**`, and
+  those are BROAD (below).
 - **Shared records are claimed one file at a time.** An exact handoff or
   work-order file is fine. A pattern that covers `.ai/handoffs` or
   `.ai/work-orders` — `.ai/**`, `.ai/handoffs/WO-0010-*`, `**` on `.`, or no
@@ -799,7 +804,7 @@ Stated so nobody has to rediscover them:
 ## Verification
 
 ```bash
-.ai/bin/selftest                   # everything: 86 cases + the race scenarios
+.ai/bin/selftest                   # everything: 87 cases + the race scenarios
 .ai/bin/selftest --no-race         # decision logic only, ~30s
 .ai/bin/racetest --races 1000      # scale the headline race
 .ai/bin/racetest --sabotage        # falsification: non-atomic acquirer
@@ -810,7 +815,7 @@ Stated so nobody has to rediscover them:
 Four suites:
 
 1. **Conflict engine** — 14 cases over the decision logic.
-2. **Claim transactions** — 48 cases over atomicity, idempotency, malformed
+2. **Claim transactions** — 49 cases over atomicity, idempotency, malformed
    input, mutex contention and recovery, crash remnants, handoff granularity,
    the advisory/acquisition boundary, rollback on an I/O failure mid-commit
    (rename, write, and the mutex's own owner record), session ownership and its
