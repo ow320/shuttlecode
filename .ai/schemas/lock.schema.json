@@ -89,6 +89,10 @@
     "reason": {
       "type": "string"
     },
+    "broadReason": {
+      "type": "string",
+      "description": "WO-0067. Present only on a claim in the parent repository whose pattern covers a shared coordination directory (.ai/handoffs, .ai/work-orders, or the tool-managed ones by head). Such a claim is refused without it; with it, the stated reason is recorded here and shown by status."
+    },
     "createdAt": {
       "type": "string",
       "format": "date-time"

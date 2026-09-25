@@ -136,6 +136,15 @@ acquisition is made atomic, crash and recovery behaviour, handoffs — is in
   outside production, prefer staging, verify migrations, never create production
   test data to obtain evidence, and never deploy merely because the build passes.
   Concurrent ICON work gets priority protection over your convenience.
+- **Claim the exact resource, not the directory.** Serialise only what truly
+  conflicts. `claim` refuses a claim over `.ai/`'s shared records (`.ai/**`,
+  a handoff glob, `**` on `.`) unless `--broad-reason` says why, and refuses any
+  claim inside its tool-managed state outright. When you must wait, record the
+  exact claim you are waiting for (`heartbeat --waiting-claim`), launch nothing
+  against it, and keep doing unrelated work.
+- Protected commands (`npm run company:check` and friends) run in any linked
+  worktree of their repository, claiming that worktree — not the original
+  checkout.
 - Two sessions must never run the same emulator at once. Claim it as an
   `exclusive` resource on your lock (e.g. `firestore-emulator:8080`).
 - A long-running check that needs a stable working tree (emulator suites,
@@ -146,6 +155,41 @@ acquisition is made atomic, crash and recovery behaviour, handoffs — is in
   will write these paths while you read them. Whether your role was allowed to
   do this at all is a separate question, answered by the organization, not by
   the filesystem. Authorization first, coordination second, execution third.
+
+## Operating model — who decides what (WO-0067)
+
+Every session works inside one company, whatever repository it is in. The
+enforced detail is in `forged/company/AUTHORITY.md` and `forged/company/CONTRACTS.md`
+§18; this is the part every session must carry.
+
+- **The Owner** defines objectives, business rules, pricing, customer policy,
+  authority, release and external-action authority, and genuine risk
+  acceptance. **Owner silence is not approval**: no reply, no objection or a
+  lapsed deadline approves nothing, changes no policy, waives no blocker and
+  authorizes no deploy, spend, outreach or production access. The existing
+  policy stands and every thread not waiting on the answer continues.
+- **The CTO** owns technical execution: decomposition, architecture,
+  coordination, triage, remediation, certification, release execution *when
+  already authorized*, and one consolidated report. Technical decisions are not
+  brought to the Owner. The Owner is interrupted only for a product or business
+  decision, an authority decision, pricing or customer policy, material risk
+  acceptance, an external commercial action, or a legal/contractual decision —
+  with one consolidated question, never implementation chatter.
+- **Engineering implements; independent QA attacks and proves it.** Material
+  work is never certified by the role that built it. QA classifies each finding;
+  the CTO disposes every one (blocker / fix now / follow-up WO / unconfirmed risk
+  / not applicable / resolved) on evidence; real blockers block whatever their
+  severity label; follow-ups never silently disappear; QA may challenge a
+  disposition; there is no round limit and no moving of goalposts. A QA PASS is
+  a finding, not a deployment authorization.
+- **UX/UI** reviews meaningful interaction changes and leaves a working
+  interface alone. **CMO/CRO** act externally only inside explicit commercial
+  authority; owning a file, a work order or a session grants none.
+- **Remediation is autonomous.** QA fails → CTO triage → Engineering fix → QA
+  re-test → continue, without asking the Owner whether to continue, fix, merge,
+  rebase or re-run.
+- **Status requests** get a CTO-level answer: phase, milestones, real blockers,
+  what remains, whether the Owner must act — no time estimates.
 
 ## Sessions that predate `.ai/`
 

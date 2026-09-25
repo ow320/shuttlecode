@@ -409,6 +409,49 @@ function resolveClaimPaths(rawPaths, repoPath, repoKey) {
 }
 
 /**
+ * COORDINATION OVERREACH (WO-0067). The parent repository `.` holds this
+ * layer's own state, and two kinds of it must never be swept up by a claim:
+ *
+ *   - TOOL-MANAGED state -- sessions, locks, the mutex, certifications, the
+ *     status snapshot. Only `claim`, `heartbeat` and `guarded` write these,
+ *     inside the coordination mutex. A claim reaching INSIDE one is refused
+ *     outright: it would be the first step of hand-creating ownership.
+ *   - SHARED RECORDS -- handoffs and work orders. Many sessions write different
+ *     files there at once; `handoff write` claims its one exact file and
+ *     `workorder` writes under the mutex. An exact file is fine. A pattern that
+ *     covers the directory (`.ai/**`, `.ai/handoffs/WO-0010-*`, `**` on `.`)
+ *     reserves every other session's records with it.
+ *
+ * A pattern that covers either kind WITHOUT reaching inside a tool-managed one
+ * is BROAD: refused unless the claim states why (`--broad-reason`, or
+ * `broadReason` in a request), and the reason is stored on the lock and shown
+ * by `status`. READ never blocks anyone and is never judged. Locks already on
+ * disk are not re-judged: this is a claim-time rule, like the spelling rules.
+ *
+ * Returns null, or { kind: 'FORBIDDEN'|'BROAD', pattern, covers, why }.
+ */
+const TOOL_MANAGED = ['.ai/sessions', '.ai/locks', '.ai/runtime', '.ai/certifications', '.ai/status'];
+const SHARED_RECORDS = ['.ai/handoffs', '.ai/work-orders'];
+function coordinationOverreach(repoKey, paths, mode) {
+  if (repoKey !== '.' || String(mode).toUpperCase() === 'READ') return null;
+  for (const p of paths || []) {
+    const lh = literalHead(p);
+    const h = lh.head.toLowerCase();
+    for (const d of TOOL_MANAGED) {
+      if (h === d || h.startsWith(d + '/')) {
+        return { kind: 'FORBIDDEN', pattern: p, covers: d, why: '"' + p + '" reaches inside ' + d + '/, which only the coordination tools write, under the mutex. Ownership is never acquired by claiming or writing these files' };
+      }
+    }
+    const hit = [...TOOL_MANAGED, ...SHARED_RECORDS].find((d) => headsOverlap(lh, { head: d, exact: true }));
+    if (!hit) continue;
+    const exactRecord = lh.exact && SHARED_RECORDS.some((d) => h.startsWith(d + '/'));
+    if (exactRecord) continue;
+    return { kind: 'BROAD', pattern: p, covers: hit, why: '"' + p + '" covers ' + hit + '/, which other sessions write concurrently. Claim the exact file you will write (`handoff write` does this for a handoff), or say why the whole directory is needed with --broad-reason' };
+  }
+  return null;
+}
+
+/**
  * A claimed pattern relative to its repository. A relative pattern is returned
  * unchanged. An absolute one that spells a path inside `repoPath` (compared the
  * way the volume compares: case- and NFC-insensitively, through realpath too)
@@ -993,11 +1036,17 @@ function acquireClaim(request) {
     const rp = resolveClaimPaths(c.paths, known.path, c.repo);
     if (rp.error) return { result: 'INVALID', exitCode: 2, error: rp.error };
     const paths = rp.paths;
+    const over = coordinationOverreach(c.repo, paths, c.mode);
+    const broadReason = c.broadReason != null && String(c.broadReason).trim() ? String(c.broadReason).trim() : null;
+    if (over && (over.kind === 'FORBIDDEN' || !broadReason)) {
+      return { result: 'INVALID', exitCode: 2, error: over.why, overreach: over };
+    }
     resolved.push({
       sessionId: request.sessionId, lockId: c.lockId || null, workOrder: request.workOrder || null,
       repo: c.repo, repoPath: known.path, gitCommonDir: known.gitCommonDir || null,
       paths, mode: c.mode, stableTree: !!c.stableTree, scope: c.scope || null,
       env: c.env || null, exclusive: c.exclusive || [], reason: c.reason || request.task || '',
+      ...(over ? { broadReason } : {}),
     });
   }
   for (const r of resolved) if (!r.lockId) r.lockId = lockIdFor(r);
@@ -1077,6 +1126,7 @@ function acquireClaim(request) {
         reason: r.reason, txId: already ? prior.txId || txId : txId,
         createdAt: already ? prior.createdAt : ts, heartbeatAt: ts, expiresHint: null,
       };
+      if (r.broadReason) lock.broadReason = r.broadReason;
       commit(path.join(AI_DIR, 'locks', r.sessionId + '-' + r.lockId + '.json'), lock);
       acquired.push({ ...lock, state: already ? 'ALREADY_OWNED' : 'ACQUIRED' });
     }
@@ -1093,8 +1143,18 @@ function acquireClaim(request) {
     const pidChanged = !session || pid !== session.pid;
     // Status: a WAITING/BLOCKED session that just acquired is working again;
     // any other non-terminal status is the session's own statement and is kept.
+    //
+    // WO-0067: unless its waitingOn names the exact claim it is waiting for
+    // (`heartbeat --waiting-claim`) and what it just acquired does not cover
+    // that claim. Then it picked up UNRELATED work while still waiting, which
+    // the protocol allows -- and the wait, and what would end it, stay on record
+    // instead of being erased by the first unrelated acquisition. A waitingOn
+    // without `claim` (every record before this) resumes on any acquisition,
+    // exactly as before.
+    const wc = session && SESSION_STATUSES_WAITING.has(session.status) && session.waitingOn && session.waitingOn.claim;
+    const resumes = !wc || acquired.some((l) => l.repo === wc.repo && l.mode === wc.mode && claimCovers(l.paths, wc.paths));
     const status = request.status ||
-      (session && session.status && !SESSION_STATUSES_WAITING.has(session.status) ? session.status : 'ACTIVE');
+      (session && session.status && (!SESSION_STATUSES_WAITING.has(session.status) || !resumes) ? session.status : 'ACTIVE');
     let ownerToken = null;
     let ownerTokenHash = session ? session.ownerTokenHash || null : null;
     if (!session) {
@@ -1350,6 +1410,7 @@ module.exports = {
   OWNERSHIP_RULE, acquireClaim, releaseClaim, lockIdFor, sameClaim, rollback, sessionOwnership, tokenHash,
   processTable, ancestryOf, parseEtime,
   readJsonDir, loadState, ageMinutes, liveness,
+  coordinationOverreach, TOOL_MANAGED, SHARED_RECORDS,
   normGlob, normalizePattern, repoRelative, resolveClaimPaths, splitPathList, patternList, braceBalanced, expandBraces, segmentCouldBeDotDot, hiddenDotDot, classClose, patternStructure, BRACE_CAP, WILDCARD, literalHead, headsOverlap, overlaps, pathsOverlap, modeConflict, conflictBetween, evaluateClaim, scopeOf,
   portOf, exclusiveOverlap, globCovers, claimCovers,
   HANDOFF_DIR, handoffIdentity, updateWorkOrder,

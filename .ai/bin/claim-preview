@@ -71,6 +71,19 @@ if (rp.error) {
   process.exit(2);
 }
 request.paths = rp.paths;
+// And the same overreach rule (WO-0067): a preview that said WOULD_ALLOW for a
+// claim `claim` refuses would be advice to try something that cannot work.
+{
+  const over = L.coordinationOverreach(repo, request.paths, mode);
+  const broadReason = String(opt('broad-reason', '') || '').trim();
+  if (over && (over.kind === 'FORBIDDEN' || !broadReason)) {
+    if (flag('json')) {
+      console.log(JSON.stringify({ result: 'INVALID', advisoryOnly: true, ownershipAcquired: false, locksCreated: [],
+        sessionRegistered: false, error: over.why, overreach: over, request }, null, 2));
+    } else console.error(SELF + ': INVALID -- ' + over.why);
+    process.exit(2);
+  }
+}
 
 const state = L.loadState();
 const raw = L.evaluateClaim(request, state);

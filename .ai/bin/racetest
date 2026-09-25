@@ -134,8 +134,8 @@ const SCENARIOS = [
     // Kept because --legacy-overlap must have something to break: under the rule
     // this replaced, these two serialise, and the harness has to say so.
     contenders: [
-      { claims: [{ repo: '.', mode: 'WRITE', paths: ['.ai/handoffs/WO-9990-*'] }] },
-      { claims: [{ repo: '.', mode: 'WRITE', paths: ['.ai/handoffs/WO-9991-*'] }] },
+      { claims: [{ repo: '.', mode: 'WRITE', paths: ['.ai/handoffs/WO-9990-*'], broadReason: 'legacy shape, falsification control' }] },
+      { claims: [{ repo: '.', mode: 'WRITE', paths: ['.ai/handoffs/WO-9991-*'], broadReason: 'legacy shape, falsification control' }] },
     ],
   },
   {

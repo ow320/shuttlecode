@@ -34,7 +34,7 @@ const stale = active.filter((s) => s.liveness === 'STALE_UNVERIFIED');
 const locks = state.locks.map((k) => ({
   file: k._name, sessionId: k.sessionId, workOrder: k.workOrder || null,
   repo: k.repo, paths: k.paths, mode: k.mode, stableTree: !!k.stableTree,
-  env: k.env || null, exclusive: k.exclusive || [],
+  env: k.env || null, exclusive: k.exclusive || [], broadReason: k.broadReason || null,
   liveness: L.liveness(k._session),
   heartbeatAgeMin: Math.round(L.ageMinutes(k.heartbeatAt)),
   parseError: k._parseError || null,
@@ -83,7 +83,8 @@ function text() {
   for (const s of active) {
     out.push('  ' + pad(s.sessionId, 22) + pad(s.status, 12) + pad(s.liveness, 18) +
       'hb ' + s.heartbeatAgeMin + 'm  ' + (s.workOrder || '-') + '  ' + (s.task || ''));
-    if (s.waitingOn) out.push('      waiting: ' + (s.waitingOn.reason || '') + ' | resume when: ' + (s.waitingOn.resumeWhen || '?'));
+    if (s.waitingOn) out.push('      waiting: ' + (s.waitingOn.reason || '') + ' | resume when: ' + (s.waitingOn.resumeWhen || '?') +
+      (s.waitingOn.claim ? ' | for: ' + s.waitingOn.claim.repo + ':' + s.waitingOn.claim.paths.join(',') + ' ' + s.waitingOn.claim.mode : ''));
   }
   out.push('');
   out.push('ACTIVE WORK ORDERS (' + activeWos.length + ')');
@@ -96,6 +97,7 @@ function text() {
     out.push('  ' + pad(k.repo + ':' + k.paths.join(','), 44) + pad(k.mode + (k.stableTree ? '/stable-tree' : '') + (k.env ? '/' + k.env : ''), 22) +
       pad(k.liveness, 18) + k.sessionId);
     if (k.exclusive.length) out.push('      exclusive: ' + k.exclusive.join(', '));
+    if (k.broadReason) out.push('      BROAD claim over shared coordination records -- stated reason: ' + k.broadReason);
   }
   out.push('');
   out.push('STABLE-TREE TEST IN PROGRESS : ' + (report.stableTreeTestInProgress ? 'YES -> ' + stableTreeTests.map((k) => k.repo).join(', ') : 'no'));

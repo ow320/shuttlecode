@@ -59,10 +59,38 @@ function die(code, message) {
 
 if (!sid) {
   console.error('usage: heartbeat <sessionId> [--status <' + STATUSES.join('|') + '>] [--release] [--json] [--notes <text>]\n' +
-    '       [--waiting-reason <text>] [--waiting-locks a,b] [--waiting-sessions a,b] [--resume-when <text>]');
+    '       [--waiting-reason <text>] [--waiting-locks a,b] [--waiting-sessions a,b] [--resume-when <text>]\n' +
+    "       [--waiting-claim 'repo=<key>;mode=<MODE>;paths=<glob,...>']");
   process.exit(2);
 }
 if (status && !STATUSES.includes(status)) die(2, 'unknown status ' + status);
+
+// --waiting-claim 'repo=<key>;mode=<MODE>;paths=<glob,...>' (WO-0067): the exact
+// claim this session is waiting to make. With it on record, acquiring UNRELATED
+// work while waiting leaves the session WAITING with its waitingOn intact -- the
+// wait does not silently disappear because the session found something else to
+// do -- and only a claim that covers this one resumes it (see _lib acquireClaim).
+let waitingClaim = null;
+if (opt('waiting-claim') !== null) {
+  const c = {};
+  for (const part of String(opt('waiting-claim')).split(';')) {
+    if (!part.trim()) continue;
+    const eq = part.indexOf('=');
+    if (eq === -1) die(2, '--waiting-claim: "' + part + '" is not key=value');
+    const k = part.slice(0, eq).trim();
+    const v = part.slice(eq + 1).trim();
+    if (k === 'repo') c.repo = v;
+    else if (k === 'mode') c.mode = v.toUpperCase();
+    else if (k === 'paths') c.paths = [v];
+    else die(2, '--waiting-claim: unknown key "' + k + '" (repo, mode, paths)');
+  }
+  if (!c.repo || !L.MODES.includes(c.mode)) die(2, '--waiting-claim needs repo= and a mode= of ' + L.MODES.join(', '));
+  const known = L.discoverRepos().find((r) => r.repo === c.repo);
+  if (!known) die(2, '--waiting-claim: unknown repo "' + c.repo + '"');
+  const rp = L.resolveClaimPaths(c.paths, known.path, c.repo);
+  if (rp.error) die(2, '--waiting-claim: ' + rp.error);
+  waitingClaim = { repo: c.repo, mode: c.mode, paths: rp.paths };
+}
 
 const file = path.join(L.AI_DIR, 'sessions', sid + '.json');
 if (!fs.existsSync(file)) die(2, 'no session record at ' + file);
@@ -99,7 +127,7 @@ try {
   // same ownership rule as claim (see _lib.cjs sessionOwnership). A bare
   // refresh of the heartbeat is not, and stays open to any caller.
   const speaks = release || !!status || opt('notes') !== null ||
-    ['waiting-reason', 'waiting-locks', 'waiting-sessions', 'resume-when'].some((f) => opt(f) !== null);
+    ['waiting-reason', 'waiting-locks', 'waiting-sessions', 'resume-when', 'waiting-claim'].some((f) => opt(f) !== null);
   if (!refusal && speaks) {
     let t = null;
     const own = L.sessionOwnership(s, { ownerToken: opt('owner-token') }, { table: () => t || (t = L.processTable()) }, { allowTerminal: true });
@@ -116,13 +144,14 @@ try {
   // waitingOn belongs to WAITING and BLOCKED and to nothing else. A record that
   // still says "waiting on X" after the session went back to work misleads the
   // next reader as badly as no record at all.
-  const waitingFlags = ['waiting-reason', 'waiting-locks', 'waiting-sessions', 'resume-when'].some((f) => opt(f) !== null);
+  const waitingFlags = ['waiting-reason', 'waiting-locks', 'waiting-sessions', 'resume-when', 'waiting-claim'].some((f) => opt(f) !== null);
   if (waitingFlags) {
     s.waitingOn = {
       ...(list('waiting-sessions').length ? { sessions: list('waiting-sessions') } : {}),
       ...(list('waiting-locks').length ? { locks: list('waiting-locks') } : {}),
       ...(opt('waiting-reason') ? { reason: opt('waiting-reason') } : {}),
       ...(opt('resume-when') ? { resumeWhen: opt('resume-when') } : {}),
+      ...(waitingClaim ? { claim: waitingClaim } : {}),
     };
   } else if (status && status !== 'WAITING' && status !== 'BLOCKED') {
     s.waitingOn = null;

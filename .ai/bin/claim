@@ -101,6 +101,7 @@ if (fromJson) {
         case 'stableTree': c.stableTree = v === 'true'; break;
         case 'exclusive': c.exclusive = v.split(',').map((x) => x.trim()).filter(Boolean); break;
         case 'reason': c.reason = v; break;
+        case 'broadReason': c.broadReason = v; break;
         default: die(2, '--claim #' + (i + 1) + ': unknown key "' + k + '"');
       }
     }
@@ -120,6 +121,7 @@ if (fromJson) {
       stableTree: has('stable-tree'),
       exclusive: opt('exclusive') ? String(opt('exclusive')).split(',').map((s) => s.trim()).filter(Boolean) : [],
       reason: opt('reason', null),
+      broadReason: opt('broad-reason', null),
     });
   }
   request = {

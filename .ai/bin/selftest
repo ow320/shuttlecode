@@ -709,16 +709,20 @@ const claimCases = [
       // name, so the guarantee has to be shown at the resource.
       const direct = spawn('claim', root, ['--session', S2, '--work-order', 'WO-9990',
         '--repo', '.', '--paths', target, '--mode', 'WRITE', '--json']);
-      // A whole-directory claim is refused for the same reason: it contains it.
+      // A whole-directory claim is refused outright since WO-0067 (exit 2: it
+      // would reserve every other session's handoff) -- and even with a stated
+      // reason it still cannot take a file somebody holds: it contains it.
       const wide = spawn('claim', root, ['--session', S2, '--work-order', 'WO-9990',
         '--repo', '.', '--paths', '.ai/handoffs/**', '--mode', 'WRITE', '--json']);
+      const wideReasoned = spawn('claim', root, ['--session', S2, '--work-order', 'WO-9990',
+        '--repo', '.', '--paths', '.ai/handoffs/**', '--mode', 'WRITE', '--broad-reason', 'fixture', '--json']);
       // The owner asking again is idempotent, not a second lock.
       const again = spawn('handoff', root, ['claim', '--work-order', 'WO-9990', '--session', S1, '--json']);
       return {
-        pass: held.status === 0 && direct.status === 10 && wide.status === 10 &&
+        pass: held.status === 0 && direct.status === 10 && wide.status === 2 && wideReasoned.status === 10 &&
           again.status === 0 && JSON.parse(again.stdout).result === 'ALREADY_OWNED' && lockFiles(root).length === 1,
         detail: target.replace('.ai/handoffs/', '') + ' held by S1; S2 asking for that exact file exits ' +
-          direct.status + ', asking for the whole directory exits ' + wide.status +
+          direct.status + ', asking for the whole directory exits ' + wide.status + ' (with a stated reason: ' + wideReasoned.status + ')' +
           ', the owner re-asking is ' + JSON.parse(again.stdout).result + ' with ' + lockFiles(root).length + ' lock',
       };
     },
@@ -773,7 +777,10 @@ const claimCases = [
       wo(root, 'WO-9990', 'WO-9991');
       const legacy = (sid, paths) => require('child_process').spawnSync(process.execPath,
         [path.join(__dirname, 'claim'), '--session', sid, '--work-order', 'WO-9999',
-          '--repo', '.', '--paths', paths, '--mode', 'WRITE', '--json'],
+          '--repo', '.', '--paths', paths, '--mode', 'WRITE', '--json',
+          // WO-0067 refuses this shape unless a reason is stated; state one, so
+          // the control still measures the OVERLAP rule it exists to falsify.
+          '--broad-reason', 'legacy caller shape, falsification control'],
         { encoding: 'utf8', env: { ...process.env, AI_DIR: root, AI_WORKSPACE_ROOT: L.ROOT, AI_PATH_OVERLAP: 'legacy' } }).status;
       // OLD caller shape (a pattern per work order) under the OLD engine.
       const oldA = legacy(S1, '.ai/handoffs/WO-9990-*');
@@ -1362,6 +1369,103 @@ const claimCases = [
     },
   },
   {
+    // WO-0067 test 16. Governance needs one policy file; it asks for `.ai/**`.
+    id: 'CE', name: 'Coordination overreach: `.ai/**` and handoff globs refused, exact files and READ fine, a stated reason admits a broad claim',
+    run(root) {
+      const base = (sid) => ['--session', sid, '--work-order', 'WO-9999', '--repo', '.', '--mode', 'WRITE', '--json'];
+      const code = (sid, ...a) => spawn('claim', root, [...base(sid), ...a]).status;
+      const refused = {
+        'ai/**': code(S1, '--path', '.ai/**'),
+        'handoff glob': code(S1, '--path', '.ai/handoffs/WO-0010-*'),
+        'whole root': code(S1, '--path', '**'),
+        'no path at all': code(S1),
+        'inside locks, with a reason': code(S1, '--path', '.ai/locks/x.json', '--broad-reason', 'I want it'),
+        'sessions dir': code(S1, '--path', '.ai/sessions'),
+      };
+      const afterRefusals = lockFiles(root).length;
+      const pvBroad = preview(root, ['--repo', '.', '--paths', '.ai/**', '--mode', 'WRITE']).json.result;
+      const pvExact = preview(root, ['--repo', '.', '--paths', '.ai/README.md', '--mode', 'WRITE']).json.result;
+      const exactPolicy = JSON.parse(spawn('claim', root, [...base(S1), '--path', '.ai/README.md']).stdout).result;
+      const exactHandoff = JSON.parse(spawn('claim', root, [...base(S1), '--path', '.ai/handoffs/WO-9999-' + S1 + '.md']).stdout).result;
+      const read = JSON.parse(spawn('claim', root, ['--session', S2, '--work-order', 'WO-9999', '--repo', '.', '--mode', 'READ', '--path', '.ai/**', '--json']).stdout).result;
+      const withReason = JSON.parse(spawn('claim', root, ['--session', 's-20260923-0101-0003', '--work-order', 'WO-9999', '--repo', '.',
+        '--mode', 'WRITE', '--path', '.ai/templates/**,.ai/work-orders/**', '--broad-reason', 'register migration', '--json']).stdout);
+      const lib = L.acquireClaim(req(S2, [{ repo: '.', mode: 'WRITE', paths: ['.ai/**'] }])).result;
+      return {
+        pass: Object.values(refused).every((c) => c === 2) && afterRefusals === 0 && pvBroad === 'INVALID' && pvExact === 'WOULD_ALLOW' &&
+          exactPolicy === 'ACQUIRED' && exactHandoff === 'ACQUIRED' && read === 'ACQUIRED' && lib === 'INVALID' &&
+          withReason.result === 'BLOCKED' || (withReason.result === 'ACQUIRED' && withReason.locks[0].broadReason === 'register migration' &&
+          Object.values(refused).every((c) => c === 2) && afterRefusals === 0 && pvBroad === 'INVALID' && pvExact === 'WOULD_ALLOW' &&
+          exactPolicy === 'ACQUIRED' && exactHandoff === 'ACQUIRED' && read === 'ACQUIRED' && lib === 'INVALID'),
+        detail: Object.entries(refused).map(([k, c]) => k + ' -> ' + c).join(', ') + '; ' + afterRefusals + ' locks after refusals | preview .ai/** -> ' +
+          pvBroad + ', exact -> ' + pvExact + ' | exact policy file -> ' + exactPolicy + ', exact handoff -> ' + exactHandoff +
+          ', READ .ai/** -> ' + read + ', library .ai/** -> ' + lib + ', with --broad-reason -> ' + withReason.result +
+          ' (broadReason=' + JSON.stringify(withReason.locks && withReason.locks[0] && withReason.locks[0].broadReason) + ')',
+      };
+    },
+  },
+  {
+    // WO-0067 tests 14, 15, 17, 18. One governance session against a live
+    // release-critical claim (ICON) and a live product claim (Coach).
+    id: 'CF', name: 'Wait, work elsewhere, resume: nothing contested is taken, unrelated work is not serialised, identity survives',
+    run(root) {
+      const GOV = 's-20260923-0101-0067';
+      const ICON = 's-20260923-0101-0066';
+      const COACH = 's-20260923-0101-0065';
+      wo(root, 'WO-0065', 'WO-0066', 'WO-0067');
+      const iconClaim = L.acquireClaim({ ...req(ICON, [{ repo: 'icon-badminton-integration', mode: 'WRITE', paths: ['**'] }]), workOrder: 'WO-0066' });
+      const coachClaim = L.acquireClaim({ ...req(COACH, [{ repo: 'forged-gcboxing', mode: 'WRITE', paths: ['src/**'] }]), workOrder: 'WO-0065' });
+      const first = L.acquireClaim({ ...req(GOV, [{ repo: 'forged-governance-fixture-absent', mode: 'WRITE', paths: ['x'] }]), workOrder: 'WO-0067' });
+      // Register the governance session on something harmless it genuinely owns.
+      const reg = L.acquireClaim({ ...req(GOV, [{ repo: 'forged', mode: 'WRITE', paths: ['company/AUTHORITY.md'] }]), workOrder: 'WO-0067', ownerToken: 'gov-token' });
+      const before = snapshot(root);
+      // 14: the contested ICON resource. Blocked, and not one byte is written.
+      const contested = spawnEnv('claim', root, ['--session', GOV, '--work-order', 'WO-0067', '--repo', 'icon-badminton-integration',
+        '--path', 'functions/src/booking.ts', '--mode', 'WRITE', '--json'], { AI_SESSION_TOKEN: 'gov-token' });
+      const unchanged = snapshot(root) === before;
+      // 17: say so, with the exact claim being waited for.
+      const hb = spawnEnv('heartbeat', root, [GOV, '--status', 'WAITING', '--waiting-reason', 'icon-badminton-integration:** held by WO-0066',
+        '--waiting-sessions', ICON, '--resume-when', 'WO-0066 releases and claim acquires',
+        '--waiting-claim', 'repo=icon-badminton-integration;mode=WRITE;paths=functions/src/booking.ts', '--json'], { AI_SESSION_TOKEN: 'gov-token' });
+      // 15: unrelated work in another worktree of the Coach repository is not serialised behind Coach's claim.
+      const unrelated = L.acquireClaim({ ...req(GOV, [{ repo: 'forged', mode: 'WRITE', paths: ['company/tests/**'] }]), workOrder: 'WO-0067', ownerToken: 'gov-token' });
+      const mid = JSON.parse(fs.readFileSync(path.join(root, 'sessions', GOV + '.json'), 'utf8'));
+      const retry = L.acquireClaim({ ...req(GOV, [{ repo: 'icon-badminton-integration', mode: 'WRITE', paths: ['functions/src/booking.ts'] }]), workOrder: 'WO-0067', ownerToken: 'gov-token' });
+      const iconLocksHeldByGov = lockFiles(root).filter((f) => f.startsWith(GOV + '-icon')).length;
+      const iconStillIcons = lockFiles(root).filter((f) => f.startsWith(ICON + '-')).length;
+      // 18: ICON finishes and releases; the governance session resumes.
+      L.releaseClaim(ICON);
+      const resumed = L.acquireClaim({ ...req(GOV, [{ repo: 'icon-badminton-integration', mode: 'WRITE', paths: ['functions/src/booking.ts'] }]), workOrder: 'WO-0067', ownerToken: 'gov-token' });
+      const after = JSON.parse(fs.readFileSync(path.join(root, 'sessions', GOV + '.json'), 'utf8'));
+      const govLocks = lockFiles(root).filter((f) => f.startsWith(GOV + '-')).length;
+      // Legacy: a waitingOn with no `claim` still resumes on any acquisition, exactly as before.
+      const LEG = 's-20260923-0101-0068';
+      L.acquireClaim(req(LEG, [{ repo: 'forged', mode: 'WRITE', paths: ['docs/a.md'] }]));
+      const lf = path.join(root, 'sessions', LEG + '.json');
+      const leg = JSON.parse(fs.readFileSync(lf, 'utf8'));
+      fs.writeFileSync(lf, JSON.stringify({ ...leg, status: 'WAITING', waitingOn: { reason: 'legacy' } }));
+      L.acquireClaim(req(LEG, [{ repo: 'forged', mode: 'WRITE', paths: ['docs/b.md'] }]));
+      const legAfter = JSON.parse(fs.readFileSync(lf, 'utf8'));
+      const pass = iconClaim.result === 'ACQUIRED' && coachClaim.result === 'ACQUIRED' && first.result === 'INVALID' && reg.result === 'ACQUIRED' &&
+        contested.status === 10 && unchanged && hb.status === 0 &&
+        unrelated.result === 'ACQUIRED' && mid.status === 'WAITING' && mid.waitingOn && mid.waitingOn.claim &&
+        mid.waitingOn.claim.paths[0] === 'functions/src/booking.ts' && retry.result === 'BLOCKED' && iconLocksHeldByGov === 0 && iconStillIcons === 1 &&
+        resumed.result === 'ACQUIRED' && after.status === 'ACTIVE' && after.waitingOn === null && after.sessionId === GOV &&
+        after.workOrder === 'WO-0067' && after.ownerTokenHash === L.tokenHash('gov-token') && govLocks === 3 &&
+        legAfter.status === 'ACTIVE' && legAfter.waitingOn === null;
+      return {
+        pass,
+        detail: 'contested ICON claim -> exit ' + contested.status + (unchanged ? ', nothing written' : ', STATE MOVED') +
+          ' | unrelated claim while WAITING -> ' + unrelated.result + ', session stays ' + mid.status + ' with waitingOn.claim ' +
+          JSON.stringify(mid.waitingOn && mid.waitingOn.claim && mid.waitingOn.claim.paths) + ' (Coach held forged-gcboxing:src/** throughout)' +
+          ' | retry while held -> ' + retry.result + ', governance holds ' + iconLocksHeldByGov + ' ICON lock(s), ICON still holds ' + iconStillIcons +
+          ' | after release -> ' + resumed.result + ', status ' + after.status + ', waitingOn ' + JSON.stringify(after.waitingOn) +
+          ', same session/WO/token: ' + (after.sessionId === GOV && after.workOrder === 'WO-0067' && after.ownerTokenHash === L.tokenHash('gov-token')) +
+          ', ' + govLocks + ' governance locks | legacy waitingOn resumes -> ' + legAfter.status,
+      };
+    },
+  },
+  {
     id: 'V', name: 'Release removes only your own locks',
     run(root) {
       L.acquireClaim(req(S1, BOOKING));
@@ -1520,6 +1624,50 @@ const guardCases = [
           rec.stableTreeHeld === true && ranMarker(g) && certs.length === 1 && guardLocks(g).length === 0,
         detail: rec.result + ', certified=' + rec.certified + ', command ran=' + ranMarker(g) +
           ', ' + certs.length + ' certification record, ' + guardLocks(g).length + ' lock(s) left behind',
+      };
+    },
+  },
+  {
+    // WO-0067. The manifest is committed, so a linked worktree carries it with
+    // the ORIGINAL checkout's repo key. Until this case existed every protected
+    // command refused to run in any worktree but the first one.
+    id: 'BW', name: 'Linked worktree: the manifest runs there, and the claim is taken on the worktree',
+    run() {
+      const g = guardWs({ check: { run: MARK, stableTree: true, why: 'fixture', claims: [{ repo: 'fixture', paths: ['**'] }] } });
+      const wt = path.join(g.ws, 'fixture-wt');
+      gitq(g.repo, ['worktree', 'add', '-q', '-b', 'wt', wt]);
+      // A writer in the ORIGINAL checkout must not stop a suite that reads the worktree.
+      const other = otherClaim(g, 's-20260923-0101-00aa', 'repo=fixture;mode=WRITE;paths=src/**');
+      const r = require('child_process').spawnSync(process.execPath, [path.join(__dirname, 'guarded'), 'run', 'check', '--json'], {
+        encoding: 'utf8', cwd: wt, env: guardEnv(g), timeout: 60000,
+      });
+      let rec = {};
+      try { rec = JSON.parse(r.stdout); } catch { /* crash */ }
+      const claimed = ((rec.protection || {}).claims || []).map((c) => c.repo);
+      return {
+        g,
+        pass: other.status === 0 && r.status === 0 && rec.result === 'PASSED' && rec.certified === true &&
+          rec.repo === 'fixture-wt' && claimed.length === 1 && claimed[0] === 'fixture-wt',
+        detail: 'exit ' + r.status + ', ' + (rec.result || (r.stderr || '').trim()) + ', repo=' + rec.repo +
+          ', claimed on ' + JSON.stringify(claimed) + ' while fixture:src/** was held by another session',
+      };
+    },
+  },
+  {
+    id: 'BX', name: 'A copied manifest in a DIFFERENT repository is still refused',
+    run() {
+      const g = guardWs({ check: { run: MARK, stableTree: true, why: 'fixture' } }, { second: true });
+      const r2 = path.join(g.ws, 'other-repo');
+      fs.copyFileSync(path.join(g.repo, '.ai-protected.json'), path.join(r2, '.ai-protected.json'));
+      const r = require('child_process').spawnSync(process.execPath, [path.join(__dirname, 'guarded'), 'run', 'check', '--json'], {
+        encoding: 'utf8', cwd: r2, env: guardEnv(g), timeout: 60000,
+      });
+      let rec = {};
+      try { rec = JSON.parse(r.stdout); } catch { /* human mode */ }
+      return {
+        g,
+        pass: r.status === 23 && rec.result === 'INVALID' && /not a linked worktree/.test(rec.error || '') && !ranMarker(g),
+        detail: 'exit ' + r.status + ', ' + rec.result + ': ' + rec.error,
       };
     },
   },

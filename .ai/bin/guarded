@@ -140,10 +140,28 @@ function loadManifest(startDir) {
   const here = real(repoDir);
   const known = L.discoverRepos().find((r) => real(r.path) === here);
   if (!known) fail('INVALID', repoDir + ' is not a repository the workspace knows about');
+  // A manifest is committed content, so every linked worktree of the repository
+  // that declares it carries the same file with the same `repo`. Until WO-0067
+  // that made every protected command refuse to run in any worktree but the
+  // original checkout (`forged-governance ... declares repo "forged"`), which
+  // left a session working in a linked worktree two choices: run the suite
+  // bare, or not at all. A worktree of the SAME repository -- one git common dir
+  // -- is the declared repository's working tree, so the command runs there and
+  // every claim the manifest spells with the declared key is taken on THIS
+  // worktree's key: the tree the suite actually reads. A different repository
+  // that merely carries a copied manifest is still refused.
+  let declaredRepo = null;
   if (m.repo && m.repo !== known.repo) {
-    fail('INVALID', file + ' declares repo "' + m.repo + '" but sits in "' + known.repo + '"');
+    const declared = L.discoverRepos().find((r) => r.repo === m.repo);
+    const sameRepository = !!(declared && declared.gitCommonDir && known.gitCommonDir &&
+      real(declared.gitCommonDir) === real(known.gitCommonDir));
+    if (!sameRepository) {
+      fail('INVALID', file + ' declares repo "' + m.repo + '" but sits in "' + known.repo + '"' +
+        (declared ? ', which is not a linked worktree of it' : ''));
+    }
+    declaredRepo = m.repo;
   }
-  return { file, repo: known.repo, repoDir, manifest: m };
+  return { file, repo: known.repo, declaredRepo, repoDir, manifest: m };
 }
 
 function entryOf(mf, name) {
@@ -162,7 +180,9 @@ function entryOf(mf, name) {
 function claimsFor(mf, entry) {
   const raw = entry.claims && entry.claims.length ? entry.claims : [{ repo: mf.repo, paths: entry.paths || ['**'] }];
   const out = raw.map((c) => ({
-    repo: c.repo || mf.repo,
+    // The declared key names this repository's working tree; in a linked
+    // worktree that is the worktree the command runs in (see loadManifest).
+    repo: !c.repo || c.repo === mf.declaredRepo ? mf.repo : c.repo,
     // Split exactly as `claim` splits, so the digest covers the same patterns
     // the claim holds -- not one literal string with commas in it.
     paths: (c.paths || ['**']).flatMap((p) => L.splitPathList(p)),

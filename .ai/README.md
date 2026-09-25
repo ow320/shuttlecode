@@ -97,7 +97,8 @@ to the same work and session. Content comes from `--file`, or on stdin, and
 `templates/handoff.template.md` is the shape.
 
 **Do not claim `.ai/handoffs/WO-XXXX-*`, and never the directory.** A pattern
-reserves other sessions' handoffs along with yours. Two sessions filing
+reserves other sessions' handoffs along with yours. Since WO-0067 `claim` refuses
+it (see *Narrow ownership of this layer's own files* below). Two sessions filing
 different handoffs must not wait for each other; two aiming at the same file
 still must, and do, because they claim the same path. A work order can have
 more than one handoff — a second session resumed it, or a run had a second
@@ -110,6 +111,29 @@ one critical section a few milliseconds long, so two sessions recording their
 own results cannot lose each other's. That is deliberately not a claim — a
 claim on a record would be held for the length of a session, and everything
 else wanting a different field of it would wait that long.
+
+### Narrow ownership of this layer's own files (WO-0067)
+
+The parent repository `.` holds this layer's state, and a claim there is
+judged before any conflict is looked at:
+
+- **Tool-managed state is never claimed.** A `WRITE`/`TEST`/`MIGRATION`/`DEPLOY`
+  pattern reaching inside `.ai/sessions`, `.ai/locks`, `.ai/runtime`,
+  `.ai/certifications` or `.ai/status` is `INVALID` (exit `2`), whatever
+  reason is given: only `claim`, `heartbeat` and `guarded` write there, under
+  the mutex.
+- **Shared records are claimed one file at a time.** An exact handoff or
+  work-order file is fine. A pattern that covers `.ai/handoffs` or
+  `.ai/work-orders` — `.ai/**`, `.ai/handoffs/WO-0010-*`, `**` on `.`, or no
+  `--path` at all on `.` — is **BROAD** and is `INVALID` unless the claim says
+  why: `--broad-reason '<why>'` (or `broadReason=` in `--claim`, `broadReason`
+  in `--request-json`). The reason is stored on the lock and `status` prints it.
+- `READ` is never judged: it blocks nobody.
+- A governance change that needs one policy file claims that file
+  (`.ai/README.md`), not the directory. `claim-preview` answers the same way.
+
+Locks already on disk are not re-judged; this is a claim-time rule like the
+spelling rules above.
 
 ---
 
@@ -331,6 +355,17 @@ Set your session `status` to `WAITING` (or `BLOCKED`) and fill in `waitingOn`
 with the conflicting session, the paths, the reason, and a concrete
 `resumeWhen`. Then do something useful that does not touch the tree: read code,
 design tests, plan the migration, work in genuinely unrelated paths.
+
+**WAITING_ON_CONCURRENT_WORK means exactly this:** nothing was written to the
+contested resource, nothing was launched against it, and the session may keep
+working on resources it can genuinely claim. Name the claim you are waiting to
+make with `heartbeat --waiting-claim 'repo=<key>;mode=<MODE>;paths=<glob>'`
+(WO-0067). With it on record, claiming *unrelated* work leaves the session
+`WAITING` and its `waitingOn` intact — the wait does not vanish because you
+found something else to do — and only a claim that covers the named one
+resumes it (`ACTIVE`, `waitingOn` cleared, same session id, work order, owner
+token and every lock already held). A `waitingOn` without `claim` resumes on
+any acquisition, as it always did.
 
 Re-check `.ai/bin/status` periodically. When the blocking session reaches
 `COMPLETE` or `READY_FOR_HANDOFF`, read its handoff and its commits, refresh your
@@ -672,7 +707,7 @@ lifecycle around them:
 
 | step | what happens |
 |---|---|
-| resolve | read `<repo>/.ai-protected.json` — the manifest lives with the commands, because `.ai/` has no business knowing one project's command list |
+| resolve | read `<repo>/.ai-protected.json` — the manifest lives with the commands, because `.ai/` has no business knowing one project's command list. In a **linked worktree** of the repository the manifest names (same git common dir), the command runs there and every claim spelled with the manifest's repo key is taken on the worktree's own key — the tree the suite reads (WO-0067; before it, every protected command refused to run in any worktree but the original checkout). A different repository carrying a copied manifest is still refused |
 | reuse | if the calling session is live (not `COMPLETE`/`ABANDONED` — a finished session's leftover lock binds nobody, so it is not coverage) and already owns a wide enough `TEST`/`stableTree` claim, use it. No deadlock, no duplicate lock, and it is **not** released afterwards — it is the caller's. The caller's session is marked `TESTING` for the run and handed back in the status (and `waitingOn`) it had, and its recorded pid is left alone |
 | acquire | otherwise claim the delta, atomically. Blocked means the suite does not run |
 | baseline | record HEAD and a content digest of the protected paths |
@@ -764,7 +799,7 @@ Stated so nobody has to rediscover them:
 ## Verification
 
 ```bash
-.ai/bin/selftest                   # everything: 82 cases + the race scenarios
+.ai/bin/selftest                   # everything: 86 cases + the race scenarios
 .ai/bin/selftest --no-race         # decision logic only, ~30s
 .ai/bin/racetest --races 1000      # scale the headline race
 .ai/bin/racetest --sabotage        # falsification: non-atomic acquirer
@@ -775,7 +810,7 @@ Stated so nobody has to rediscover them:
 Four suites:
 
 1. **Conflict engine** — 14 cases over the decision logic.
-2. **Claim transactions** — 46 cases over atomicity, idempotency, malformed
+2. **Claim transactions** — 48 cases over atomicity, idempotency, malformed
    input, mutex contention and recovery, crash remnants, handoff granularity,
    the advisory/acquisition boundary, rollback on an I/O failure mid-commit
    (rename, write, and the mutex's own owner record), session ownership and its
@@ -785,7 +820,7 @@ Four suites:
    segments that expand to `..`, and the everyday patterns that must stay
    usable), older locks with brace patterns and comma-joined lists, path lists
    that name nothing, and preview/claim agreement.
-3. **Guarded suites** — 22 cases driving the real `.ai/bin/guarded` against a
+3. **Guarded suites** — 24 cases driving the real `.ai/bin/guarded` against a
    throwaway workspace with its own git repository and manifest: free tree,
    overlapping writer, unrelated writer, genuine failure, interrupt (both
    mutation shapes), nested sufficient and insufficient claims, compatible

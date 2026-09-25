@@ -126,6 +126,17 @@
         "resumeWhen": {
           "type": "string",
           "description": "The concrete condition that makes it safe to resume."
+        },
+        "claim": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["repo", "mode", "paths"],
+          "description": "WO-0067. The exact claim this session is waiting to make (heartbeat --waiting-claim). With it recorded, acquiring unrelated work keeps the session WAITING with this record intact; only a claim covering it resumes the session.",
+          "properties": {
+            "repo": { "type": "string" },
+            "mode": { "type": "string" },
+            "paths": { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+          }
         }
       }
     },
