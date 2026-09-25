@@ -1415,12 +1415,17 @@ const claimCases = [
       const refused = aimed.map((p) => [p, code(p, true)]);
       const wholeLayer = [['.ai/**', code('.ai/**', true)], ['**', code('**', true)]];
       L.releaseClaim(S1);
+      // QA-WO67-15: a literal .ai, a lone *, a trailing slash or a brace alternative claims the whole layer. With no reason
+      // each is refused; none may silently reserve every session's handoffs.
+      const layerNoReason = ['.ai', '.AI', '.ai/', '{.ai,x}', '*', '.*'].map((p) => [p, code(p)]);
+      L.releaseClaim(S1);
       const unaffected = [['*.md', code('*.md')], ['CLAUDE.md', code('CLAUDE.md')], ['.ai/README.md', code('.ai/README.md')], ['.ai/handoffs/WO-0001-x.md', code('.ai/handoffs/WO-0001-x.md')]];
       L.releaseClaim(S1);
       return {
-        pass: refused.every(([, c]) => c === 2) && wholeLayer.every(([, c]) => c === 0) && unaffected.every(([, c]) => c === 0),
+        pass: refused.every(([, c]) => c === 2) && wholeLayer.every(([, c]) => c === 0) && unaffected.every(([, c]) => c === 0) && layerNoReason.every(([, c]) => c === 2),
         detail: 'aimed at tool state, with a reason: ' + refused.map(([p, c]) => p + ' -> ' + c).join(', ') +
           ' | whole layer with a reason: ' + wholeLayer.map(([p, c]) => p + ' -> ' + c).join(', ') +
+          ' | whole layer, no reason: ' + layerNoReason.map(([p, c]) => p + ' -> ' + c).join(', ') +
           ' | unaffected: ' + unaffected.map(([p, c]) => p + ' -> ' + c).join(', '),
       };
     },

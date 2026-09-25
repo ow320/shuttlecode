@@ -125,7 +125,8 @@ judged before any conflict is looked at:
   segment and after brace expansion — `.ai/lock?/*`, `.ai/[l]ocks/x`,
   `{.ai/locks/x,foo}`, `.ai/*/s-1.json`, `.a*/locks/x` and `**/*.json` are all
   refused — not on its literal head (QA-WO67-10). The only patterns that may
-  cover it are the whole layer and the whole repository, `.ai/**` and `**`, and
+  cover it are the whole layer and the whole repository — `.ai/**`, `.ai`, `*` and
+  `**` (QA-WO67-15: a literal path claims its subtree) — and
   those are BROAD (below).
 - **Shared records are claimed one file at a time.** An exact handoff or
   work-order file is fine. A pattern that covers `.ai/handoffs` or

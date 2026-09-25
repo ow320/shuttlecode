@@ -434,13 +434,15 @@ const TOOL_MANAGED = ['.ai/sessions', '.ai/locks', '.ai/runtime', '.ai/certifica
 const SHARED_RECORDS = ['.ai/handoffs', '.ai/work-orders'];
 // The only patterns that may cover tool-managed state at all, and then only with a stated reason: the whole layer, or
 // the whole repository. Anything narrower that can still match inside it is aimed at it (QA-WO67-10).
-const WHOLE_LAYER = ['**', '.ai/**'];
+// `.ai` and `*` claim the whole layer too: a literal path claims its subtree, and the conflict engine reads a lone `*` as
+// reaching anywhere (QA-WO67-15).
+const WHOLE_LAYER = ['**', '.ai/**', '.ai', '*'];
 
 // Can this glob match `dir` itself or a path inside it? Segment by segment, case-insensitively: `**` reaches anywhere,
 // `*` and `?` stay inside one segment, a class is a class. Extglob and anything this cannot read is taken to match —
 // over-refusing costs a reworded claim, under-refusing costs a hand-made lock.
 function globCanEnter(glob, dir) {
-  const gs = String(glob).toLowerCase().split('/');
+  const gs = String(glob).toLowerCase().split('/').filter(Boolean);
   const ds = dir.toLowerCase().split('/');
   const seg = (g, name) => {
     if (/[@!+]\(/.test(g)) return true;
@@ -456,7 +458,9 @@ function globCanEnter(glob, dir) {
     try { return new RegExp('^' + re + '$').test(name); } catch { return true; }
   };
   for (let i = 0; i < ds.length; i++) {
-    if (i >= gs.length) return false;
+    // The pattern ran out on a prefix of dir: a path claims its subtree, so it covers dir (QA-WO67-15: `.ai`, `*`
+    // and `{.ai,x}` were judged unable to enter and silently reserved every session's handoffs).
+    if (i >= gs.length) return true;
     if (gs[i] === '**') return true;
     if (!seg(gs[i], ds[i])) return false;
   }
@@ -473,7 +477,7 @@ function coordinationOverreach(repoKey, paths, mode) {
       const lh = literalHead(alt);
       const h = lh.head.toLowerCase();
       const tool = TOOL_MANAGED.find((d) => h === d || h.startsWith(d + '/') || globCanEnter(alt, d));
-      if (tool && !WHOLE_LAYER.includes(alt.toLowerCase())) {
+      if (tool && !WHOLE_LAYER.includes(alt.toLowerCase().replace(/\/+$/, ''))) {
         return { kind: 'FORBIDDEN', pattern: p, covers: tool, why: '"' + p + '" can reach inside ' + tool + '/, which only the coordination tools write, under the mutex. Ownership is never acquired by claiming or writing these files; a claim on the whole layer (.ai/**) states its reason with --broad-reason' };
       }
       if (tool) return { kind: 'BROAD', pattern: p, covers: tool, why: '"' + p + '" covers the whole coordination layer, which other sessions write concurrently. Claim the exact file you will write, or say why the whole layer is needed with --broad-reason' };
