@@ -1417,7 +1417,7 @@ const claimCases = [
       L.releaseClaim(S1);
       // QA-WO67-15: a literal .ai, a lone *, a trailing slash or a brace alternative claims the whole layer. With no reason
       // each is refused; none may silently reserve every session's handoffs.
-      const layerNoReason = ['.ai', '.AI', '.ai/', '{.ai,x}', '*', '.*'].map((p) => [p, code(p)]);
+      const layerNoReason = ['.ai', '.AI', '.ai/', '{.ai,x}', '*', '.*', './.ai', '.ai/.', './{.ai,x}', '.ai/./handoffs'].map((p) => [p, code(p)]);
       L.releaseClaim(S1);
       const unaffected = [['*.md', code('*.md')], ['CLAUDE.md', code('CLAUDE.md')], ['.ai/README.md', code('.ai/README.md')], ['.ai/handoffs/WO-0001-x.md', code('.ai/handoffs/WO-0001-x.md')]];
       L.releaseClaim(S1);

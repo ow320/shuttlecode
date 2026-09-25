@@ -473,6 +473,9 @@ function coordinationOverreach(repoKey, paths, mode) {
     // Every brace alternative is judged: `{.ai/locks/x.json,foo}` is a claim on .ai/locks/x.json.
     let alts;
     try { alts = expandBraces(String(p)).map((o) => o.str); } catch { alts = [String(p)]; }
+    // QA-WO67-18: judge the spelling the conflict engine judges. `./.ai`, `.ai/.` and `.ai/./handoffs` are `.ai` and
+    // `.ai/handoffs` to the engine, and were judged here as written.
+    alts = alts.map((a) => { const n = normalizePattern(a); return n.error || n.path == null ? a : n.path; });
     for (const alt of alts) {
       const lh = literalHead(alt);
       const h = lh.head.toLowerCase();
