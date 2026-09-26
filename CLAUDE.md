@@ -124,8 +124,10 @@ acquisition is made atomic, crash and recovery behaviour, handoffs — is in
 
 ## Workspace facts that are easy to get wrong
 
-- **`forged` and `forged-coach` are one repository.** `forged-coach` is a linked
-  git worktree of `forged`. Working tree files, the index and build output are
+- **`forged` and every `forged-*` directory are one repository.** Each
+  `forged-*` directory is a linked git worktree of `forged` (`forged-coach` was
+  retired by WO-0109). GC Boxing's canonical branch, release path and worktree
+  rules are in `forged/CLAUDE.md`. Working tree files, the index and build output are
   per-worktree, so ordinary writes in one do not disturb the other. Refs,
   branches, the object database and history are shared, so rebases, branch
   surgery and history rewrites in one affect both — claim those with
