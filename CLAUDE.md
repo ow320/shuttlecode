@@ -193,6 +193,16 @@ enforced detail is in `forged/company/AUTHORITY.md` and `forged/company/CONTRACT
 - **Status requests** get a CTO-level answer: phase, milestones, real blockers,
   what remains, whether the Owner must act — no time estimates.
 
+## Development requests go through fadm (WO-0537)
+
+When the Owner asks in plain English for a feature, fix, UI change, accounting enhancement or new product in a
+registered project, use the **`fadm` skill**. It routes the request through the AI Development Manager
+(`ai-dev-manager/`): Codex plans, the Owner approves with a signed command in their own terminal, then fadm's Claude
+implements, tests run, Codex reviews and corrections loop without the Owner relaying anything. This session is the
+coordinator: it presents plans, progress and decisions, and never implements work fadm owns. Questions, explanations
+and read-only investigations are answered normally. Never run, start or type an Owner approval. Forged PM is not yet
+onboarded for routine use; see `ai-dev-manager/docs/PM-ONBOARDING.md`.
+
 ## Sessions that predate `.ai/`
 
 The coordination layer was created 2026-09-23. Sessions already running then do
