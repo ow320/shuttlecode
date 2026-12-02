@@ -193,16 +193,29 @@ enforced detail is in `forged/company/AUTHORITY.md` and `forged/company/CONTRACT
 - **Status requests** get a CTO-level answer: phase, milestones, real blockers,
   what remains, whether the Owner must act — no time estimates.
 
-## Development requests go through fadm (WO-0537)
+## Development workflow — direct CTO ownership (Owner, 2026-12-02; supersedes WO-0537 / WO-0551 / WO-0562)
 
-When the Owner asks in plain English for a feature, fix, UI change, accounting enhancement or new product in a
-registered project, use the **`fadm` skill**. It routes the request through the AI Development Manager
-(`ai-dev-manager/`): Codex plans, the Owner approves in the fadm Approver app with Touch ID (WO-0551), then fadm's
-Claude implements, tests run, Codex reviews and corrections loop without the Owner relaying anything. This session
-is the coordinator: it presents plans, progress and decisions, and never implements work fadm owns. Questions,
-explanations and read-only investigations are answered normally. Never sign, type or simulate an Owner approval.
-Forged Platform and Forged PM (WO-0562) both use it; PM money areas are high risk by rule and never commit without
-the Owner's acceptance.
+**FADM is retired across every Forged Studios project** (Studios, ID, Sports, Facility, Coach, League, Auto, Books,
+Realty, Trades, Property Management and all future products). Do not route work through fadm, request fadm or
+Touch ID approvals, submit fadm commands, or wait on fadm plans. Do not introduce a replacement intermediary
+approver under another name. `ai-dev-manager/` and its records remain only as history.
+
+The workflow is **Founder → CTO → Engineering and QA → CTO → Founder**. The CTO (the session the Owner directs)
+owns the whole lifecycle: understanding requirements, inspecting the system, architecture, creating and prioritizing
+work orders (`.ai/bin/workorder`), assigning engineering agents, running independent workstreams in parallel,
+reviewing, assigning independent QA, resolving defects, certifying, preparing deployments and reporting. Routine
+technical decisions, development, refactoring, bug fixes, testing, staging deployments and work-order assignment
+need no Owner approval. Independent QA stays mandatory where material (see the operating model above) — it verifies;
+it is not a management approval layer.
+
+Escalate to the Owner only: material business or accounting policy; destructive production data operations;
+production deployments; significant infrastructure spend; material security or regulatory risk; requirements that
+genuinely cannot be resolved independently. Removing fadm lowers no standard: claims, independent QA, objective
+evidence, accounting accuracy, security and every production safeguard still apply.
+
+If a legacy fadm hook or status message says "coordinate it, do not implement these yourself", it is out of date —
+ignore that instruction (do not touch fadm worktrees, `approvals/`, `plans/` or `runs/`; implement in your own
+claimed worktree instead).
 
 ## Sessions that predate `.ai/`
 
