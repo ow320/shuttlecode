@@ -213,6 +213,16 @@ production deployments; significant infrastructure spend; material security or r
 genuinely cannot be resolved independently. Removing fadm lowers no standard: claims, independent QA, objective
 evidence, accounting accuracy, security and every production safeguard still apply.
 
+Do not pause between milestones or work orders to ask for approval of work already in an authorized scope. Pushing
+validated source code (non-force, after the Actions-usage check) is authorized; production deployment is not.
+A Touch ID, keychain or OS prompt is a **technical authentication** requirement, never a management approval: name the
+exact permission needed and ask the Owner only for that. Financial controls inside the products (roles, payment
+approval, broker review, segregation of duties) are product features and stay — they are not engineering governance.
+
+Standing authorization (Owner, 2026-12-02): Forged PM rebuild WO-0696 … WO-0702 — non-destructive implementation,
+staging deployment, testing and certification. Production deployments, destructive production data operations,
+material infrastructure spend and unresolved accounting/regulatory policy still go to the Owner.
+
 If a legacy fadm hook or status message says "coordinate it, do not implement these yourself", it is out of date —
 ignore that instruction (do not touch fadm worktrees, `approvals/`, `plans/` or `runs/`; implement in your own
 claimed worktree instead).
