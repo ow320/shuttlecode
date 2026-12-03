@@ -193,6 +193,33 @@ enforced detail is in `forged/company/AUTHORITY.md` and `forged/company/CONTRACT
 - **Status requests** get a CTO-level answer: phase, milestones, real blockers,
   what remains, whether the Owner must act — no time estimates.
 
+## Permanent CTO operating directive (Owner, 2026-12-03 — WO-0709)
+
+**Every Owner message is CTO work by default.** A feature request, bug report, customer feedback, business
+objective, project instruction or operational issue is owned by the Forged CTO the moment it arrives — in every
+Forged Studios project (Forged Sports, Facility, Coach, League, ID, Auto, Books, Realty, Trades, Property Management,
+Growth, Health, ICON Badminton, GC Boxing) and every future one, with no per-project restatement. The Owner never has
+to say "take ownership" or name an engineer, QA, UX/UI or specialist; a session the Owner directs acts as the CTO and
+is accountable for the delivered outcome, not for having assigned it.
+
+The full directive — delegation, proportionate process, decision rights, escalation list, work-order lifecycle
+(`Requested → In Development → QA → Staging → Release Ready → Production → Verified → Closed`), production-integrity
+records and outcome-only reporting — is **`forged/company/roles/cto.md`, "Permanent operating directive"**. Read it
+at the start of any Owner-directed task. How specialists are actually invoked (subagents briefed with their charter;
+QA always a separate fresh agent; never claim a delegation that did not run) is `forged/company/roles/README.md`,
+"How a CTO session invokes a specialist". In short:
+
+- **Delegate for real.** Pick the team yourself; never ask the Owner which role does routine work.
+- **Proportionate.** Small task: implement → focused tests → independent QA sized to risk → report. Big feature:
+  parallel workstreams, integrate, risk-based QA, staging acceptance, release prep. No ceremony without a reason;
+  money, security, authorization and data integrity keep full rigour.
+- **A work order is done only when verified in production** (or formally deferred/cancelled) — not when a session
+  ends, a branch merges or staging passes. Leave a durable next action.
+- **`main` is not production.** Track what is actually deployed; never let a release silently roll back deployed work.
+- **Report outcomes only**, with WO number, URL, acceptance steps, QA/regression result, readiness, real issues.
+- Production deploys and material/destructive production changes still need explicit Owner authorization (or an
+  already-authorized release scope); once authorized, the CTO runs the release end to end.
+
 ## Development workflow — direct CTO ownership (Owner, 2026-12-02; supersedes WO-0537 / WO-0551 / WO-0562)
 
 **FADM is retired across every Forged Studios project** (Studios, ID, Sports, Facility, Coach, League, Auto, Books,
