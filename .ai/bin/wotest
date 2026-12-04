@@ -497,7 +497,7 @@ c('E9b protected globs match case-insensitively', (w) => {
 
 c('E9c a newline inside a changed path cannot hide a protected file', () => {
   const LC = require('./_lifecycle.cjs');
-  return LC.protectedTouched(['a\nb/package.json', '.ai/bin/a\nb', 'x/vitest.config\n.ts'], []).length === 3;
+  return LC.protectedTouched(['a\nb/package.json', '.ai/bin/a\nb', 'x/vitest.config.\nts'], []).length === 3;
 });
 
 // Lesson turned into a check (WO-0717: three repair rounds were caused by test
