@@ -326,7 +326,7 @@ c('Q16 a reviewer that never wrote to the work order does not count', (w) => {
   const cert = certify(w, id, B, [passCheck(w, id)], { reviews: [{ session: 's-20261204-0009-ghst', role: 'QA', verdict: 'PASS' }] });
   return refused(tr(w, id, 'CERTIFIED', B, ['--certificate', String(cert)]), /written nothing/);
 });
-c('Q15 TAP SKIP/TODO directives, SKIPPED, zero tests and empty output never pass', (w) => {
+c('Q15 TAP skip/todo directives, an upper-case skip marker, zero tests and empty output never pass', (w) => {
   const id = toVerifying(w);
   const outs = ['console.log("ok 1 - a # SKIP not ready")', 'console.log("not ok 1 - x # TODO later")', 'console.log("suite SKIPPED")',
     'console.log("ℹ tests 0\nℹ pass 0")', '0'];
