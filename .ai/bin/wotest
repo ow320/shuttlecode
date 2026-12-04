@@ -93,7 +93,7 @@ c('a failing check cannot certify', (w) => {
   const s = check(w, id, A, 'process.exit(1)').json.event.seq;
   return refused(tr(w, id, 'CERTIFIED', B, ['--certificate', String(certify(w, id, B, [s]))]), /FAIL/);
 });
-c('skipped tests (exit 0, "# skipped 2") cannot certify', (w) => {
+c('a check that exits 0 but reports skipped cases cannot certify', (w) => {
   const id = toVerifying(w);
   const r = check(w, id, A, 'console.log("# pass 5\\n# skipped 2")');
   return r.json.event.data.outcome === 'SKIPPED' && refused(tr(w, id, 'CERTIFIED', B, ['--certificate', String(certify(w, id, B, [r.json.event.seq]))]), /SKIPPED/);
