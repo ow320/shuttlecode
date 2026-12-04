@@ -163,11 +163,19 @@ function allocate(external, title) {
   return { ok: true, payload: { result: 'CREATED', workOrder: id, record }, human: 'CREATED  ' + id + '  ' + title };
 }
 
+// A lifecycle write is an act OF a session, so the caller must prove it is
+// that session: its owner token (AI_SESSION_TOKEN / --owner-token), or being
+// its live recorded process or that process's child. "The recorded pid is
+// gone" -- enough for claim to adopt an orphan -- proves nothing here.
+const STRONG_PROOF = new Set(['self', 'token', 'parent', 'pid', 'ancestry']);
 function sessionOk(sid) {
   if (!sid || !/^s-\d{8}-\d{4}-[A-Za-z0-9-]+$/.test(sid)) return 'needs --session <your session id>';
   let s;
   try { s = JSON.parse(fs.readFileSync(path.join(L.AI_DIR, 'sessions', sid + '.json'), 'utf8')); } catch { return 'session ' + sid + ' is not registered (claim first)'; }
   if (L.TERMINAL_SESSION_STATUS.has(s.status)) return 'session ' + sid + ' is ' + s.status;
+  let t = null;
+  const own = L.sessionOwnership(s, { ownerToken: opt('owner-token') }, { table: () => t || (t = L.processTable()) }, {});
+  if (!own.ok || !STRONG_PROOF.has(own.proof)) return 'cannot act as ' + sid + ': present its owner token (AI_SESSION_TOKEN or --owner-token)' + (own.error ? ' -- ' + own.error : '');
   return null;
 }
 function readJsonArg(src) {
@@ -202,6 +210,7 @@ function lifecycleWrite(kind) {
     if (type === 'finding' && !(data.criterion && data.location)) die(2, 'INVALID', 'a finding cites a criterion (AC number or Owner words) and a location (path:line)');
     if (type === 'owner-decision' && !(data.decision && data.quote)) die(2, 'INVALID', "an owner-decision records the decision and the Owner's own words (quote)");
     if (type === 'certificate') data.policyVersion = data.policyVersion || LC.POLICY_VERSION;
+    if (['deployed', 'verified', 'owner-decision'].includes(type) && data.decision !== 'REJECT' && !(data.sha && data.project && data.environment)) die(2, 'INVALID', 'a ' + type + ' event names the sha, project and environment');
     pre = { type, data };
   } else if (kind === 'evidence') {
     const evKind = opt('kind', 'check');
@@ -229,7 +238,10 @@ function lifecycleWrite(kind) {
   if (!mutex.held) die(12, 'MUTEX_BUSY', 'coordination mutex unavailable: ' + mutex.reason);
   let done;
   try { done = lifecycleCritical(kind, session, pre, ran); }
-  catch (e) { done = { ok: false, code: e instanceof LC.ChainError ? 5 : 3, result: e instanceof LC.ChainError ? 'CHAIN_BROKEN' : 'INTERNAL_ERROR', message: e.message }; }
+  catch (e) {
+    const chain = e instanceof LC.ChainError; const keyReuse = /--key .* was already used/.test(e.message);
+    done = { ok: false, code: chain ? 5 : keyReuse ? 2 : 3, result: chain ? 'CHAIN_BROKEN' : keyReuse ? 'INVALID' : 'INTERNAL_ERROR', message: e.message };
+  }
   finally { L.releaseMutex(mutex); }
   if (!done.ok) die(done.code, done.result, done.message);
   out(done.payload, done.human);
@@ -239,6 +251,7 @@ function lifecycleWrite(kind) {
 function lifecycleCritical(kind, session, pre, ran) {
   const record = read(arg);
   const events = LC.readEvents(L.AI_DIR, arg); // throws ChainError on tampering
+  LC.checkAnchor(L.AI_DIR, arg, events, record); // throws ChainError on truncation / tail edits
   const key = opt('key');
   if (!events.length) {
     // First lifecycle write: legacy records start where their status maps to, marked unverified.
@@ -250,6 +263,7 @@ function lifecycleCritical(kind, session, pre, ran) {
   let res;
   if (kind === 'plan') {
     if (!['REQUESTED', 'PLANNED', 'FAILED'].includes(st.state)) return { ok: false, code: 2, result: 'INVALID', message: 'acceptance criteria can only be (re)planned in REQUESTED, PLANNED or FAILED, not ' + st.state };
+    if (st.risk && LC.RISKS.indexOf(pre.risk) < LC.RISKS.indexOf(st.risk)) return { ok: false, code: 2, result: 'INVALID', message: 'risk can only rise: ' + st.risk + ' -> ' + pre.risk + ' refused' };
     res = LC.appendEvent(L.AI_DIR, arg, events, 'planned', session, pre, key);
   } else if (kind === 'event') {
     res = LC.appendEvent(L.AI_DIR, arg, events, pre.type, session, pre.data, key);
@@ -259,6 +273,7 @@ function lifecycleCritical(kind, session, pre, ran) {
   } else {
     if (key && events.some((e) => e.key === key)) {
       const dup = events.find((e) => e.key === key);
+      if (dup.type !== 'transition' || dup.data.to !== opt('to')) return { ok: false, code: 2, result: 'INVALID', message: '--key ' + key + ' was already used by event ' + dup.seq + ' (' + dup.type + ')' };
       return { ok: true, payload: { result: 'EXISTING', workOrder: arg, event: dup }, human: 'EXISTING  ' + arg + '  event ' + dup.seq + ' (idempotency key)' };
     }
     const chk = LC.checkTransition(st, events, opt('to'), {
@@ -270,7 +285,8 @@ function lifecycleCritical(kind, session, pre, ran) {
   }
   st = LC.replay(events);
   // Cache the replayed state on the record; `status` is derived, never set independently.
-  record.lifecycle = { state: st.state, seq: st.seq, risk: st.risk, head: st.head, unverifiedStart: st.unverifiedStart, policyVersion: LC.POLICY_VERSION };
+  record.lifecycle = { state: st.state, seq: st.seq, risk: st.risk, head: st.head, unverifiedStart: st.unverifiedStart, policyVersion: LC.POLICY_VERSION,
+    anchor: LC.anchorOf(L.AI_DIR, arg) };
   if (st.state) record.status = LC.LEGACY[st.state];
   record.updatedAt = new Date().toISOString();
   L.atomicWriteJson(fileFor(arg), record);
@@ -375,7 +391,7 @@ switch (cmd) {
     if (!arg) die(2, 'INVALID', cmd + ' needs a work order id');
     if (!read(arg)) die(4, 'NOT_FOUND', 'no work order ' + arg);
     let events;
-    try { events = LC.readEvents(L.AI_DIR, arg); } catch (e) { die(5, 'CHAIN_BROKEN', e.message); }
+    try { events = LC.readEvents(L.AI_DIR, arg); LC.checkAnchor(L.AI_DIR, arg, events, read(arg)); } catch (e) { die(5, 'CHAIN_BROKEN', e.message); }
     if (cmd === 'events') { out({ result: 'OK', workOrder: arg, events }, events.map((e) => e.seq + '  ' + e.at + '  ' + e.type.padEnd(14) + (e.session || '') + '  ' + JSON.stringify(e.data).slice(0, 140)).join('\n') || '(no lifecycle events)'); break; }
     const st = LC.replay(events);
     const next = LC.allowedNext(st);

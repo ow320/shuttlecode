@@ -662,21 +662,40 @@ DEPLOYING | DEPLOYED | PRODUCTION_VERIFIED -> ROLLED_BACK
 | PLANNED | `workorder plan` recorded numbered acceptance criteria (hashed) and a risk tier |
 | VERIFYING | `--head <40-hex sha>` of the work under verification |
 | REPAIR_REQUIRED | at least one open `finding` (each cites a criterion and a `path:line`) |
-| CERTIFIED | a `certificate` event bound to the current head, AC hash and policy version, citing `evidence` events. Every cited check must have run **at that head**, through `workorder evidence -- <cmd>`, with outcome PASS. A non-zero exit, skipped/todo tests, exit 21 (NOT RUN) or a command that cannot start never passes. No open findings. For standard and critical work, the certifying session and every reviewer differ from every session that moved the work to EXECUTING. Critical work also needs a QA PASS review |
-| AWAITING_PRODUCTION_APPROVAL | staging evidence for the certified sha (required for critical work), or `--reason` why there is no staging |
-| DEPLOYING | an `owner-decision` (APPROVE_PRODUCTION, the Owner's quoted words) for exactly the certified sha, project and environment. It must not be expired, must not predate the certificate, and is **single use** |
-| DEPLOYED / PRODUCTION_VERIFIED | `deployed` and `verified` events for the approved sha; the verification outcome must be PASS |
+| CERTIFIED | a `certificate` event bound to the current head, AC hash and policy version, citing `evidence` events. Every cited check must have run **at that head**, through `workorder evidence -- <cmd>`, with outcome PASS on a tree with no uncommitted tracked changes. These never pass:
 
-Every write names `--session`, a registered, non-terminal session. `--key` makes a write
-idempotent: a retry finds the event it already made. A log that fails
-verification (edited line, broken chain, torn write) is refused with exit `5`
+- a non-zero exit;
+- skipped or todo tests, including TAP `# SKIP`/`# TODO` directives and the `SKIPPED` marker;
+- zero tests or empty output;
+- exit 21 (NOT RUN);
+- a command that cannot start.
+
+No open findings. For standard and critical work, the certifying session and every reviewer differ from every session that moved the work to EXECUTING. Every reviewer must have written to this work order itself. Critical work also needs a QA PASS review |
+| AWAITING_PRODUCTION_APPROVAL | staging evidence for the certified sha (required for critical work), or `--reason` why there is no staging |
+| DEPLOYING | an `owner-decision` (APPROVE_PRODUCTION, the Owner's quoted words) for exactly the certified sha, project and environment. The transition must state `--project` and `--environment`. It must not be expired, must not predate the certificate, and is **single use** |
+| DEPLOYED / PRODUCTION_VERIFIED | `deployed` and `verified` events for the approved sha, project and environment, recorded after the transition they support; the verification outcome must be PASS |
+
+Every write names `--session`, a registered, non-terminal session, and must
+**prove** it is that session: its owner token (`AI_SESSION_TOKEN` or
+`--owner-token`), or being its live process or that process's child. A session
+whose process has died cannot be written as without its token. Risk can only
+rise on a replan. `--key` makes a write
+idempotent: a retry finds the event it already made. After every append, the
+record stores an anchor: the sequence number and hash of the last line. A log
+that fails verification is refused with exit `5`. That covers an edited line,
+a broken chain, a torn write, a tail that no longer matches its anchor, and a
+truncation
 and nothing is appended. A refused transition exits `6`. Legacy records enter
 the lifecycle on their first event. A `PROPOSED` record starts at REQUESTED.
 Any other record starts at its mapped state, marked `unverifiedStart`, because
 its history was never checked.
 
-Limits, stated plainly. An `owner-decision` is written by the session that heard
-the Owner, so the record is only as honest as that session. The deploy scripts
+Limits, stated plainly. These records are files under `.ai/`. A session that
+edits the log *and* its anchor together, or that steals another session's
+token, is not stopped. The chain and anchor make tampering detectable and
+deliberate, not impossible. An `owner-decision`, a `deployed` and a `verified`
+event are written by the session that heard the Owner or ran the deploy, so
+those records are only as honest as that session. The deploy scripts
 do not yet read it (WO-0711 E10). Evidence proves what a command printed and
 returned, not that the command was the right one; choosing the checks is a
 review question.

@@ -83,10 +83,31 @@ function readEvents(aiDir, id) {
   return out;
 }
 
+// The anchor is the (seq, hash) of the last line, written into the work-order
+// record under the mutex after every append. A chain alone cannot see its own
+// tail being edited or cut off; the anchor can. Both files must then be forged
+// together -- this raises the bar, it is not a cryptographic guarantee against
+// a session with write access to .ai/ (README states this).
+function anchorOf(aiDir, id) {
+  const file = eventsFile(aiDir, id);
+  if (!fs.existsSync(file)) return null;
+  const lines = fs.readFileSync(file, 'utf8').split('\n').filter((l) => l.length);
+  return lines.length ? { seq: lines.length, hash: sha256(lines[lines.length - 1]) } : null;
+}
+function checkAnchor(aiDir, id, events, record) {
+  const a = record && record.lifecycle && record.lifecycle.anchor;
+  if (!a) return; // written before anchors existed (WO-0716 r1); the next write anchors it
+  if (events.length < a.seq) throw new ChainError(id + ': event log has ' + events.length + ' events, the anchor says ' + a.seq + ' (truncated)');
+  const lines = fs.readFileSync(eventsFile(aiDir, id), 'utf8').split('\n').filter((l) => l.length);
+  if (sha256(lines[a.seq - 1]) !== a.hash) throw new ChainError(id + ': event ' + a.seq + ' no longer matches its anchor (edited)');
+  if (events.length > a.seq) throw new ChainError(id + ': ' + (events.length - a.seq) + ' event(s) beyond the anchor were not written by workorder');
+}
+
 /** Append one event. Caller holds the coordination mutex. Returns the event. */
 function appendEvent(aiDir, id, events, type, session, data, idempotencyKey) {
   if (idempotencyKey) {
     const dup = events.find((e) => e.key === idempotencyKey);
+    if (dup && dup.type !== type) throw new Error('--key ' + idempotencyKey + ' was already used by event ' + dup.seq + ' (' + dup.type + ')');
     if (dup) return { event: dup, existing: true };
   }
   const file = eventsFile(aiDir, id);
@@ -144,11 +165,18 @@ function gitHead(cwd) {
 // vitest/jest ("2 skipped", "1 todo", "3 pending"), "skipped: 2" / "skipped=2".
 const SKIP_PATTERNS = [/#\s*skip(?:ped)?\s+(\d+)/gi, /(\d+)\s+skipped\b/gi, /\bskipped[:=]\s*(\d+)/gi,
   /(?:^|[^\w#])skipped\s+(\d+)/gim, /#\s*todo\s+(\d+)/gi, /(?:^|[^\w#])todo\s+(\d+)/gim, /(\d+)\s+(?:todo|pending)\b/gi];
+// TAP directives ("ok 3 - x # SKIP", "not ok 4 - y # TODO") and a bare
+// upper-case SKIPPED marker count one each.
+const SKIP_LINE_PATTERNS = [/^\s*(?:not\s+)?ok\b[^\n]*#\s*(?:SKIP|TODO)\b/gim, /\bSKIPPED\b/g];
 function countSkips(text) {
   let n = 0;
   for (const re of SKIP_PATTERNS) for (const m of text.matchAll(re)) n += Number(m[1]) || 0;
+  for (const re of SKIP_LINE_PATTERNS) n += (text.match(re) || []).length;
   return n;
 }
+// A run that exercised nothing proves nothing: no output, or a zero test count.
+const NO_TESTS_PATTERNS = [/(?:^|[^\w])tests?\s*[:=]?\s+0\b(?!\s*(?:fail|skip|todo))/im, /\b0\s+(?:tests?|passing)\b/i, /no tests? (?:found|ran|to run)/i];
+function noTests(text) { return !text.trim() || NO_TESTS_PATTERNS.some((re) => re.test(text)); }
 
 /** Run a check and describe it as evidence. Never throws for a failing command. */
 function runEvidence(aiDir, id, seqHint, name, cmd, cwd) {
@@ -158,13 +186,17 @@ function runEvidence(aiDir, id, seqHint, name, cmd, cwd) {
   const exit = r.error ? null : r.status;
   const skipped = countSkips(output);
   // Exit 21 is the guarded-command contract for NOT RUN (.ai/README.md).
-  const outcome = r.error ? 'NOT_RUN' : exit === 21 ? 'NOT_RUN' : exit !== 0 ? 'FAIL' : skipped > 0 ? 'SKIPPED' : 'PASS';
+  const outcome = r.error ? 'NOT_RUN' : exit === 21 ? 'NOT_RUN' : exit !== 0 ? 'FAIL' : skipped > 0 ? 'SKIPPED'
+    : noTests(output) ? 'NO_TESTS' : 'PASS';
+  // Tracked modifications mean the check did not run against the recorded head.
+  let dirty = null;
+  try { dirty = execFileSync('git', ['status', '--porcelain', '--untracked-files=no'], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim().length > 0; } catch { dirty = null; }
   const logDir = path.join(aiDir, 'work-orders', 'evidence');
   fs.mkdirSync(logDir, { recursive: true });
   const logFile = path.join(logDir, id + '-' + seqHint + '-' + name.replace(/[^A-Za-z0-9._-]/g, '_') + '.log');
   fs.writeFileSync(logFile, output);
   return { name, cmd, cwd, exit, signal: r.signal || null, error: r.error ? String(r.error.message) : null, outcome, skipped,
-    outputSha256: sha256(output), log: path.relative(path.dirname(aiDir), logFile), head: gitHead(cwd),
+    outputSha256: sha256(output), log: path.relative(path.dirname(aiDir), logFile), head: gitHead(cwd), dirty,
     durationMs: Date.now() - started, tail: output.split('\n').slice(-15).join('\n') };
 }
 
@@ -210,15 +242,21 @@ function checkTransition(st, events, to, req) {
   } else if (to === 'DEPLOYED') {
     const ev = bySeq.get(Number(req.deployedEvent));
     const appr = bySeq.get(st.approval);
+    const since = lastSeq(bySeq, (e) => e.type === 'transition' && e.data.to === 'DEPLOYING');
     if (!ev || ev.type !== 'deployed') err = '--deployed-event must name a deployed event';
+    else if (ev.seq < since) err = 'the deployed event predates this deployment';
     else if (ev.data.sha !== appr.data.sha) err = 'deployed ' + ev.data.sha + ' but approval was for ' + appr.data.sha;
+    else if (ev.data.project !== appr.data.project || ev.data.environment !== appr.data.environment) err = 'deployed to ' + ev.data.project + '/' + ev.data.environment + ' but approval was for ' + appr.data.project + '/' + appr.data.environment;
     else data.deployedEvent = ev.seq;
   } else if (to === 'PRODUCTION_VERIFIED') {
     const ev = bySeq.get(Number(req.verifiedEvent));
     const dep = [...events].reverse().find((e) => e.type === 'transition' && e.data.to === 'DEPLOYED');
     const depSha = dep && bySeq.get(dep.data.deployedEvent).data.sha;
+    const depEv = dep && bySeq.get(dep.data.deployedEvent);
     if (!ev || ev.type !== 'verified') err = '--verified-event must name a verified event';
+    else if (ev.seq < dep.seq) err = 'the verified event predates the deployment';
     else if (ev.data.sha !== depSha) err = 'verification is for ' + ev.data.sha + ', deployed sha is ' + depSha;
+    else if (ev.data.project !== depEv.data.project || ev.data.environment !== depEv.data.environment) err = 'verification is for ' + ev.data.project + '/' + ev.data.environment + ', not where it was deployed';
     else if (ev.data.outcome !== 'PASS') err = 'production verification outcome is ' + ev.data.outcome;
     else data.verifiedEvent = ev.seq;
   }
@@ -241,12 +279,16 @@ function checkCertificate(st, bySeq, req, data) {
     if (!ev || ev.type !== 'evidence' || ev.data.kind !== 'check') return 'evidence ' + s + ' is not a check evidence event';
     if (ev.data.outcome !== 'PASS') return 'evidence ' + s + ' (' + ev.data.name + ') is ' + ev.data.outcome;
     if (ev.data.head !== st.head) return 'evidence ' + s + ' ran at ' + ev.data.head + ', not ' + st.head;
+    if (ev.data.dirty !== false) return 'evidence ' + s + ' ran on a tree with uncommitted tracked changes (or git status failed)';
   }
   if (st.risk !== 'routine') {
     if (st.authors.has(cert.session)) return 'the certifying session ' + cert.session + ' authored this work (author != verifier)';
     const reviews = c.reviews || [];
     if (!reviews.length) return st.risk + ' work needs at least one recorded review';
     for (const r of reviews) if (st.authors.has(r.session)) return 'reviewer ' + r.session + ' authored this work';
+    // A reviewer is real only if it wrote to this log itself (every write is authenticated).
+    const writers = new Set([...bySeq.values()].map((e) => e.session));
+    for (const r of reviews) if (!writers.has(r.session)) return 'reviewer ' + r.session + ' has written nothing to this work order';
     if (st.risk === 'critical' && !reviews.some((r) => r.role === 'QA' && r.verdict === 'PASS')) return 'critical work needs a QA PASS review';
   }
   if (st.openFindings.size) return 'open findings must be disposed first: ' + [...st.openFindings.keys()].join(', ');
@@ -262,8 +304,9 @@ function checkApproval(st, events, bySeq, req, data) {
   if (a.decision !== 'APPROVE_PRODUCTION') return 'owner decision is ' + a.decision;
   if (!cert || a.sha !== cert.data.head) return 'approval is for ' + a.sha + ', certified head is ' + (cert && cert.data.head);
   if (!a.project || !a.environment) return 'approval must name its project and environment';
-  if (req.project && req.project !== a.project) return 'approval is for project ' + a.project;
-  if (req.environment && req.environment !== a.environment) return 'approval is for environment ' + a.environment;
+  if (!req.project || !req.environment) return 'DEPLOYING names --project and --environment, and they must match the approval';
+  if (req.project !== a.project) return 'approval is for project ' + a.project;
+  if (req.environment !== a.environment) return 'approval is for environment ' + a.environment;
   if (a.expiresAt && Date.parse(a.expiresAt) < Date.now()) return 'approval expired at ' + a.expiresAt;
   if (appr.seq < st.certificate) return 'approval predates the current certificate';
   if (events.some((e) => e.type === 'transition' && e.data.approvalSeq === appr.seq)) return 'approval ' + appr.seq + ' was already used';
@@ -277,5 +320,5 @@ function lastSeq(bySeq, pred) {
   return n;
 }
 
-module.exports = { POLICY_VERSION, RISKS, STATES, TERMINAL, EVENT_TYPES, LEGACY, FROM_LEGACY, ChainError,
+module.exports = { anchorOf, checkAnchor, noTests, POLICY_VERSION, RISKS, STATES, TERMINAL, EVENT_TYPES, LEGACY, FROM_LEGACY, ChainError,
   sha256, eventsFile, readEvents, appendEvent, replay, allowedNext, checkTransition, runEvidence, countSkips, gitHead };
