@@ -1,0 +1,6 @@
+{
+  "checkpointAtPercent": 40,
+  "renewAtPercent": 55,
+  "neverBeyondPercent": 85,
+  "note": "WO-0733, measured 2026-12-04: a fresh session starts at ~66k tokens of fixed overhead (tools, system prompt, memory, skills) + the brief; native compaction kept 93k after reading the full 566k context once, and context regrew ~3k per call. Renew at task boundaries; compaction is the fallback when no safe boundary exists. Percent is of the session's context window (get_usage). Raw tokens are not the subscription's accounting; treat these as conservative proxies."
+}

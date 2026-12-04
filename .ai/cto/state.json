@@ -1,0 +1,46 @@
+{
+  "objectives": [
+    {
+      "text": "Certification recovery of WO-0727/0728 (Owner-authorized 2026-12-04, events 24): fresh planner revalidates requirements/AC/evidence, re-plans, assigns; reuse valid QA evidence",
+      "since": "2026-12-04T15:25:51.976Z"
+    },
+    {
+      "text": "WO-0732: make L-001 executable (planner=author refused before implementation, proportionate to tier)",
+      "since": "2026-12-04T15:25:51.976Z"
+    },
+    {
+      "text": "WO-0731: deploy safety before the first gated release (stop on signal between production steps; predeploy refusal is not a partial; no legacy bypass of Owner authorization regardless of date)",
+      "since": "2026-12-04T15:25:51.976Z"
+    },
+    {
+      "text": "Keep CTO context lean (WO-0733); conserve subscription (weekly 63% used at 2026-12-04 15:20Z): no research, no ForgedBench, no large reviews",
+      "since": "2026-12-04T15:25:51.976Z"
+    }
+  ],
+  "activeWorkOrders": [
+    "WO-0727",
+    "WO-0728",
+    "WO-0731",
+    "WO-0732",
+    "WO-0733"
+  ],
+  "ownerDecisions": [],
+  "followUps": [
+    {
+      "id": 1,
+      "text": "After the first authorized, PRODUCTION_VERIFIED gated release: confirm REQUIRE_WORK_ORDER enforcement in production use",
+      "since": "2026-12-04T15:25:51.976Z"
+    },
+    {
+      "id": 2,
+      "text": "Deferred by the Owner until context efficiency is operational: ForgedBench, framework research, orchestration, dashboards",
+      "since": "2026-12-04T15:25:51.976Z"
+    }
+  ],
+  "next": [
+    "Launch ONE fresh forged-planner agent (model sonnet): revalidate WO-0727/0728 AC vs Owner requirements and evidence; plan WO-0732 and WO-0731 before anyone executes them",
+    "Implement WO-0732 and WO-0731 as engineer session (not the planner); continue the existing QA reviewer only if its context is still efficient, else one forged-qa (sonnet; opus only for the WO-0731 deploy review if judgment demands)",
+    "After certification: merge feature/deploy-safety-wo0727 (+WO-0731) into forged main, Actions-usage check, push; no production deploy"
+  ],
+  "updatedAt": "2026-12-04T15:25:51.976Z"
+}

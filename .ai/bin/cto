@@ -1,0 +1,153 @@
+#!/usr/bin/env node
+'use strict';
+// cto -- the CTO's operational state, kept outside any conversation (WO-0733).
+//
+//   cto brief [--budget KB]           compact start-up package for a fresh CTO session (default <= 6 KB)
+//   cto checkpoint [--objective T] [--add-wo WO-N] [--drop-wo WO-N] [--decision TEXT] [--resolve N]
+//                  [--follow-up TEXT] [--done N] [--done-objective N] [--clear-objectives] [--next TEXT]...
+//                  [--note TEXT] [--session ID]
+//                                    update .ai/cto/state.json atomically; append the detail to journal.jsonl
+//   cto budget --context-percent P    what to do now: CONTINUE | CHECKPOINT | RENEW (from .ai/cto/budget.json)
+//   cto journal [--last N]            tail of the detailed journal (kept out of the brief)
+//
+// The brief carries identity and authority as POINTERS (files to read on demand), the current objectives,
+// the live lifecycle state of the active work orders only, pending Owner decisions, follow-ups, the
+// always-on lessons and the retrieval commands. It never inlines research, engineering docs, history or
+// unrelated work orders. Detailed history goes to journal.jsonl, read only when needed.
+const fs = require('fs');
+const path = require('path');
+const { spawnSync } = require('child_process');
+
+const AI = process.env.AI_DIR ? path.resolve(process.env.AI_DIR) : path.resolve(__dirname, '..');
+const DIR = path.join(AI, 'cto');
+const STATE = path.join(DIR, 'state.json');
+const JOURNAL = path.join(DIR, 'journal.jsonl');
+const BUDGET = path.join(DIR, 'budget.json');
+const args = process.argv.slice(2);
+const cmd = args[0];
+const all = (n) => { const out = []; for (let i = 0; i < args.length; i++) if (args[i] === '--' + n) out.push(args[i + 1]); return out; };
+const one = (n) => all(n).pop();
+const die = (code, m) => { console.error('cto: ' + m); process.exit(code); };
+const bytes = (s) => Buffer.byteLength(s);
+
+function load() {
+  try { return JSON.parse(fs.readFileSync(STATE, 'utf8')); } catch (e) {
+    if (e.code === 'ENOENT') return { objectives: [], activeWorkOrders: [], ownerDecisions: [], followUps: [], next: [], updatedAt: null };
+    die(3, 'state unreadable: ' + e.message);
+  }
+}
+function save(st) {
+  fs.mkdirSync(DIR, { recursive: true });
+  const tmp = STATE + '.tmp-' + process.pid;
+  fs.writeFileSync(tmp, JSON.stringify(st, null, 2) + '\n');
+  fs.renameSync(tmp, STATE);
+}
+const budgetCfg = () => {
+  const d = { checkpointAtPercent: 40, renewAtPercent: 55, neverBeyondPercent: 85, note: '' };
+  try { return { ...d, ...JSON.parse(fs.readFileSync(BUDGET, 'utf8')) }; } catch { return d; }
+};
+
+if (cmd === 'checkpoint') {
+  const st = load();
+  const at = new Date().toISOString();
+  const entry = { at, session: one('session') || process.env.AI_SESSION_ID || null, changes: [] };
+  for (const o of all('objective')) { st.objectives.push({ text: o, since: at }); entry.changes.push('objective+ ' + o); }
+  for (const w of all('add-wo')) { if (!/^WO-\d{4}$/.test(w)) die(2, 'bad --add-wo ' + w); if (!st.activeWorkOrders.includes(w)) st.activeWorkOrders.push(w); entry.changes.push('wo+ ' + w); }
+  for (const w of all('drop-wo')) { st.activeWorkOrders = st.activeWorkOrders.filter((x) => x !== w); entry.changes.push('wo- ' + w); }
+  for (const d of all('decision')) { const id = 1 + Math.max(0, ...st.ownerDecisions.map((x) => x.id)); st.ownerDecisions.push({ id, text: d, since: at }); entry.changes.push('decision+ ' + id + ' ' + d); }
+  for (const r of all('resolve')) { const n = Number(r); const hit = st.ownerDecisions.find((x) => x.id === n); if (!hit) die(2, 'no decision ' + r); st.ownerDecisions = st.ownerDecisions.filter((x) => x.id !== n); entry.changes.push('decision- ' + n + ' ' + hit.text); }
+  for (const f of all('follow-up')) { const id = 1 + Math.max(0, ...st.followUps.map((x) => x.id)); st.followUps.push({ id, text: f, since: at }); entry.changes.push('follow-up+ ' + id); }
+  for (const r of all('done')) { const n = Number(r); st.followUps = st.followUps.filter((x) => x.id !== n); entry.changes.push('follow-up- ' + n); }
+  for (const r of all('done-objective')) { const n = Number(r); const o = st.objectives[n - 1]; if (!o) die(2, 'no objective ' + r); st.objectives.splice(n - 1, 1); entry.changes.push('objective- ' + o.text); }
+  if (all('next').length) { st.next = all('next'); entry.changes.push('next = ' + st.next.join(' | ')); }
+  if (args.includes('--clear-objectives')) { st.objectives = []; entry.changes.push('objectives cleared'); }
+  const note = one('note'); if (note) entry.note = note;
+  st.updatedAt = at;
+  save(st);
+  fs.appendFileSync(JOURNAL, JSON.stringify(entry) + '\n');
+  console.log('checkpoint ' + at + ' (' + entry.changes.length + ' change(s))');
+  process.exit(0);
+}
+
+if (cmd === 'budget') {
+  const p = Number(one('context-percent'));
+  if (!(p >= 0 && p <= 100)) die(2, '--context-percent 0..100 (read it with the app usage tool / get_usage)');
+  const b = budgetCfg();
+  const action = p >= b.renewAtPercent ? 'RENEW' : p >= b.checkpointAtPercent ? 'CHECKPOINT' : 'CONTINUE';
+  const why = { CONTINUE: 'below ' + b.checkpointAtPercent + '%',
+    CHECKPOINT: 'record decisions/evidence/next actions now (cto checkpoint); keep working',
+    RENEW: 'at the next safe task boundary: checkpoint, file handoffs, then start a fresh CTO session from `cto brief`. Never stop mid-operation; if no boundary comes before ' + b.neverBeyondPercent + '%, let native compaction run instead.' }[action];
+  console.log(action + ' (context ' + p + '%): ' + why);
+  process.exit(0);
+}
+
+if (cmd === 'journal') {
+  let lines = [];
+  try { lines = fs.readFileSync(JOURNAL, 'utf8').trim().split('\n').filter(Boolean); } catch { /* none */ }
+  const n = Number(one('last') || 10);
+  for (const l of lines.slice(-n)) console.log(l);
+  process.exit(0);
+}
+
+if (cmd === 'brief') {
+  const st = load();
+  const budget = Math.floor(Number(one('budget') || 6) * 1024);
+  const b = budgetCfg();
+  const woLine = (id) => {
+    const r = spawnSync(process.execPath, [path.join(__dirname, 'workorder'), 'state', id, '--json'], { encoding: 'utf8', env: process.env });
+    let rec = {};
+    try { rec = JSON.parse(fs.readFileSync(path.join(AI, 'work-orders', id + '.json'), 'utf8')); } catch { /* */ }
+    let j = null; try { j = JSON.parse(r.stdout); } catch { /* */ }
+    const title = String(rec.title || '').slice(0, 110);
+    if (!j || j.result !== 'OK' || !j.state) return '- ' + id + '  ' + (rec.status || '?') + '  ' + title;
+    const open = Array.isArray(j.openFindings) ? j.openFindings.length : 0;
+    return '- ' + id + '  ' + j.state + (j.risk ? '  ' + j.risk : '') + (open ? '  open findings ' + open : '') + '  ' + title;
+  };
+  let alwaysLessons = [];
+  try { alwaysLessons = (JSON.parse(fs.readFileSync(path.join(AI, 'lessons.json'), 'utf8')).lessons || []).filter((l) => l.always); } catch { /* */ }
+  const parts = [
+    '# CTO brief (' + new Date().toISOString().slice(0, 16) + 'Z; state ' + (st.updatedAt || 'never checkpointed') + ')',
+    '',
+    '## Who you are',
+    'You are the Forged CTO session: you own technical execution end to end for the Owner. Authority, escalation list and',
+    'reporting rules are in the workspace CLAUDE.md (already loaded) and `forged/company/roles/cto.md` "Permanent operating',
+    'directive" (read only the part you need). Owner silence approves nothing; production deploys, destructive production',
+    'changes and new spend need the Owner. Independent QA certifies material work; never its builder.',
+    '',
+    '## Objectives',
+    ...(st.objectives.length ? st.objectives.map((o, i) => (i + 1) + '. ' + o.text) : ['(none recorded)']),
+    '',
+    '## Active work orders (live lifecycle state)',
+    ...(st.activeWorkOrders.length ? st.activeWorkOrders.map(woLine) : ['(none)']),
+    '',
+    '## Waiting on the Owner',
+    ...(st.ownerDecisions.length ? st.ownerDecisions.map((d) => '- [' + d.id + '] ' + d.text) : ['(nothing)']),
+    '',
+    '## Next actions',
+    ...(st.next && st.next.length ? st.next.map((n) => '- ' + n) : ['(none recorded)']),
+    '',
+    '## Follow-ups',
+    ...(st.followUps.length ? st.followUps.map((f) => '- [' + f.id + '] ' + f.text) : ['(none)']),
+    '',
+    '## Always-on lessons',
+    ...alwaysLessons.map((l) => '- ' + l.id + ': ' + l.text),
+    '',
+    '## Context discipline (budget: .ai/cto/budget.json)',
+    '- Check context with the app usage tool at task boundaries, then `.ai/bin/cto budget --context-percent P`.',
+    '- Checkpoint at ' + b.checkpointAtPercent + '%; renew into a fresh session at the next safe boundary after ' + b.renewAtPercent + '%.',
+    '- Keep large outputs in files and read slices; pipe long command output through tail/grep.',
+    '- Do not load research, engineering docs or other work orders unless the task needs them.',
+    '',
+    '## Retrieve on demand (do not preload)',
+    '- `.ai/bin/context WO-NNNN`: one work order (AC, state, findings, scope, handoff, lessons).',
+    '- `.ai/bin/status | head -40`, `.ai/bin/workorder state|events WO-NNNN`, `.ai/bin/cto journal --last 10`.',
+    '- `.ai/bin/usage-report --transcript <jsonl>`: measured token use. Agents: `forged-qa`, `forged-engineer`, `forged-planner` (name the model).',
+    '- Detail: `forged/docs/engineering-engine/README.md` (status), `.ai/README.md` (protocol).',
+  ];
+  let text = parts.join('\n') + '\n';
+  if (bytes(text) > budget) text = text.slice(0, budget - 60) + '\n… brief cut at the ' + (budget / 1024) + ' KB budget; see .ai/cto/state.json\n';
+  process.stdout.write(text);
+  process.exit(0);
+}
+
+die(2, 'usage: cto brief|checkpoint|budget|journal (see header)');

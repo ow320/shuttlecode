@@ -1,0 +1,32 @@
+#!/usr/bin/env node
+'use strict';
+// Tests for .ai/bin/cto (WO-0733). Disposable AI_DIR in os.tmpdir().
+const fs = require('fs'), os = require('os'), path = require('path');
+const { spawnSync } = require('child_process');
+const CTO = path.join(__dirname, 'cto');
+const ai = fs.mkdtempSync(path.join(os.tmpdir(), 'ctotest-'));
+fs.mkdirSync(path.join(ai, 'work-orders'));
+fs.writeFileSync(path.join(ai, 'lessons.json'), JSON.stringify({ lessons: [{ id: 'L-001', always: true, text: 'ALWAYS-LESSON' }, { id: 'L-002', text: 'PATH-ONLY' }] }));
+const run = (...a) => spawnSync(process.execPath, [CTO, ...a], { encoding: 'utf8', env: { ...process.env, AI_DIR: ai } });
+let pass = 0, total = 0;
+const t = (n, ok) => { total++; if (ok) pass++; console.log((ok ? 'PASS  ' : 'FAIL  ') + n); };
+const empty = run('brief');
+t('brief works with no state', empty.status === 0 && empty.stdout.includes('(none recorded)') && empty.stdout.includes('ALWAYS-LESSON') && !empty.stdout.includes('PATH-ONLY'));
+t('checkpoint adds objective, WO, decision, follow-up, next', run('checkpoint', '--objective', 'OBJ-1', '--add-wo', 'WO-0001', '--decision', 'DEC-1', '--follow-up', 'FU-1', '--next', 'NEXT-1', '--note', 'n').status === 0);
+const b = run('brief').stdout;
+t('brief shows them (unknown WO listed, not fatal)', b.includes('1. OBJ-1') && b.includes('- WO-0001') && b.includes('[1] DEC-1') && b.includes('[1] FU-1') && b.includes('- NEXT-1'));
+t('resolve / done / drop / done-objective remove entries', run('checkpoint', '--resolve', '1', '--done', '1', '--drop-wo', 'WO-0001', '--done-objective', '1').status === 0
+  && !run('brief').stdout.match(/OBJ-1|DEC-1|FU-1|WO-0001/));
+t('bad input refused, state unchanged', run('checkpoint', '--add-wo', 'nope').status === 2 && run('checkpoint', '--resolve', '9').status === 2);
+const j = fs.readFileSync(path.join(ai, 'cto', 'journal.jsonl'), 'utf8').trim().split('\n');
+t('journal keeps the detail (2 entries)', j.length === 2 && JSON.parse(j[0]).note === 'n');
+for (let i = 0; i < 200; i++) run('checkpoint', '--follow-up', 'long follow-up text '.repeat(10));
+const big = run('brief', '--budget', '2').stdout;
+t('brief respects its byte budget', Buffer.byteLength(big) <= 2048 && big.includes('brief cut'));
+t('budget actions', /^CONTINUE/.test(run('budget', '--context-percent', '10').stdout) && /^CHECKPOINT/.test(run('budget', '--context-percent', '45').stdout)
+  && /^RENEW/.test(run('budget', '--context-percent', '60').stdout) && run('budget').status === 2);
+fs.writeFileSync(path.join(ai, 'cto', 'budget.json'), JSON.stringify({ checkpointAtPercent: 10, renewAtPercent: 20 }));
+t('budget is configurable', /^RENEW/.test(run('budget', '--context-percent', '25').stdout));
+fs.rmSync(ai, { recursive: true, force: true });
+console.log(pass + '/' + total + ' passed');
+process.exit(pass === total ? 0 : 1);
