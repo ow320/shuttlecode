@@ -229,12 +229,14 @@ function lifecycleWrite(kind) {
       const src = opt('approval-token');
       let token = src;
       try { if (src && fs.existsSync(src)) token = fs.readFileSync(src, 'utf8').trim(); } catch { /* treat as the token itself */ }
-      const v = OA.verifyToken(token, { trustedKeyText: OA.trustedKeyText(), expect: { workOrder: arg } });
+      const pin = OA.pinStatus();
+      if (pin.problem) die(2, 'INVALID', 'cannot verify the Owner approval token: ' + pin.problem);
+      const v = OA.verifyToken(token, { trustedKeyText: pin.text, expect: { workOrder: arg } });
       if (!v.ok) die(2, 'INVALID', 'the Owner approval token is not valid for ' + arg + ': ' + v.problems.join('; '));
       const p = v.payload;
       const fromToken = { decision: p.kind, ...(p.kind === 'AUTHORIZE_CERTIFICATION_RECOVERY' ? { scope: p.workOrder } : {}),
         ...(p.sha ? { sha: p.sha } : {}), ...(p.project ? { project: p.project } : {}), ...(p.environment ? { environment: p.environment } : {}),
-        ...(p.quote ? { quote: p.quote } : {}), expiresAt: p.expiresAt, approvalToken: token, approvalKeyId: OA.keyIdOf(OA.trustedKeyText()) };
+        ...(p.quote ? { quote: p.quote } : {}), expiresAt: p.expiresAt, approvalToken: token, approvalKeyId: OA.keyIdOf(pin.text) };
       for (const [k, val] of Object.entries(fromToken)) if (k !== 'approvalKeyId' && data[k] !== undefined && data[k] !== val) die(2, 'INVALID', '--data-json says ' + k + ' ' + JSON.stringify(data[k]) + ' but the signed approval says ' + JSON.stringify(val));
       Object.assign(data, fromToken);
       if (!data.quote) data.quote = p.quote || '(signed Owner approval ' + p.nonce.slice(0, 8) + ')';

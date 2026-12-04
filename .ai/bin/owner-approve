@@ -62,9 +62,24 @@ const readOr = (f) => { try { return fs.readFileSync(f, 'utf8'); } catch { retur
 
 switch (cmd) {
   case 'setup': {
-    if (fs.existsSync(KEY_ENC) && !has('rotate')) die(1, 'an Owner key already exists at ' + KEY_ENC + ' (key ' + OA.keyIdOf(readOr(KEY_PUB) || '') + '). To replace it: owner-approve setup --rotate (every pinned copy must then be updated through a work order, and a release verifies against the key of the last release).');
+    const ROTATE = has('rotate');
+    const pins = argv.reduce((a, x, i) => (x === '--pin' && argv[i + 1] ? [...a, argv[i + 1]] : a), []);
+    const pinFiles = pins.length ? pins : [OA.PINNED_KEY_FILE];
+    if (fs.existsSync(KEY_ENC) && !ROTATE) die(1, 'an Owner key already exists at ' + KEY_ENC + ' (key ' + OA.keyIdOf(readOr(KEY_PUB) || '') + '). To replace it: owner-approve setup --rotate (needs the CURRENT passphrase; every pinned copy must then be updated through a work order, and a release verifies against the key of the last release).');
+    // QA737-F2: a first setup never overwrites an existing pin; only a rotation proven with the current passphrase does.
+    if (!ROTATE) for (const f of pinFiles) if ((readOr(f) || '').trim()) die(1, f + ' already pins key ' + (OA.keyIdOf(readOr(f)) || 'UNREADABLE') + '; setup refuses to replace a pin. A rotation (owner-approve setup --rotate) needs the current passphrase.');
+    if (ROTATE && !fs.existsSync(KEY_ENC)) die(1, 'nothing to rotate: no Owner key at ' + KEY_ENC);
     const fd = openTty();
-    fs.writeSync(fd, 'Forged Owner approval key setup.\nChoose a passphrase (at least 12 characters). It is never stored; you type it for each approval.\n');
+    if (ROTATE) {
+      // QA737-F2: prove the current key first, and keep it.
+      const cur = ask(fd, 'CURRENT passphrase (rotation): ', true);
+      try { OA.decryptPrivateKey(fs.readFileSync(KEY_ENC, 'utf8'), cur); } catch (e) { die(1, 'rotation refused: ' + e.message + '; the existing key is unchanged'); }
+      const stamp = new Date().toISOString().replace(/[:.]/g, '');
+      fs.copyFileSync(KEY_ENC, KEY_ENC + '.' + stamp + '.bak');
+      if (fs.existsSync(KEY_PUB)) fs.copyFileSync(KEY_PUB, KEY_PUB + '.' + stamp + '.bak');
+      fs.writeSync(fd, 'Current key kept as ' + KEY_ENC + '.' + stamp + '.bak\n');
+    }
+    fs.writeSync(fd, 'Forged Owner approval key setup.\nChoose a' + (ROTATE ? ' NEW' : '') + ' passphrase (at least 12 characters). It is never stored; you type it for each approval.\n');
     const p1 = ask(fd, 'Passphrase: ', true);
     if (p1.length < 12) die(1, 'the passphrase must be at least 12 characters');
     if (ask(fd, 'Again: ', true) !== p1) die(1, 'the passphrases differ');
@@ -72,8 +87,7 @@ switch (cmd) {
     const pub = publicKey.export({ type: 'spki', format: 'pem' });
     writeAtomic(KEY_ENC, OA.encryptPrivateKey(privateKey, p1), 0o600);
     writeAtomic(KEY_PUB, pub, 0o644);
-    const pins = argv.reduce((a, x, i) => (x === '--pin' && argv[i + 1] ? [...a, argv[i + 1]] : a), []);
-    for (const f of pins.length ? pins : [OA.PINNED_KEY_FILE]) writeAtomic(f, pub, 0o644);
+    for (const f of pinFiles) writeAtomic(f, pub, 0o644);
     const id = OA.keyIdOf(pub);
     console.log('Owner key ' + id + ' created.\n  private (encrypted): ' + KEY_ENC + '\n  public:              ' + KEY_PUB +
       '\n  pinned for the work-order lifecycle: ' + (pins.length ? pins.join(', ') : OA.PINNED_KEY_FILE) +
@@ -112,7 +126,7 @@ switch (cmd) {
   }
 
   case 'check': {
-    const rows = [['your key (' + KEY_PUB + ')', readOr(KEY_PUB)], ['workspace pin (' + OA.PINNED_KEY_FILE + ')', OA.trustedKeyText()], ['forged pin (' + FORGED_PIN + ')', readOr(FORGED_PIN)]];
+    const rows = [['your key (' + KEY_PUB + ')', readOr(KEY_PUB)], ['workspace pin, committed (' + OA.PINNED_KEY_FILE + ')', OA.trustedKeyText()], ['forged pin (' + FORGED_PIN + ')', readOr(FORGED_PIN)]];
     const ids = rows.map(([, t]) => (t ? OA.keyIdOf(t) || 'UNREADABLE' : 'none'));
     rows.forEach(([n], i) => console.log(ids[i].padEnd(18) + n));
     const allSame = ids.every((x) => x === ids[0] && x !== 'none' && x !== 'UNREADABLE');

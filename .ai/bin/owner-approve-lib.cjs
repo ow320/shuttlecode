@@ -103,10 +103,27 @@ function verifyToken(token, { trustedKeyText, expect = {}, now = new Date() }) {
   return { ok: problems.length === 0, problems, payload: p };
 }
 
-/** The pinned public key next to this file, or null. A key passed in from the environment is never trusted. */
-function trustedKeyText() {
-  try { return fs.readFileSync(PINNED_KEY_FILE, 'utf8'); } catch { return null; }
+/**
+ * The pinned public key next to this file, AS COMMITTED at the HEAD of the repository that holds it (QA737-F2):
+ * an uncommitted pin, or a working-tree pin that differs from the committed one, is not trusted. A key passed in
+ * from the environment is never trusted.
+ * @returns {{ text: string|null, problem: string|null }}
+ */
+function pinStatus() {
+  const { execFileSync } = require('child_process');
+  const git = (args, cwd) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  let wt = null;
+  try { wt = fs.readFileSync(PINNED_KEY_FILE, 'utf8'); } catch { wt = null; }
+  let top;
+  try { top = fs.realpathSync(git(['rev-parse', '--show-toplevel'], __dirname).trim()); } catch { return { text: null, problem: 'no trusted Owner approval key is pinned (' + PINNED_KEY_FILE + ' is not in a git repository; the pin must be committed)' }; }
+  const rel = path.relative(top, path.join(fs.realpathSync(__dirname), path.basename(PINNED_KEY_FILE))).split(path.sep).join('/');
+  let committed = null;
+  try { committed = git(['show', 'HEAD:' + rel], top); } catch { committed = null; }
+  if (!committed) return { text: null, problem: 'no trusted Owner approval key is pinned (' + rel + (wt ? ' exists but is not committed; an uncommitted pin is not trusted — the CTO commits it through a work order' : ' is missing') + ')' };
+  if (wt !== committed) return { text: null, problem: 'the Owner key pin ' + rel + ' in the working tree differs from the committed one; an uncommitted pin change is not trusted' };
+  return { text: committed, problem: null };
 }
+function trustedKeyText() { return pinStatus().text; }
 
 function howTo(kind, wo, sha) {
   const approve = kind === 'AUTHORIZE_CERTIFICATION_RECOVERY'
@@ -120,7 +137,14 @@ function howTo(kind, wo, sha) {
  * The authorization test every protected consumer runs on an owner-decision event.
  * @returns {string|null} why it does not authorize, or null
  */
-function ownerAuthorization(event, expect, { trustedKeyText: keyText = trustedKeyText(), now = new Date() } = {}) {
+function ownerAuthorization(event, expect, opts = {}) {
+  const now = opts.now || new Date();
+  let keyText = opts.trustedKeyText;
+  if (keyText === undefined) {
+    const pin = pinStatus();
+    if (pin.problem && event && event.data && event.data.approvalToken) return 'owner-decision ' + event.seq + ' cannot be verified: ' + pin.problem + '. ' + howTo(expect.kind, expect.workOrder, expect.sha);
+    keyText = pin.text;
+  }
   const tok = event && event.data && event.data.approvalToken;
   if (!tok) return 'owner-decision ' + (event && event.seq) + ' carries no Owner approval signature: an owner-decision written by a session is a record, not authorization. ' + howTo(expect.kind, expect.workOrder, expect.sha);
   const v = verifyToken(tok, { trustedKeyText: keyText, expect, now });
@@ -153,4 +177,4 @@ function decryptPrivateKey(text, passphrase) {
 }
 
 module.exports = { PREFIX, CONTEXT, KINDS, MAX_LIFETIME_MS, PINNED_KEY_FILE, publicKeyOf, keyIdOf, buildPayload, signToken, decodeToken,
-  verifyToken, trustedKeyText, ownerAuthorization, nonceOf, howTo, encryptPrivateKey, decryptPrivateKey };
+  verifyToken, trustedKeyText, pinStatus, ownerAuthorization, nonceOf, howTo, encryptPrivateKey, decryptPrivateKey };

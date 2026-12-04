@@ -25,10 +25,15 @@ function binCopy(name, pub) {
   fs.mkdirSync(d);
   for (const f of ['workorder', '_lib.cjs', '_lifecycle.cjs', 'owner-approve-lib.cjs', 'package.json']) fs.copyFileSync(path.join(__dirname, f), path.join(d, f));
   if (pub) fs.writeFileSync(path.join(d, 'owner-approve.pub'), pub);
+  // QA737-F2: the lifecycle trusts the pin as COMMITTED, so each copy is its own git repository.
+  const g = (args) => execFileSync('git', args, { cwd: d, stdio: 'ignore', env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' } });
+  g(['init', '-q']); g(['add', '.']); g(['commit', '-qm', 'bin']);
   return path.join(d, 'workorder');
 }
 const WO_BIN = binCopy('pinned', TEST_PUB);
 const WO_BIN_NOKEY = binCopy('nokey', null);
+const WO_BIN_DIRTY = binCopy('dirty', TEST_PUB); // its pin is replaced in the working tree, not committed
+const WO_BIN_UNCOMMITTED = binCopy('uncommitted', null); // a pin written but never committed
 process.on('exit', () => fs.rmSync(BIN_ROOT, { recursive: true, force: true }));
 /** A token as `owner-approve` would sign it (test key unless another is given). */
 const token = (fields, key = TEST_KEY.privateKey) => OA.signToken(OA.buildPayload({ hours: 24, ...fields }), key);
@@ -743,6 +748,50 @@ c('OA10 owner-approve refuses without a terminal; its key file needs the passphr
   const outbox = fs.existsSync(path.join(home, 'outbox'));
   fs.rmSync(home, { recursive: true, force: true });
   return r.status === 1 && /no terminal/.test(r.stderr) && !outbox && /wrong passphrase/.test(wrong || '') && v.status === 0 && /"ok": true/.test(v.stdout);
+});
+
+c('OA11 QA737-F2: an uncommitted pin, or a working-tree pin that differs from the committed one, is not trusted', (w) => {
+  const { id, h } = awaiting(w);
+  const agentTok = token({ kind: 'APPROVE_PRODUCTION', workOrder: id, sha: h, project: 'p', environment: 'production' }, AGENT_KEY.privateKey);
+  const agentPub = AGENT_KEY.publicKey.export({ type: 'spki', format: 'pem' });
+  fs.writeFileSync(path.join(path.dirname(WO_BIN_DIRTY), 'owner-approve.pub'), agentPub);
+  fs.writeFileSync(path.join(path.dirname(WO_BIN_UNCOMMITTED), 'owner-approve.pub'), agentPub);
+  const inj = ev(w, id, 'owner-decision', { decision: 'APPROVE_PRODUCTION', sha: h, project: 'p', environment: 'production', quote: 'x', approvalToken: agentTok }, C).json.event.seq;
+  w.bin = WO_BIN_DIRTY;
+  const r1 = deploying(w, id, inj);
+  const rec1 = signedDecision(w, id, agentTok);
+  w.bin = WO_BIN_UNCOMMITTED;
+  const r2 = deploying(w, id, inj);
+  return refused(r1, /differs from the committed one/) && rec1.status === 2 && /differs from the committed one/.test(rec1.stdout) &&
+    refused(r2, /exists but is not committed/) && state(w, id).state === 'AWAITING_PRODUCTION_APPROVAL';
+});
+c('OA12 QA737-F2: setup never replaces a pin; --rotate needs the current passphrase and keeps a backup (driven through a pty)', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-wotest-oa-'));
+  const pin = path.join(home, 'pin.pub');
+  fs.writeFileSync(path.join(home, 'key.enc'), OA.encryptPrivateKey(TEST_KEY.privateKey, 'the real owner pass'));
+  fs.writeFileSync(path.join(home, 'key.pub'), TEST_PUB); fs.writeFileSync(pin, TEST_PUB);
+  const bin = path.join(__dirname, 'owner-approve');
+  const env = { ...process.env, FORGED_OWNER_APPROVAL_HOME: home };
+  // `script` gives the command a pseudo-terminal, as an agent can: the passphrase is the only secret.
+  // Each line is typed after a pause, as a person would: input typed ahead of the prompt is discarded by the terminal.
+  const pty = (args, input) => {
+    const typed = input.split('\n').filter(Boolean).map((l) => 'sleep 2; printf "%s\\n" ' + JSON.stringify(l) + ';').join(' ');
+    const cmd = '(' + typed + ' sleep 4) | script -q /dev/null ' + [process.execPath, bin, ...args].map((x) => "'" + x.replace(/'/g, "'\\''") + "'").join(' ');
+    return spawnSync('sh', ['-c', cmd], { encoding: 'utf8', env, timeout: 90000 });
+  };
+  const before = fs.readFileSync(path.join(home, 'key.enc'), 'utf8');
+  fs.renameSync(path.join(home, 'key.enc'), path.join(home, 'key.enc.hidden'));
+  const fresh = pty(['setup', '--pin', pin], 'agent passphrase 1\nagent passphrase 1\n'); // no key.enc, but a pin exists
+  fs.renameSync(path.join(home, 'key.enc.hidden'), path.join(home, 'key.enc'));
+  const wrong = pty(['setup', '--rotate', '--pin', pin], 'agent guess wrong!\nagent passphrase 1\nagent passphrase 1\n');
+  const unchanged = fs.readFileSync(path.join(home, 'key.enc'), 'utf8') === before && fs.readFileSync(pin, 'utf8') === TEST_PUB;
+  const right = pty(['setup', '--rotate', '--pin', pin], 'the real owner pass\nnew owner passphrase\nnew owner passphrase\n');
+  const baks = fs.readdirSync(home).filter((f) => /^key\.enc\..*\.bak$/.test(f));
+  const kept = baks.length === 1 && fs.readFileSync(path.join(home, baks[0]), 'utf8') === before;
+  const rotated = fs.readFileSync(pin, 'utf8') !== TEST_PUB;
+  fs.rmSync(home, { recursive: true, force: true });
+  return /setup refuses to replace a pin/.test(fresh.stdout + fresh.stderr) && /rotation refused: wrong passphrase/.test(wrong.stdout + wrong.stderr) && unchanged &&
+    right.status === 0 && kept && rotated;
 });
 
 // Lesson turned into a check (WO-0717: three repair rounds were caused by test
