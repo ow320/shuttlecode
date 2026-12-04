@@ -1,27 +1,8 @@
 {
-  "objectives": [
-    {
-      "text": "Certification recovery of WO-0727/0728 (Owner-authorized 2026-12-04, events 24): fresh planner revalidates requirements/AC/evidence, re-plans, assigns; reuse valid QA evidence",
-      "since": "2026-12-04T15:25:51.976Z"
-    },
-    {
-      "text": "WO-0732: make L-001 executable (planner=author refused before implementation, proportionate to tier)",
-      "since": "2026-12-04T15:25:51.976Z"
-    },
-    {
-      "text": "WO-0731: deploy safety before the first gated release (stop on signal between production steps; predeploy refusal is not a partial; no legacy bypass of Owner authorization regardless of date)",
-      "since": "2026-12-04T15:25:51.976Z"
-    },
-    {
-      "text": "Keep CTO context lean (WO-0733); conserve subscription (weekly 63% used at 2026-12-04 15:20Z): no research, no ForgedBench, no large reviews",
-      "since": "2026-12-04T15:25:51.976Z"
-    }
-  ],
+  "objectives": [],
   "activeWorkOrders": [
     "WO-0727",
-    "WO-0728",
     "WO-0731",
-    "WO-0732",
     "WO-0733"
   ],
   "ownerDecisions": [
@@ -34,27 +15,18 @@
       "id": 2,
       "text": "Implementations delegated to forged-engineer agents acting as engineer session c732 to keep CTO context lean; POLICY_VERSION unchanged unless certificate rules change; enginecert reports pre-safeguard planner=author EXECUTING as historical.",
       "since": "2026-12-04T15:30:58.669Z"
-    }
-  ],
-  "followUps": [
-    {
-      "id": 1,
-      "text": "After the first authorized, PRODUCTION_VERIFIED gated release: confirm REQUIRE_WORK_ORDER enforcement in production use",
-      "since": "2026-12-04T15:25:51.976Z"
-    },
-    {
-      "id": 2,
-      "text": "Deferred by the Owner until context efficiency is operational: ForgedBench, framework research, orchestration, dashboards",
-      "since": "2026-12-04T15:25:51.976Z"
     },
     {
       "id": 3,
-      "text": "Owner directive 2026-12-04 verbatim: .ai/cto/owner-directives/2026-12-04-certification-recovery-and-context.md (read it before planning the recovery)",
-      "since": "2026-12-04T15:27:31.822Z"
+      "text": "Certification recovery done (Owner decision 24): fresh planner b727 revalidated (notes 25), recovery re-plans 26 with unchanged acHash, QA ae01 certified reusing evidence; original planner=author events kept and flagged historical by enginecert.",
+      "since": "2026-12-04T15:55:23.453Z"
     }
   ],
+  "followUps": [],
   "next": [
-    "After planner report: launch forged-engineer for WO-0732 (root .ai/bin) and WO-0731 (forged-wo0727) in parallel"
+    "Before the first gated release: clear nothing by hand; the hosting guard --precheck no longer trips on a stale .firebase package (WO-0731 f17)",
+    "Reap s-20261204-1535-a727 (lost token, holds .ai/cto/plans/**) once pid 57467 exits and reap's evidence tests pass",
+    "Workspace-root repo is 59 commits ahead of its origin: push it only after the Actions/remote check (no CI there)"
   ],
-  "updatedAt": "2026-12-04T15:30:58.669Z"
+  "updatedAt": "2026-12-04T15:55:23.453Z"
 }
