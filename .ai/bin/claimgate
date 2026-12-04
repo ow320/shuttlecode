@@ -1,0 +1,99 @@
+#!/usr/bin/env node
+'use strict';
+// claimgate -- Claude Code PreToolUse hook. Warns (default) or blocks
+// (CLAIMGATE_MODE=block) when Edit/Write/MultiEdit/NotebookEdit targets a path
+// not covered by an active WRITE/MIGRATION claim. Reads only .ai/locks/*.json
+// plus one session record per candidate lock. Never crashes the tool call.
+//
+// Warn output: PreToolUse JSON {hookSpecificOutput:{hookEventName:'PreToolUse',
+// additionalContext}} -- documented in the Claude Code CHANGELOG ("PreToolUse
+// hooks can return additionalContext to the model"), so it reaches the model,
+// unlike systemMessage which is shown to the user only. Block: stderr + exit 2.
+// Matching: _lib.cjs globCovers (exact / dir prefix / `dir/**`) first, then a
+// conservative fallback regex for `*`, `?`, `**`, `{a,b}`; anything unparseable
+// does not cover.
+const fs = require('fs');
+const path = require('path');
+const TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
+const done = (code) => process.exit(code);
+
+function re(glob) {
+  let r = '^', brace = 0;
+  for (let i = 0; i < glob.length; i++) {
+    const c = glob[i];
+    if (c === '*') {
+      if (glob[i + 1] === '*') { i++; if (glob[i + 1] === '/') { i++; r += '(?:.*/)?'; } else r += '.*'; }
+      else r += '[^/]*';
+    } else if (c === '?') r += '[^/]';
+    else if (c === '{') { brace++; r += '(?:'; }
+    else if (c === '}' && brace) { brace--; r += ')'; }
+    else if (c === ',' && brace) r += '|';
+    else r += c.replace(/[.+^$()|[\]\\]/g, '\\$&');
+  }
+  if (brace) return null;
+  return new RegExp(r + '(?:/.*)?$');
+}
+
+function main(raw) {
+  let input;
+  try { input = JSON.parse(raw); } catch { process.stderr.write('claimgate: unreadable hook input, allowing\n'); return 0; }
+  if (!input || !TOOLS.has(input.tool_name)) return 0;
+  const ti = input.tool_input || {};
+  const fp = ti.file_path || ti.notebook_path;
+  if (!fp || typeof fp !== 'string') return 0;
+  const file = path.resolve(input.cwd || process.cwd(), fp);
+  const aiDir = process.env.AI_DIR ? path.resolve(process.env.AI_DIR) : path.resolve(__dirname, '..');
+  const root = process.env.AI_WORKSPACE_ROOT ? path.resolve(process.env.AI_WORKSPACE_ROOT) : path.resolve(__dirname, '..', '..');
+  if (file !== root && !file.startsWith(root + path.sep)) return 0;
+  if (file.includes('/scratchpad/')) return 0; // system tmp is outside the root already
+  const relRoot = path.relative(root, file);
+  const aiRel = path.relative(root, aiDir);
+  for (const m of ['sessions', 'locks', 'runtime', 'certifications', 'status']) {
+    const p = aiRel + path.sep + m;
+    if (relRoot === p || relRoot.startsWith(p + path.sep)) return 0;
+  }
+  let lib = null;
+  try { lib = require('./_lib.cjs'); } catch { /* fall back to regex only */ }
+  const locksDir = path.join(aiDir, 'locks');
+  let names = [];
+  try { names = fs.readdirSync(locksDir).filter((n) => n.endsWith('.json')); } catch { /* none */ }
+  let covered = false;
+  for (const n of names) {
+    try {
+      const l = JSON.parse(fs.readFileSync(path.join(locksDir, n), 'utf8'));
+      if (!l || !l.repoPath || !['WRITE', 'MIGRATION'].includes(l.mode)) continue;
+      const rp = path.resolve(l.repoPath);
+      if (file !== rp && !file.startsWith(rp + path.sep)) continue;
+      const rel = path.relative(rp, file).split(path.sep).join('/');
+      const pats = (Array.isArray(l.paths) ? l.paths : [l.paths]).filter(Boolean)
+        .flatMap((p) => (lib && lib.patternList ? lib.patternList(p) : [String(p)]));
+      let hit = false;
+      for (const p of pats) {
+        try { if (lib && lib.globCovers(p, rel)) { hit = true; break; } } catch { /* next */ }
+        const rx = re(String(p).replace(/^\.\//, ''));
+        if (rx && rx.test(rel)) { hit = true; break; }
+      }
+      if (!hit) continue;
+      try { // terminal owner session => claim is not active
+        const s = JSON.parse(fs.readFileSync(path.join(aiDir, 'sessions', l.sessionId + '.json'), 'utf8'));
+        if (s && ['COMPLETE', 'ABANDONED'].includes(s.status)) continue;
+      } catch { /* session record unreadable: lock stands */ }
+      covered = true; break;
+    } catch { /* unreadable lock: skip */ }
+  }
+  if (covered) return 0;
+  const msg = `claimgate: ${file} is not covered by any active claim (WO? run .ai/bin/claim before writing)`;
+  if (process.env.CLAIMGATE_MODE === 'block') { process.stderr.write(msg + '\n'); return 2; }
+  process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: msg } }) + '\n');
+  return 0;
+}
+
+let buf = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (d) => { buf += d; });
+process.stdin.on('end', () => {
+  let code = 0;
+  try { code = main(buf); } catch (e) { process.stderr.write('claimgate: internal error (' + e.message + '), allowing\n'); code = 0; }
+  done(code);
+});
+process.stdin.on('error', () => done(0));

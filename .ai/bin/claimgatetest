@@ -1,0 +1,68 @@
+#!/usr/bin/env node
+'use strict';
+const fs = require('fs'), os = require('os'), path = require('path');
+const { spawnSync } = require('child_process');
+const GATE = path.join(__dirname, 'claimgate');
+const base = fs.mkdtempSync(path.join(os.tmpdir(), 'claimgate-'));
+const root = path.join(base, 'ws'), ai = path.join(root, '.ai'), repo = path.join(root, 'proj');
+for (const d of ['locks', 'sessions']) fs.mkdirSync(path.join(ai, d), { recursive: true });
+fs.mkdirSync(repo, { recursive: true });
+function lock(id, sess, paths, mode = 'WRITE') {
+  fs.writeFileSync(path.join(ai, 'locks', id + '.json'), JSON.stringify({ sessionId: sess, repoPath: repo, paths, mode }));
+}
+function session(id, status) { fs.writeFileSync(path.join(ai, 'sessions', id + '.json'), JSON.stringify({ sessionId: id, status })); }
+function run(input, env = {}, raw) {
+  const t = Date.now();
+  const r = spawnSync('node', [GATE], { input: raw !== undefined ? raw : JSON.stringify(input), encoding: 'utf8',
+    env: { ...process.env, AI_DIR: ai, AI_WORKSPACE_ROOT: root, CLAIMGATE_MODE: '', ...env } });
+  return { ...r, ms: Date.now() - t };
+}
+const W = (p, tool = 'Write') => ({ tool_name: tool, tool_input: { file_path: p }, cwd: root });
+let pass = 0, total = 0;
+function t(name, ok) { total++; if (ok) pass++; console.log((ok ? 'PASS ' : 'FAIL ') + name); }
+const warned = (r) => r.status === 0 && r.stdout.includes('not covered by any active claim');
+const silent = (r) => r.status === 0 && !r.stdout && !r.stderr;
+
+session('sA', 'ACTIVE'); session('sDone', 'COMPLETE'); session('sAb', 'ABANDONED');
+lock('l1', 'sA', ['src/**']);
+lock('l2', 'sA', ['docs/a.md']);
+lock('l3', 'sA', ['x/one.txt,y/two.txt']);
+lock('l4', 'sA', ['web/*.{ts,tsx}']);
+lock('l5', 'sDone', ['gone/**']);
+lock('l6', 'sAb', ['gone2/**']);
+lock('l7', 'sA', ['readonly/**'], 'READ');
+fs.writeFileSync(path.join(ai, 'locks', 'bad.json'), '{not json');
+const P = (r) => path.join(repo, r);
+
+t('covered src/** silent', silent(run(W(P('src/deep/a.ts')))));
+t('covered exact file silent', silent(run(W(P('docs/a.md'), 'Edit'))));
+t('exact file does not cover sibling', warned(run(W(P('docs/b.md')))));
+t('comma-listed 1', silent(run(W(P('x/one.txt')))));
+t('comma-listed 2', silent(run(W(P('y/two.txt')))));
+t('brace/star glob', silent(run(W(P('web/a.tsx'), 'MultiEdit'))));
+t('uncovered warns', warned(run(W(P('other/z.ts')))));
+const w = run(W(P('other/z.ts')));
+t('warn is additionalContext JSON', (() => { try { return JSON.parse(w.stdout).hookSpecificOutput.hookEventName === 'PreToolUse'; } catch { return false; } })());
+const b = run(W(P('other/z.ts')), { CLAIMGATE_MODE: 'block' });
+t('block mode exit 2 + stderr', b.status === 2 && b.stderr.includes('not covered by any active claim'));
+t('covered in block mode allowed', run(W(P('src/a')), { CLAIMGATE_MODE: 'block' }).status === 0);
+t('outside workspace silent', silent(run(W('/etc/hosts'))));
+t('tmp path silent', silent(run(W('/private/tmp/foo/bar.txt'))));
+t('non-write tool silent', silent(run({ tool_name: 'Read', tool_input: { file_path: P('other/z.ts') }, cwd: root })));
+t('NotebookEdit checked', warned(run({ tool_name: 'NotebookEdit', tool_input: { notebook_path: P('other/n.ipynb') }, cwd: root })));
+t('COMPLETE-session lock ignored', warned(run(W(P('gone/a')))));
+t('ABANDONED-session lock ignored', warned(run(W(P('gone2/a')))));
+t('READ-mode lock ignored', warned(run(W(P('readonly/a')))));
+t('.ai/locks writes ignored', silent(run(W(path.join(ai, 'locks', 'q.json')))));
+t('.ai/work-orders uncovered warns', warned(run(W(path.join(ai, 'work-orders', 'WO-1.json')))));
+t('malformed stdin exits 0', run(null, {}, '{{nope').status === 0);
+t('empty stdin exits 0', run(null, {}, '').status === 0);
+t('unreadable lock does not break', silent(run(W(P('src/a')))));
+for (let i = 0; i < 200; i++) lock('f' + i, 'sA', ['fix' + i + '/**']);
+const times = []; for (let i = 0; i < 5; i++) times.push(run(W(P('other/z.ts'))).ms);
+const best = Math.min(...times);
+console.log('timing (200+ locks, incl. node startup): best ' + best + ' ms of ' + times.join('/'));
+t('timing < 150 ms', best < 150);
+fs.rmSync(base, { recursive: true, force: true });
+console.log(pass + '/' + total + ' passed');
+process.exit(pass === total ? 0 : 1);
