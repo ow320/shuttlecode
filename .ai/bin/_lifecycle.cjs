@@ -373,7 +373,8 @@ function globRe(g) {
     else if (ch === '?') re += '[^/]';
     else re += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&');
   }
-  return new RegExp('^' + re + '$', 'i'); // the workspace volume is case-insensitive (APFS)
+  // i: the workspace volume is case-insensitive (APFS). s: a path may contain a newline (QA WO-0721 #22).
+  return new RegExp('^' + re + '$', 'is');
 }
 function protectedTouched(changed, extra) {
   const res = [...DEFAULT_PROTECTED, ...extra].map(globRe);

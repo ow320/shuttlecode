@@ -495,6 +495,11 @@ c('E9b protected globs match case-insensitively', (w) => {
   return refused(tr(w, id, 'CERTIFIED', B, ['--certificate', String(certify(w, id, B, [passCheck(w, id)]))]), /protected/);
 });
 
+c('E9c a newline inside a changed path cannot hide a protected file', () => {
+  const LC = require('./_lifecycle.cjs');
+  return LC.protectedTouched(['a\nb/package.json', '.ai/bin/a\nb', 'x/vitest.config\n.ts'], []).length === 3;
+});
+
 // Lesson turned into a check (WO-0717: three repair rounds were caused by test
 // names that the evidence skip detector reads as skipped tests). No case name may
 // trip the detector, or this suite can never certify itself.
