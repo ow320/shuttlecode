@@ -1,0 +1,108 @@
+#!/usr/bin/env node
+'use strict';
+// Engine certification suite (WO-0724, WO-0711 E12). One command that proves the
+// engine's own safeguards, deterministically and without AI judgment:
+//   1. every adversarial suite (reap, lifecycle, context, claim gate), with each
+//      suite's own output put through the evidence skip / no-tests detector;
+//   2. replay of every real work-order lifecycle log on this machine: chain and
+//      anchor verified; every recorded transition re-checked against the current
+//      rules (certificates issued under an earlier policy are reported as such,
+//      with their chain still verified);
+//   3. tamper probes on a copy of a real log: an edited middle event and a
+//      truncated tail must both be detected.
+// Works on copies in os.tmpdir(); never writes live records.
+//
+//   .ai/bin/enginecert [--json]        exit 0 all passed | 1 failures
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { spawnSync } = require('child_process');
+const L = require('./_lib.cjs');
+const LC = require('./_lifecycle.cjs');
+
+const rows = [];
+const add = (group, name, pass, detail) => rows.push({ group, name, pass: !!pass, detail: detail || '' });
+
+// 1. suites
+for (const suite of ['reaptest', 'wotest', 'contexttest', 'claimgatetest']) {
+  const file = path.join(__dirname, suite);
+  if (!fs.existsSync(file)) { add('suites', suite, false, 'missing'); continue; }
+  const t0 = Date.now();
+  const r = spawnSync(process.execPath, [file], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  const out = (r.stdout || '') + (r.stderr || '');
+  const summary = (r.stdout || '').trim().split('\n').pop();
+  const skips = LC.countSkips(out); const none = LC.noTests(out);
+  add('suites', suite, r.status === 0 && skips === 0 && !none, summary + ' · exit ' + r.status + (skips ? ' · SKIPS ' + skips : '') + (none ? ' · NO TESTS' : '') + ' · ' + (Date.now() - t0) + ' ms');
+}
+
+// 2. replay
+const woDir = path.join(L.AI_DIR, 'work-orders');
+const logs = fs.readdirSync(woDir).filter((f) => /^WO-\d{4}\.events\.jsonl$/.test(f)).sort();
+let replayed = 0;
+for (const f of logs) {
+  const id = f.slice(0, 7);
+  let events; let record;
+  try {
+    record = JSON.parse(fs.readFileSync(path.join(woDir, id + '.json'), 'utf8'));
+    events = LC.readEvents(L.AI_DIR, id);
+    LC.checkAnchor(L.AI_DIR, id, events, record);
+  } catch (e) { add('replay', id + ' chain+anchor', false, e.message); continue; }
+  let bad = []; let earlier = 0; let checked = 0;
+  for (let i = 0; i < events.length; i++) {
+    const e = events[i];
+    if (e.type !== 'transition') continue;
+    const prior = events.slice(0, i);
+    const st = LC.replay(prior);
+    const d = e.data;
+    const bySeq = new Map(prior.map((x) => [x.seq, x]));
+    if (d.to === 'CERTIFIED') {
+      const cert = bySeq.get(d.certificateSeq);
+      if (cert && cert.data.policyVersion !== LC.POLICY_VERSION) { earlier++; continue; }
+    }
+    const appr = d.approvalSeq && bySeq.get(d.approvalSeq);
+    const req = { head: d.head, certificate: d.certificateSeq, approval: d.approvalSeq, stagingEvidence: d.stagingEvidence,
+      deployedEvent: d.deployedEvent, verifiedEvent: d.verifiedEvent, reason: d.reason || d.noStagingReason || d.noDeployReason,
+      project: appr && appr.data.project, environment: appr && appr.data.environment, base: d.base,
+      changed: d.protectedTouched ? d.protectedTouched : (st.repo && st.base ? [] : undefined), protectedPatterns: [] };
+    const chk = LC.checkTransition(st, prior, d.to, req);
+    checked++;
+    if (!chk.ok) bad.push('seq ' + e.seq + ' ' + d.from + '->' + d.to + ': ' + chk.reason);
+  }
+  replayed++;
+  add('replay', id + ' (' + events.length + ' events, state ' + LC.replay(events).state + ')', bad.length === 0,
+    checked + ' transitions re-checked' + (earlier ? ', ' + earlier + ' certificate(s) under an earlier policy (chain verified)' : '') + (bad.length ? ' · ' + bad.join(' | ') : ''));
+}
+add('replay', 'at least one real lifecycle log replayed', replayed > 0, replayed + ' log(s)');
+
+// 3. tamper probes on a copy of the longest real log
+const longest = logs.map((f) => ({ f, n: fs.readFileSync(path.join(woDir, f), 'utf8').split('\n').length })).sort((a, b) => b.n - a.n)[0];
+if (longest) {
+  const id = longest.f.slice(0, 7);
+  const probe = (name, mutate) => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'enginecert-'));
+    fs.mkdirSync(path.join(tmp, 'work-orders'), { recursive: true });
+    fs.copyFileSync(path.join(woDir, id + '.json'), path.join(tmp, 'work-orders', id + '.json'));
+    const lines = fs.readFileSync(path.join(woDir, longest.f), 'utf8').split('\n').filter(Boolean);
+    fs.writeFileSync(path.join(tmp, 'work-orders', longest.f), mutate(lines).join('\n') + '\n');
+    let caught = false; let msg = '';
+    try {
+      const ev = LC.readEvents(tmp, id);
+      LC.checkAnchor(tmp, id, ev, JSON.parse(fs.readFileSync(path.join(tmp, 'work-orders', id + '.json'), 'utf8')));
+    } catch (e) { caught = e instanceof LC.ChainError; msg = e.message; }
+    fs.rmSync(tmp, { recursive: true, force: true });
+    add('tamper', id + ': ' + name, caught, msg || 'NOT DETECTED');
+  };
+  probe('edited middle event', (ls) => { const i = Math.floor(ls.length / 2); ls[i] = ls[i].replace(/"session":"[^"]+"/, '"session":"s-20990101-0000-evil"'); return ls; });
+  probe('truncated tail', (ls) => ls.slice(0, -1));
+  probe('appended forged event', (ls) => { const last = JSON.parse(ls[ls.length - 1]); ls.push(JSON.stringify({ seq: last.seq + 1, at: new Date().toISOString(), wo: id, type: 'note', session: 'x', data: {}, prev: LC.sha256(ls[ls.length - 1]) })); return ls; });
+}
+
+const failed = rows.filter((r) => !r.pass);
+if (process.argv.includes('--json')) process.stdout.write(JSON.stringify({ policy: LC.POLICY_VERSION, rows, failed: failed.length }, null, 2) + '\n');
+else {
+  console.log('ENGINE CERTIFICATION  policy ' + LC.POLICY_VERSION);
+  for (const r of rows) console.log((r.pass ? 'PASS  ' : 'FAIL  ') + r.group.padEnd(8) + r.name + '\n        ' + r.detail);
+  console.log((rows.length - failed.length) + '/' + rows.length + ' checks passed');
+}
+process.exitCode = failed.length ? 1 : 0;
