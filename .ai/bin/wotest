@@ -417,11 +417,21 @@ c('W38 every reviewer must be assigned too', (w) => {
   const cert2 = certify(w, id, B, [passCheck(w, id)], { reviews: [{ session: B, role: 'QA', verdict: 'PASS' }, { session: D, role: 'REVIEWER', verdict: 'PASS' }] });
   return refused(r1, /not assigned/) && tr(w, id, 'CERTIFIED', B, ['--certificate', String(cert2)]).status === 0;
 });
-c('W39 a mid-line "# SKIP" with no summary line never passes; untracked count is recorded', (w) => {
+c('W39 a mid-line skip directive with no summary line never passes; untracked count is recorded', (w) => {
   const id = toVerifying(w);
   fs.writeFileSync(path.join(w.repo, 'new-untracked.txt'), 'x');
   const r = check(w, id, A, 'console.log("✔ a (1ms)\n﹣ b (0ms) # " + "SKIP")');
   return r.json.event.data.outcome !== 'PASS' && r.json.event.data.untracked === 1;
+});
+
+// Lesson turned into a check (WO-0717: three repair rounds were caused by test
+// names that the evidence skip detector reads as skipped tests). No case name may
+// trip the detector, or this suite can never certify itself.
+c('no test name trips the evidence skip / no-tests detector', () => {
+  const LC = require('./_lifecycle.cjs');
+  const bad = cases.filter((k) => LC.countSkips('PASS  ' + k.name) > 0 || LC.noTests('PASS  ' + k.name));
+  if (bad.length) console.log('        offending: ' + bad.map((k) => k.name).join(' | '));
+  return bad.length === 0;
 });
 
 (async () => {
