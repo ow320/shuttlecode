@@ -481,6 +481,20 @@ c('E9 state shows a certificate as stale once the repository moves past the cert
   return before === false && state(w, id).certStale === true;
 });
 
+c('E9b renaming a protected file away is seen (rename lists both paths)', (w) => {
+  fs.writeFileSync(path.join(w.repo, 'package.json'), '{}'); execFileSync('git', ['add', '-A'], { cwd: w.repo }); w.commit();
+  const id = toVerifyingWithRepo(w, () => execFileSync('git', ['mv', 'package.json', 'notes.txt'], { cwd: w.repo }));
+  return refused(tr(w, id, 'CERTIFIED', B, ['--certificate', String(certify(w, id, B, [passCheck(w, id)]))]), /package.json/);
+});
+c('E9b a protected file under a non-ASCII directory is matched (no C-quoting)', (w) => {
+  const id = toVerifyingWithRepo(w, () => { fs.mkdirSync(path.join(w.repo, 'é')); fs.writeFileSync(path.join(w.repo, 'é', 'package.json'), '{}'); });
+  return refused(tr(w, id, 'CERTIFIED', B, ['--certificate', String(certify(w, id, B, [passCheck(w, id)]))]), /package.json/);
+});
+c('E9b protected globs match case-insensitively', (w) => {
+  const id = toVerifyingWithRepo(w, () => fs.writeFileSync(path.join(w.repo, 'Package.JSON'), '{}'));
+  return refused(tr(w, id, 'CERTIFIED', B, ['--certificate', String(certify(w, id, B, [passCheck(w, id)]))]), /protected/);
+});
+
 // Lesson turned into a check (WO-0717: three repair rounds were caused by test
 // names that the evidence skip detector reads as skipped tests). No case name may
 // trip the detector, or this suite can never certify itself.

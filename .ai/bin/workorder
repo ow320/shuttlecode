@@ -306,10 +306,16 @@ function lifecycleCriticalInner(kind, session, pre, ran, ctx) {
     }
     const gitOut = (args) => { try { return require('child_process').execFileSync('git', args, { cwd: st.repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024 }); } catch { return null; } };
     let base = null; let changed = null; let protectedPatterns = [];
-    if (st.repo && opt('to') === 'EXECUTING' && !st.base) base = (gitOut(['rev-parse', 'HEAD']) || '').trim() || null;
+    if (st.repo && opt('to') === 'EXECUTING' && !st.base) {
+      base = (gitOut(['rev-parse', 'HEAD']) || '').trim() || null;
+      // Fail closed (QA WO-0721 #10): without a base the protected-path gate would be silently off.
+      if (!base) return { ok: false, code: 6, result: 'TRANSITION_REFUSED', message: 'cannot read HEAD of ' + st.repo + ' to record the base; refusing rather than disabling the protected-path gate' };
+    }
     if (st.repo && st.base && opt('to') === 'CERTIFIED' && st.head) {
-      const out = gitOut(['diff', '--name-only', st.base, st.head]);
-      changed = out === null ? null : out.split('\n').filter(Boolean);
+      // --no-renames: a rename lists BOTH paths, so moving a protected file away is seen (QA #8).
+      // -z: raw NUL-separated paths, never C-quoted, so non-ASCII names match the globs (QA #9).
+      const out = gitOut(['-c', 'core.quotepath=off', 'diff', '--name-only', '--no-renames', '-z', st.base, st.head]);
+      changed = out === null ? null : out.split('\0').filter(Boolean);
       const manifest = gitOut(['show', st.head + ':.ai-protected.json']);
       try { protectedPatterns = (manifest && JSON.parse(manifest).protectedPaths) || []; } catch { protectedPatterns = []; }
     }

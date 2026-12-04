@@ -691,9 +691,9 @@ the lifecycle on their first event. A `PROPOSED` record starts at REQUESTED.
 Any other record starts at its mapped state, marked `unverifiedStart`, because
 its history was never checked.
 
-**Protected paths (WO-0721).** Plan with `--repo <path>` and the lifecycle records
+**Protected paths (WO-0721).** The gate is opt-in per work order: without `--repo` on the plan, it does not apply. Plan with `--repo <path>` and the lifecycle records
 the repository HEAD as `base` when work first moves to EXECUTING. At CERTIFIED it
-lists the files changed in `base..head`. If any of them is protected, the
+lists the files changed in `base..head` (renames list both paths; globs match case-insensitively). If the base cannot be read, EXECUTING is refused. Moving to EXECUTING before the first commit of the work is what makes the base true. If any of them is protected, the
 certificate must list each one in `protectedPathsReviewed`, and a non-author must
 certify and review it. If the changed files cannot be listed, certification is
 refused. Protected paths are:

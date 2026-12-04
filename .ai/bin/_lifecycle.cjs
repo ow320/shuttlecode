@@ -373,7 +373,7 @@ function globRe(g) {
     else if (ch === '?') re += '[^/]';
     else re += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&');
   }
-  return new RegExp('^' + re + '$');
+  return new RegExp('^' + re + '$', 'i'); // the workspace volume is case-insensitive (APFS)
 }
 function protectedTouched(changed, extra) {
   const res = [...DEFAULT_PROTECTED, ...extra].map(globRe);
