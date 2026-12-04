@@ -745,6 +745,30 @@ It stays within a byte budget and refuses with exit `5` if the log fails
 verification. Hand it to an agent instead of letting the agent rediscover the
 work order. `.ai/bin/contexttest` holds its tests.
 
+## Claim gate hook (WO-0723, WO-0727)
+
+`.ai/bin/claimgate` is a Claude Code `PreToolUse` hook on `Edit|Write|MultiEdit|NotebookEdit`. When the target,
+after `realpath`, is inside the workspace and no active `WRITE`/`MIGRATION` claim covers it, the hook tells the
+agent so in one line, including the `claim` command to run. Tool-managed state (`.ai/sessions`, `locks`,
+`runtime`, `certifications`, `status`) and anything outside the workspace are silent. A lock whose session has
+not heartbeated in 24 h is not cover; the warning names it. Identical warnings (same Claude session, file and
+reason) repeat at most once per 30 min (`CLAIMGATE_REPEAT_MINUTES`). It reads locks and nothing else and adds
+about 50 ms. It is advisory: `claim` is still the only thing that grants permission to write.
+
+Installed 2026-12-04 in the Owner's `~/.claude/settings.json`, **warn mode only** (Owner approval). The command
+pins `CLAIMGATE_MODE=warn`, so an inherited environment cannot make it block. Block mode needs a new Owner
+decision.
+
+```bash
+.ai/bin/claimgate-install --check      # INSTALLED, warn mode | NOT INSTALLED | PROBLEM (duplicates, mode, path)
+.ai/bin/claimgate-install              # idempotent: a second run changes nothing
+.ai/bin/claimgate-install --uninstall  # rollback: removes only claimgate entries
+```
+
+Every change writes `~/.claude/settings.json.bak-claimgate-<timestamp>` first and keeps every other key and hook.
+A manual rollback is to restore the newest such backup. The hook takes effect in sessions started after the
+change. Tests: `.ai/bin/claimgatetest`.
+
 ## Using this layer from a dispatcher
 
 An orchestrator that launches workers must obtain ownership *for* them, rather

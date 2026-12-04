@@ -181,6 +181,15 @@ c('critical: needs a QA PASS review and staging evidence before production appro
   const r2 = tr(w, id, 'AWAITING_PRODUCTION_APPROVAL', C, ['--reason', 'no staging']);
   return refused(r1, /QA PASS/) && refused(r2, /staging/);
 });
+c('WO-0728 certificate event without verdict, head, acHash or evidence is refused at write time', (w) => {
+  const id = toVerifying(w);
+  const full = { verdict: 'PASS', head: w.head(), acHash: acHashOf(w, id), evidence: [1] };
+  const bad = [{}, { ...full, verdict: 'MAYBE' }, { ...full, head: 'abc' }, { ...full, acHash: '' }, { ...full, evidence: [] }];
+  const rs = bad.map((d) => ev(w, id, 'certificate', d, B));
+  const okFail = ev(w, id, 'certificate', { ...full, verdict: 'FAIL', evidence: [] }, B);
+  return rs.every((r) => r.status === 2 && /certificate/.test(r.stdout + r.stderr)) && okFail.status === 0;
+});
+
 c('production path: approval bound to sha/project/env, single use, then deployed + verified -> CLOSED', (w) => {
   const id = toVerifying(w);
   tr(w, id, 'CERTIFIED', B, ['--certificate', String(certify(w, id, B, [passCheck(w, id)]))]);
@@ -200,6 +209,8 @@ c('production path: approval bound to sha/project/env, single use, then deployed
   const r5 = tr(w, id, 'DEPLOYED', C, ['--deployed-event', String(depBad)]);
   const depEnv = ev(w, id, 'deployed', { sha: h, project: 'p', environment: 'staging', tag: 'prod/x' }, C).json.event.seq;
   const r5b = tr(w, id, 'DEPLOYED', C, ['--deployed-event', String(depEnv)]);
+  const depPart = ev(w, id, 'deployed', { sha: h, project: 'p', environment: 'production', tag: 'prod/x', partial: true, stage: 'functions', reason: 'quota' }, C).json.event.seq;
+  const r5c = tr(w, id, 'DEPLOYED', C, ['--deployed-event', String(depPart)]);
   const dep = ev(w, id, 'deployed', { sha: h, project: 'p', environment: 'production', tag: 'prod/x' }, C).json.event.seq;
   const r6 = tr(w, id, 'DEPLOYED', C, ['--deployed-event', String(dep)]);
   const vFail = ev(w, id, 'verified', { sha: h, project: 'p', environment: 'production', outcome: 'FAIL' }, C).json.event.seq;
@@ -208,7 +219,7 @@ c('production path: approval bound to sha/project/env, single use, then deployed
   const r8 = tr(w, id, 'PRODUCTION_VERIFIED', C, ['--verified-event', String(v)]);
   const r9 = tr(w, id, 'CLOSED', C);
   return r0.status === 0 && refused(r1, /approval is for/) && refused(r2, /expired/) && refused(r3, /environment/) && refused(r3b, /--project and --environment/) &&
-    r4.status === 0 && refused(r5, /approval was for/) && refused(r5b, /deployed to/) && r6.status === 0 && refused(r7, /FAIL/) && r8.status === 0 && r9.status === 0;
+    r4.status === 0 && refused(r5, /approval was for/) && refused(r5b, /deployed to/) && refused(r5c, /partial release \(stage functions\)/) && r6.status === 0 && refused(r7, /FAIL/) && r8.status === 0 && r9.status === 0;
 });
 c('a used approval cannot be reused after rework', (w) => {
   const id = toVerifying(w);
@@ -308,10 +319,11 @@ const lastLine = (w, id) => { const f = path.join(w.ai, 'work-orders', id + '.ev
 c('Q14 tail edit (failed evidence rewritten to PASS) is caught by the anchor', (w) => {
   const id = toVerifying(w);
   const bad = check(w, id, A, 'process.exit(1)').json.event.seq;
+  const acHash = acHashOf(w, id); // read before tampering: afterwards the state itself refuses (exit 5)
   const { f, ls } = lastLine(w, id);
   ls[ls.length - 1] = ls[ls.length - 1].replace('"outcome":"FAIL"', '"outcome":"PASS"').replace('"exit":1', '"exit":0');
   fs.writeFileSync(f, ls.join('\n') + '\n');
-  const r = ev(w, id, 'certificate', { verdict: 'PASS', head: w.head(), acHash: acHashOf(w, id), evidence: [bad], reviews: [{ session: B, role: 'QA', verdict: 'PASS' }] }, B);
+  const r = ev(w, id, 'certificate', { verdict: 'PASS', head: w.head(), acHash, evidence: [bad], reviews: [{ session: B, role: 'QA', verdict: 'PASS' }] }, B);
   return r.status === 5;
 });
 c('Q14 truncating the last event is caught by the anchor', (w) => {

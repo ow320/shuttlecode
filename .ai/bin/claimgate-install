@@ -1,0 +1,88 @@
+#!/usr/bin/env node
+'use strict';
+// claimgate-install -- add, check or remove the claimgate PreToolUse hook in the
+// Claude Code user settings (~/.claude/settings.json, or CLAIMGATE_SETTINGS).
+//
+//   claimgate-install            install in WARN mode (idempotent)
+//   claimgate-install --check    report: installed? mode? duplicates? (exit 0 ok, 1 not installed, 4 problem)
+//   claimgate-install --uninstall remove every claimgate hook entry, nothing else
+//
+// Every change: backup first (<settings>.bak-claimgate-<timestamp>), atomic write
+// (temp + rename), every other key and hook preserved byte-for-byte in value.
+// The installed command pins CLAIMGATE_MODE=warn, so an inherited environment
+// cannot switch it to blocking; block mode needs an Owner decision and a manual edit.
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const SETTINGS = process.env.CLAIMGATE_SETTINGS || path.join(os.homedir(), '.claude', 'settings.json');
+const GATE = path.resolve(__dirname, 'claimgate');
+const COMMAND = `CLAIMGATE_MODE=warn node "${GATE}"`;
+const MATCHER = 'Edit|Write|MultiEdit|NotebookEdit';
+const isGate = (h) => h && typeof h.command === 'string' && /\.ai\/bin\/claimgate"?(\s|$)/.test(h.command);
+const arg = process.argv[2] || '';
+
+function load() {
+  if (!fs.existsSync(SETTINGS)) return { raw: null, json: {} };
+  const raw = fs.readFileSync(SETTINGS, 'utf8');
+  return { raw, json: raw.trim() ? JSON.parse(raw) : {} };
+}
+function save(raw, json) {
+  if (raw !== null) {
+    const bak = SETTINGS + '.bak-claimgate-' + new Date().toISOString().replace(/[:.]/g, '-');
+    fs.writeFileSync(bak, raw, { mode: 0o600 });
+    console.log('backup: ' + bak);
+  } else fs.mkdirSync(path.dirname(SETTINGS), { recursive: true });
+  const tmp = SETTINGS + '.tmp-' + process.pid;
+  fs.writeFileSync(tmp, JSON.stringify(json, null, 2) + '\n', { mode: 0o600 });
+  JSON.parse(fs.readFileSync(tmp, 'utf8'));
+  fs.renameSync(tmp, SETTINGS);
+}
+function entries(json) {
+  const out = [];
+  for (const [gi, g] of ((json.hooks && json.hooks.PreToolUse) || []).entries()) {
+    for (const [hi, h] of ((g && g.hooks) || []).entries()) if (isGate(h)) out.push({ gi, hi, g, h });
+  }
+  return out;
+}
+
+let st;
+try { st = load(); } catch (e) { console.error('claimgate-install: ' + SETTINGS + ' is not valid JSON; nothing changed (' + e.message + ')'); process.exit(3); }
+const found = entries(st.json);
+
+if (arg === '--check') {
+  if (!found.length) { console.log('NOT INSTALLED (' + SETTINGS + ')'); process.exit(1); }
+  const problems = [];
+  if (found.length > 1) problems.push(found.length + ' claimgate entries (duplicates)');
+  for (const f of found) {
+    if (!/CLAIMGATE_MODE=warn\b/.test(f.h.command)) problems.push('not pinned to warn mode: ' + f.h.command);
+    if (/CLAIMGATE_MODE=block/.test(f.h.command)) problems.push('BLOCK mode: ' + f.h.command);
+    if (f.g.matcher !== MATCHER) problems.push('matcher is ' + JSON.stringify(f.g.matcher));
+    if (!f.h.command.includes(GATE)) problems.push('points elsewhere: ' + f.h.command);
+  }
+  console.log((problems.length ? 'PROBLEM' : 'INSTALLED, warn mode') + ' (' + SETTINGS + ')');
+  for (const p of problems) console.log('  - ' + p);
+  process.exit(problems.length ? 4 : 0);
+}
+
+if (arg === '--uninstall') {
+  if (!found.length) { console.log('nothing to remove'); process.exit(0); }
+  const pre = st.json.hooks.PreToolUse;
+  for (const g of pre) if (g && Array.isArray(g.hooks)) g.hooks = g.hooks.filter((h) => !isGate(h));
+  st.json.hooks.PreToolUse = pre.filter((g) => !(g && Array.isArray(g.hooks) && g.hooks.length === 0));
+  if (!st.json.hooks.PreToolUse.length) delete st.json.hooks.PreToolUse;
+  if (!Object.keys(st.json.hooks).length) delete st.json.hooks;
+  save(st.raw, st.json);
+  console.log('removed ' + found.length + ' claimgate entr' + (found.length === 1 ? 'y' : 'ies'));
+  process.exit(0);
+}
+
+if (arg) { console.error('usage: claimgate-install [--check|--uninstall]'); process.exit(2); }
+if (found.length === 1 && found[0].h.command === COMMAND && found[0].g.matcher === MATCHER) {
+  console.log('already installed, warn mode; nothing changed'); process.exit(0);
+}
+if (found.length) { console.error('claimgate-install: an existing claimgate entry differs (' + found.length + '); run --uninstall first, then install. Nothing changed.'); process.exit(4); }
+st.json.hooks = st.json.hooks || {};
+st.json.hooks.PreToolUse = st.json.hooks.PreToolUse || [];
+st.json.hooks.PreToolUse.push({ matcher: MATCHER, hooks: [{ type: 'command', command: COMMAND, timeout: 5 }] });
+save(st.raw, st.json);
+console.log('installed, warn mode: ' + COMMAND);

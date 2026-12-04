@@ -20,7 +20,7 @@ function run(input, env = {}, raw) {
 const W = (p, tool = 'Write') => ({ tool_name: tool, tool_input: { file_path: p }, cwd: root });
 let pass = 0, total = 0;
 function t(name, ok) { total++; if (ok) pass++; console.log((ok ? 'PASS ' : 'FAIL ') + name); }
-const warned = (r) => r.status === 0 && r.stdout.includes('not covered by any active claim');
+const warned = (r) => r.status === 0 && /has no active WRITE claim|covered only by a stale claim/.test(r.stdout);
 const silent = (r) => r.status === 0 && !r.stdout && !r.stderr;
 
 session('sA', 'ACTIVE'); session('sDone', 'COMPLETE'); session('sAb', 'ABANDONED');
@@ -44,7 +44,7 @@ t('uncovered warns', warned(run(W(P('other/z.ts')))));
 const w = run(W(P('other/z.ts')));
 t('warn is additionalContext JSON', (() => { try { return JSON.parse(w.stdout).hookSpecificOutput.hookEventName === 'PreToolUse'; } catch { return false; } })());
 const b = run(W(P('other/z.ts')), { CLAIMGATE_MODE: 'block' });
-t('block mode exit 2 + stderr', b.status === 2 && b.stderr.includes('not covered by any active claim'));
+t('block mode exit 2 + stderr', b.status === 2 && b.stderr.includes('has no active WRITE claim'));
 t('covered in block mode allowed', run(W(P('src/a')), { CLAIMGATE_MODE: 'block' }).status === 0);
 t('outside workspace silent', silent(run(W('/etc/hosts'))));
 t('tmp path silent', silent(run(W('/private/tmp/foo/bar.txt'))));
@@ -58,6 +58,30 @@ t('.ai/work-orders uncovered warns', warned(run(W(path.join(ai, 'work-orders', '
 t('malformed stdin exits 0', run(null, {}, '{{nope').status === 0);
 t('empty stdin exits 0', run(null, {}, '').status === 0);
 t('unreadable lock does not break', silent(run(W(P('src/a')))));
+// WO-0727: realpath, scratchpad, stale cover, repeat suppression, actionable text
+fs.mkdirSync(path.join(base, 'outside'), { recursive: true });
+fs.symlinkSync(path.join(repo, 'other'), path.join(base, 'outside', 'into-ws'));
+fs.mkdirSync(path.join(repo, 'other'), { recursive: true });
+t('symlink from outside into workspace warns', warned(run(W(path.join(base, 'outside', 'into-ws', 'z.ts')))));
+fs.symlinkSync(path.join(base, 'outside'), path.join(repo, 'ext'));
+t('symlink from workspace to outside silent', silent(run(W(P('ext/q.txt')))));
+fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+fs.symlinkSync(path.join(repo, 'src'), path.join(repo, 'srclink'));
+t('symlinked alias of a covered dir silent', silent(run(W(P('srclink/k.ts')))));
+t('workspace dir named scratchpad is gated', warned(run(W(P('scratchpad/x.txt')))));
+fs.writeFileSync(path.join(ai, 'sessions', 'sOld.json'), JSON.stringify({ sessionId: 'sOld', status: 'ACTIVE', heartbeatAt: new Date(Date.now() - 48 * 3600e3).toISOString() }));
+lock('l8', 'sOld', ['old/**']);
+const st = run(W(P('old/a.ts')));
+t('stale-session lock is not cover, warning names it', warned(st) && st.stdout.includes('stale claim (sOld'));
+t('warning names repo key and a glob', w.stdout.includes("--repo proj --path 'other/**'"));
+const TMP = { TMPDIR: path.join(base, 'tmp') }; fs.mkdirSync(TMP.TMPDIR);
+const S = (p) => ({ ...W(p), session_id: 'claude-sess-1' });
+t('first warning with session id emitted', warned(run(S(P('other/r.ts')), TMP)));
+t('identical repeat suppressed', silent(run(S(P('other/r.ts')), TMP)));
+t('different file still warns', warned(run(S(P('other/r2.ts')), TMP)));
+t('other Claude session still warns', warned(run({ ...S(P('other/r.ts')), session_id: 'claude-sess-2' }, TMP)));
+t('repeat window 0 disables suppression', warned(run(S(P('other/r.ts')), { ...TMP, CLAIMGATE_REPEAT_MINUTES: '0' })));
+t('block mode never suppressed', run(S(P('other/r.ts')), { ...TMP, CLAIMGATE_MODE: 'block' }).status === 2);
 for (let i = 0; i < 200; i++) lock('f' + i, 'sA', ['fix' + i + '/**']);
 const times = []; for (let i = 0; i < 5; i++) times.push(run(W(P('other/z.ts'))).ms);
 const best = Math.min(...times);

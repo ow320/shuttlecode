@@ -265,6 +265,7 @@ function checkTransition(st, events, to, req) {
     const appr = bySeq.get(st.approval);
     const since = lastSeq(bySeq, (e) => e.type === 'transition' && e.data.to === 'DEPLOYING');
     if (!ev || ev.type !== 'deployed') err = '--deployed-event must name a deployed event';
+    else if (ev.data.partial) err = 'deployed event ' + ev.seq + ' records a partial release (stage ' + ev.data.stage + '); re-run the release or record FAILED/ROLLED_BACK';
     else if (ev.seq < since) err = 'the deployed event predates this deployment';
     else if (ev.data.sha !== appr.data.sha) err = 'deployed ' + ev.data.sha + ' but approval was for ' + appr.data.sha;
     else if (ev.data.project !== appr.data.project || ev.data.environment !== appr.data.environment) err = 'deployed to ' + ev.data.project + '/' + ev.data.environment + ' but approval was for ' + appr.data.project + '/' + appr.data.environment;

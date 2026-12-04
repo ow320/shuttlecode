@@ -2,19 +2,35 @@
 'use strict';
 // claimgate -- Claude Code PreToolUse hook. Warns (default) or blocks
 // (CLAIMGATE_MODE=block) when Edit/Write/MultiEdit/NotebookEdit targets a path
-// not covered by an active WRITE/MIGRATION claim. Reads only .ai/locks/*.json
-// plus one session record per candidate lock. Never crashes the tool call.
+// in the workspace that no active WRITE/MIGRATION claim covers. Reads only
+// .ai/locks/*.json plus one session record per candidate lock. Never crashes
+// the tool call: any internal error allows.
 //
 // Warn output: PreToolUse JSON {hookSpecificOutput:{hookEventName:'PreToolUse',
-// additionalContext}} -- documented in the Claude Code CHANGELOG ("PreToolUse
-// hooks can return additionalContext to the model"), so it reaches the model,
-// unlike systemMessage which is shown to the user only. Block: stderr + exit 2.
-// Matching: _lib.cjs globCovers (exact / dir prefix / `dir/**`) first, then a
-// conservative fallback regex for `*`, `?`, `**`, `{a,b}`; anything unparseable
-// does not cover.
+// additionalContext}} reaches the model (systemMessage would reach only the
+// user). Block: stderr + exit 2. Installed by .ai/bin/claimgate-install, which
+// pins CLAIMGATE_MODE=warn in the hook command.
+//
+// Paths are compared after realpath (nearest existing ancestor + the rest), so
+// a symlink cannot hide a write into the workspace, and /tmp vs /private/tmp
+// cannot make an outside path look inside. There is no name-based exemption:
+// the session scratchpad is outside the workspace root, so it is silent by
+// location; a directory called "scratchpad" inside the workspace is gated.
+//
+// A lock whose session heartbeat is older than CLAIMGATE_STALE_HOURS (24) does
+// not count as cover: the warning names the stale claim instead.
+//
+// Repeat suppression (WO-0727): an identical warning (same Claude session, same
+// file, same reason) is emitted once per CLAIMGATE_REPEAT_MINUTES (default 30).
+// State: one small JSON per Claude session under os.tmpdir(). Block mode never
+// suppresses.
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
+const crypto = require('crypto');
 const TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
+const STALE_HOURS = Number(process.env.CLAIMGATE_STALE_HOURS || 24);
+const REPEAT_MIN = Number(process.env.CLAIMGATE_REPEAT_MINUTES || 30);
 const done = (code) => process.exit(code);
 
 function re(glob) {
@@ -34,6 +50,55 @@ function re(glob) {
   return new RegExp(r + '(?:/.*)?$');
 }
 
+// realpath of the nearest existing ancestor, with the non-existent tail re-attached.
+function real(p) {
+  let cur = path.resolve(p);
+  const tail = [];
+  for (;;) {
+    try { return path.join(fs.realpathSync.native(cur), ...tail.reverse()); } catch { /* walk up */ }
+    const up = path.dirname(cur);
+    if (up === cur) return path.resolve(p);
+    tail.push(path.basename(cur));
+    cur = up;
+  }
+}
+const inside = (f, dir) => f === dir || f.startsWith(dir + path.sep);
+
+// Claim repo key, as _lib.discoverRepos defines it: a top-level non-dot directory
+// that the workspace repo itself does not track; everything else is '.'.
+// (discoverRepos itself scans every worktree and takes seconds: too slow here.)
+function repoKey(root, file) {
+  const seg = path.relative(root, file).split(path.sep)[0];
+  if (!seg || seg.startsWith('.') || seg === 'node_modules' || path.join(root, seg) === file) return '.';
+  try { if (!fs.statSync(path.join(root, seg)).isDirectory()) return '.'; } catch { return '.'; }
+  try {
+    const r = require('child_process').spawnSync('git', ['-C', root, 'ls-tree', '--name-only', 'HEAD', '--', seg], { encoding: 'utf8', timeout: 1500 });
+    if (r.status === 0 && r.stdout.trim()) return '.';
+  } catch { /* no git: treat as its own repo */ }
+  return seg;
+}
+
+function seenBefore(sessionId, key) {
+  if (!sessionId || !(REPEAT_MIN > 0)) return false;
+  const dir = path.join(os.tmpdir(), 'claimgate-' + (process.getuid ? process.getuid() : 'u'));
+  const f = path.join(dir, crypto.createHash('sha256').update(String(sessionId)).digest('hex').slice(0, 24) + '.json');
+  let m = {};
+  try { m = JSON.parse(fs.readFileSync(f, 'utf8')) || {}; } catch { /* first */ }
+  const now = Date.now();
+  const hit = typeof m[key] === 'number' && now - m[key] < REPEAT_MIN * 60000;
+  if (!hit) {
+    m[key] = now;
+    for (const k of Object.keys(m)) if (now - m[k] > REPEAT_MIN * 60000) delete m[k];
+    try {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const tmp = f + '.' + process.pid;
+      fs.writeFileSync(tmp, JSON.stringify(m));
+      fs.renameSync(tmp, f);
+    } catch { /* suppression is best effort */ }
+  }
+  return hit;
+}
+
 function main(raw) {
   let input;
   try { input = JSON.parse(raw); } catch { process.stderr.write('claimgate: unreadable hook input, allowing\n'); return 0; }
@@ -41,29 +106,25 @@ function main(raw) {
   const ti = input.tool_input || {};
   const fp = ti.file_path || ti.notebook_path;
   if (!fp || typeof fp !== 'string') return 0;
-  const file = path.resolve(input.cwd || process.cwd(), fp);
-  const aiDir = process.env.AI_DIR ? path.resolve(process.env.AI_DIR) : path.resolve(__dirname, '..');
-  const root = process.env.AI_WORKSPACE_ROOT ? path.resolve(process.env.AI_WORKSPACE_ROOT) : path.resolve(__dirname, '..', '..');
-  if (file !== root && !file.startsWith(root + path.sep)) return 0;
-  if (file.includes('/scratchpad/')) return 0; // system tmp is outside the root already
-  const relRoot = path.relative(root, file);
-  const aiRel = path.relative(root, aiDir);
+  const aiDir = real(process.env.AI_DIR ? path.resolve(process.env.AI_DIR) : path.resolve(__dirname, '..'));
+  const root = real(process.env.AI_WORKSPACE_ROOT ? path.resolve(process.env.AI_WORKSPACE_ROOT) : path.resolve(__dirname, '..', '..'));
+  const file = real(path.resolve(input.cwd || process.cwd(), fp));
+  if (!inside(file, root)) return 0;
   for (const m of ['sessions', 'locks', 'runtime', 'certifications', 'status']) {
-    const p = aiRel + path.sep + m;
-    if (relRoot === p || relRoot.startsWith(p + path.sep)) return 0;
+    if (inside(file, path.join(aiDir, m))) return 0; // tool-managed state
   }
   let lib = null;
   try { lib = require('./_lib.cjs'); } catch { /* fall back to regex only */ }
   const locksDir = path.join(aiDir, 'locks');
   let names = [];
   try { names = fs.readdirSync(locksDir).filter((n) => n.endsWith('.json')); } catch { /* none */ }
-  let covered = false;
+  let covered = false, staleOnly = null;
   for (const n of names) {
     try {
       const l = JSON.parse(fs.readFileSync(path.join(locksDir, n), 'utf8'));
       if (!l || !l.repoPath || !['WRITE', 'MIGRATION'].includes(l.mode)) continue;
-      const rp = path.resolve(l.repoPath);
-      if (file !== rp && !file.startsWith(rp + path.sep)) continue;
+      const rp = real(l.repoPath);
+      if (!inside(file, rp)) continue;
       const rel = path.relative(rp, file).split(path.sep).join('/');
       const pats = (Array.isArray(l.paths) ? l.paths : [l.paths]).filter(Boolean)
         .flatMap((p) => (lib && lib.patternList ? lib.patternList(p) : [String(p)]));
@@ -74,16 +135,25 @@ function main(raw) {
         if (rx && rx.test(rel)) { hit = true; break; }
       }
       if (!hit) continue;
-      try { // terminal owner session => claim is not active
-        const s = JSON.parse(fs.readFileSync(path.join(aiDir, 'sessions', l.sessionId + '.json'), 'utf8'));
-        if (s && ['COMPLETE', 'ABANDONED'].includes(s.status)) continue;
-      } catch { /* session record unreadable: lock stands */ }
+      let s = null;
+      try { s = JSON.parse(fs.readFileSync(path.join(aiDir, 'sessions', l.sessionId + '.json'), 'utf8')); } catch { /* unreadable: lock stands */ }
+      if (s && ['COMPLETE', 'ABANDONED'].includes(s.status)) continue;
+      const hbAge = s && s.heartbeatAt ? (Date.now() - Date.parse(s.heartbeatAt)) / 3600000 : 0;
+      if (hbAge > STALE_HOURS) { staleOnly = staleOnly || { id: l.sessionId, h: Math.round(hbAge) }; continue; }
       covered = true; break;
     } catch { /* unreadable lock: skip */ }
   }
   if (covered) return 0;
-  const msg = `claimgate: ${file} is not covered by any active claim (WO? run .ai/bin/claim before writing)`;
+  const rel = path.relative(root, file);
+  const key = repoKey(root, file);
+  const inRepo = key === '.' ? rel : path.relative(path.join(root, key), file);
+  const glob = path.dirname(inRepo) === '.' ? inRepo : path.dirname(inRepo) + '/**';
+  const why = staleOnly
+    ? `${rel} is covered only by a stale claim (${staleOnly.id}, heartbeat ${staleOnly.h}h ago); if it is not yours, claim your own`
+    : `${rel} has no active WRITE claim`;
+  const msg = `claimgate: ${why}. Claim before writing: .ai/bin/claim --session <id> --work-order WO-NNNN --repo ${key} --path '${glob}' --mode WRITE`;
   if (process.env.CLAIMGATE_MODE === 'block') { process.stderr.write(msg + '\n'); return 2; }
+  if (seenBefore(input.session_id, (staleOnly ? 'stale:' : 'none:') + file)) return 0;
   process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: msg } }) + '\n');
   return 0;
 }

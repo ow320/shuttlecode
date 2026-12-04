@@ -215,7 +215,14 @@ function lifecycleWrite(kind) {
     if (!data || typeof data !== 'object' || Array.isArray(data)) die(2, 'INVALID', '--data-json must be an object');
     if (type === 'finding' && !(data.criterion && data.location)) die(2, 'INVALID', 'a finding cites a criterion (AC number or Owner words) and a location (path:line)');
     if (type === 'owner-decision' && !(data.decision && data.quote)) die(2, 'INVALID', "an owner-decision records the decision and the Owner's own words (quote)");
-    if (type === 'certificate') data.policyVersion = data.policyVersion || LC.POLICY_VERSION;
+    if (type === 'certificate') {
+      // WO-0728: a certificate states its verdict and what it certifies; an empty one (WO-0721 event 41) is refused.
+      if (!['PASS', 'FAIL'].includes(data.verdict)) die(2, 'INVALID', 'a certificate records verdict PASS or FAIL');
+      if (!/^[0-9a-f]{40}$/.test(data.head || '')) die(2, 'INVALID', 'a certificate names the certified head (full 40-hex sha)');
+      if (!data.acHash || typeof data.acHash !== 'string') die(2, 'INVALID', 'a certificate names the acceptance criteria it certifies (acHash)');
+      if (data.verdict === 'PASS' && !(Array.isArray(data.evidence) && data.evidence.length)) die(2, 'INVALID', 'a PASS certificate cites at least one evidence event');
+      data.policyVersion = data.policyVersion || LC.POLICY_VERSION;
+    }
     if (type === 'assigned' && !(['QA', 'REVIEWER', 'ENGINEER'].includes(data.role) && /^s-\d{8}-\d{4}-[A-Za-z0-9-]+$/.test(data.session || ''))) die(2, 'INVALID', 'an assigned event names a role (QA/REVIEWER/ENGINEER) and a session id');
     if (['deployed', 'verified', 'owner-decision'].includes(type) && data.decision !== 'REJECT' && !(data.sha && data.project && data.environment)) die(2, 'INVALID', 'a ' + type + ' event names the sha, project and environment');
     pre = { type, data };
