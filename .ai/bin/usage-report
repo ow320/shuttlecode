@@ -1,0 +1,120 @@
+#!/usr/bin/env node
+'use strict';
+// usage-report -- deterministic resource accounting from records that already exist (WO-0729).
+//
+//   usage-report --transcript <session.jsonl> [--since ISO] [--until ISO] [--wo WO-0713,WO-0716,...] [--json]
+//
+// Reads, and never writes:
+//   * the Claude Code session transcript (<session>.jsonl) and its subagents/agent-*.jsonl + .meta.json:
+//     per-message token usage (deduplicated by message id), model, timestamps, tool calls;
+//   * .ai/work-orders/WO-NNNN.events.jsonl: lifecycle events (evidence runs, findings, certificates, durations).
+// Every number printed is MEASURED from those files. What the files do not contain (subscription quota,
+// cost, rate-limit position) is reported as UNAVAILABLE, never estimated here.
+const fs = require('fs');
+const path = require('path');
+
+const args = process.argv.slice(2);
+const opt = (n) => { const i = args.indexOf('--' + n); return i >= 0 ? args[i + 1] : undefined; };
+const T = opt('transcript');
+if (!T) { console.error('usage: usage-report --transcript <session.jsonl> [--since ISO] [--until ISO] [--wo WO-…] [--json]'); process.exit(2); }
+const since = opt('since') ? Date.parse(opt('since')) : -Infinity;
+const until = opt('until') ? Date.parse(opt('until')) : Infinity;
+const inWindow = (ts) => { const t = Date.parse(ts); return t >= since && t <= until; };
+
+function readJsonl(f) {
+  const out = [];
+  let raw = '';
+  try { raw = fs.readFileSync(f, 'utf8'); } catch { return out; }
+  for (const line of raw.split('\n')) { if (!line) continue; try { out.push(JSON.parse(line)); } catch { /* partial line */ } }
+  return out;
+}
+
+// One transcript -> totals. Streaming writes one line per content block, all with the same message id and
+// the same usage: count each id once.
+function account(lines) {
+  const seen = new Set();
+  const t = { messages: 0, input: 0, output: 0, cacheWrite: 0, cacheRead: 0, toolCalls: 0, models: {}, first: null, last: null };
+  for (const l of lines) {
+    if (l.type !== 'assistant' || !l.message || !l.message.usage) continue;
+    if (!inWindow(l.timestamp)) continue;
+    const id = l.message.id || l.uuid;
+    for (const c of (l.message.content || [])) if (c && c.type === 'tool_use') t.toolCalls++;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const u = l.message.usage;
+    t.messages++;
+    t.input += u.input_tokens || 0;
+    t.output += u.output_tokens || 0;
+    t.cacheWrite += u.cache_creation_input_tokens || 0;
+    t.cacheRead += u.cache_read_input_tokens || 0;
+    const m = l.message.model || 'unknown';
+    t.models[m] = (t.models[m] || 0) + 1;
+    if (!t.first || l.timestamp < t.first) t.first = l.timestamp;
+    if (!t.last || l.timestamp > t.last) t.last = l.timestamp;
+  }
+  t.minutes = t.first ? Math.round((Date.parse(t.last) - Date.parse(t.first)) / 60000) : 0;
+  return t;
+}
+
+const main = account(readJsonl(T));
+const subDir = path.join(T.replace(/\.jsonl$/, ''), 'subagents');
+const agents = [];
+let names = [];
+try { names = fs.readdirSync(subDir).filter((n) => /^agent-.*\.jsonl$/.test(n)); } catch { /* none */ }
+for (const n of names) {
+  const lines = readJsonl(path.join(subDir, n));
+  const acc = account(lines);
+  if (!acc.messages) continue;
+  let meta = {};
+  try { meta = JSON.parse(fs.readFileSync(path.join(subDir, n.replace(/\.jsonl$/, '.meta.json')), 'utf8')); } catch { /* none */ }
+  const firstUser = lines.find((l) => l.type === 'user');
+  const prompt = firstUser && typeof firstUser.message.content === 'string' ? firstUser.message.content : '';
+  const wo = (prompt.match(/WO-\d{4}/g) || []).filter((v, i, a) => a.indexOf(v) === i).slice(0, 3);
+  agents.push({ id: n.replace(/^agent-|\.jsonl$/g, ''), description: meta.description || '', model: meta.model || Object.keys(acc.models)[0],
+    modelNamed: meta.modelNotNamed === false || meta.modelNotNamed === undefined ? 'yes' : 'no', finished: meta.finished !== false,
+    briefChars: prompt.length, wo, ...acc });
+}
+agents.sort((a, b) => (a.first < b.first ? -1 : 1));
+
+// Work-order lifecycle records.
+const woIds = (opt('wo') || '').split(',').filter(Boolean);
+const aiDir = path.resolve(__dirname, '..');
+const wos = [];
+for (const id of woIds) {
+  const ev = readJsonl(path.join(aiDir, 'work-orders', id + '.events.jsonl'));
+  if (!ev.length) { wos.push({ id, missing: true }); continue; }
+  const by = (t) => ev.filter((e) => e.type === t);
+  const tr = by('transition');
+  const start = (tr.find((e) => e.data.to === 'EXECUTING') || ev[0]).at;
+  const end = (tr.filter((e) => ['CERTIFIED', 'CLOSED'].includes(e.data.to)).pop() || {}).at || null;
+  const evidence = by('evidence');
+  const findings = by('finding');
+  const qaSessions = new Set(by('assigned').map((e) => e.data.session));
+  wos.push({ id, risk: (by('planned').pop() || { data: {} }).data.risk || null, events: ev.length,
+    evidenceRuns: evidence.length, evidenceNotPass: evidence.filter((e) => e.data.outcome && e.data.outcome !== 'PASS').length,
+    findings: findings.length, findingsByQa: findings.filter((e) => qaSessions.has(e.session)).length,
+    repairRounds: tr.filter((e) => e.data.to === 'REPAIR_REQUIRED').length, certificates: by('certificate').length,
+    qaAssigned: qaSessions.size, state: (tr.pop() || { data: {} }).data.to || 'REQUESTED',
+    hoursExecToCert: end ? Math.round((Date.parse(end) - Date.parse(start)) / 360000) / 10 : null });
+}
+
+const total = agents.reduce((s, a) => ({ input: s.input + a.input, output: s.output + a.output, cacheWrite: s.cacheWrite + a.cacheWrite, cacheRead: s.cacheRead + a.cacheRead }), { input: 0, output: 0, cacheWrite: 0, cacheRead: 0 });
+const report = { transcript: T, window: { since: opt('since') || null, until: opt('until') || null }, main, agents, agentTotals: total, workOrders: wos,
+  unavailable: ['subscription quota / plan-limit position (not in local records)', 'cost (subscription, not metered)', 'tokens of turns before the window or in other sessions'] };
+if (args.includes('--json')) { process.stdout.write(JSON.stringify(report, null, 2) + '\n'); process.exit(0); }
+
+const k = (n) => (n >= 1e6 ? (n / 1e6).toFixed(2) + 'M' : n >= 1e3 ? Math.round(n / 1e3) + 'k' : String(n));
+const fresh = (a) => a.input + a.cacheWrite + a.output; // tokens not served from cache
+console.log('MEASURED from ' + path.basename(T) + (report.window.since ? ' since ' + report.window.since : '') + (report.window.until ? ' until ' + report.window.until : ''));
+console.log('\nMain session: ' + main.messages + ' model calls, ' + main.toolCalls + ' tool calls, ' + main.minutes + ' min; in ' + k(main.input) + ' · cache-write ' + k(main.cacheWrite) + ' · cache-read ' + k(main.cacheRead) + ' · out ' + k(main.output) + '; models ' + JSON.stringify(main.models));
+console.log('\nSubagents (' + agents.length + '):');
+console.log('| started | model | named | finished | description | WO | calls | tools | min | brief chars | fresh tok | cache-read | out |');
+console.log('|---|---|---|---|---|---|---|---|---|---|---|---|---|');
+for (const a of agents) console.log(`| ${a.first.slice(5, 16)} | ${a.model.replace('claude-', '')} | ${a.modelNamed} | ${a.finished ? 'yes' : 'NO'} | ${a.description} | ${a.wo.join(' ')} | ${a.messages} | ${a.toolCalls} | ${a.minutes} | ${a.briefChars} | ${k(fresh(a))} | ${k(a.cacheRead)} | ${k(a.output)} |`);
+console.log(`\nSubagent totals: fresh ${k(fresh(total))} · cache-read ${k(total.cacheRead)} · out ${k(total.output)}`);
+if (wos.length) {
+  console.log('\n| WO | risk | state | events | evidence runs (not PASS) | QA assigned | findings (by QA) | repair rounds | certificates | h EXECUTING→CERTIFIED/CLOSED |');
+  console.log('|---|---|---|---|---|---|---|---|---|---|');
+  for (const w of wos) console.log(w.missing ? `| ${w.id} | no lifecycle log | | | | | | | | |` : `| ${w.id} | ${w.risk} | ${w.state} | ${w.events} | ${w.evidenceRuns} (${w.evidenceNotPass}) | ${w.qaAssigned} | ${w.findings} (${w.findingsByQa}) | ${w.repairRounds} | ${w.certificates} | ${w.hoursExecToCert ?? '-'} |`);
+}
+console.log('\nUNAVAILABLE (not estimated): ' + report.unavailable.join('; '));
