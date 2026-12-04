@@ -35,6 +35,11 @@
       "id": 2,
       "text": "Deferred by the Owner until context efficiency is operational: ForgedBench, framework research, orchestration, dashboards",
       "since": "2026-12-04T15:25:51.976Z"
+    },
+    {
+      "id": 3,
+      "text": "Owner directive 2026-12-04 verbatim: .ai/cto/owner-directives/2026-12-04-certification-recovery-and-context.md (read it before planning the recovery)",
+      "since": "2026-12-04T15:27:31.822Z"
     }
   ],
   "next": [
@@ -42,5 +47,5 @@
     "Implement WO-0732 and WO-0731 as engineer session (not the planner); continue the existing QA reviewer only if its context is still efficient, else one forged-qa (sonnet; opus only for the WO-0731 deploy review if judgment demands)",
     "After certification: merge feature/deploy-safety-wo0727 (+WO-0731) into forged main, Actions-usage check, push; no production deploy"
   ],
-  "updatedAt": "2026-12-04T15:25:51.976Z"
+  "updatedAt": "2026-12-04T15:27:31.822Z"
 }
