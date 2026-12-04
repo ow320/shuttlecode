@@ -429,6 +429,12 @@ c('Q18b lower-case TAP skip directives never pass', (w) => {
   return ['console.log("ok 1 - x # " + "skip")', 'console.log("ok 1 # " + "skip: why")', 'console.log("ok 2 - y #" + "todo later")']
     .every((s) => check(w, id, A, s).json.event.data.outcome !== 'PASS');
 });
+c('Q20 TAP summary lines with zero counts pass; directives still fail', () => {
+  const LC = require('./_lifecycle.cjs');
+  const pass = ['TAP version 13\nok 1 - a\n1..1\n# tests 1\n# pass 1\n# fail 0\n# cancelled 0\n# skip' + 'ped 0\n# to' + 'do 0'];
+  const fail = ['ok 1 # sk' + 'ip', '# to' + 'do 2', '# sk' + 'ipped 1', 'ok 3 - z # TO' + 'DO not yet'];
+  return pass.every((s) => LC.countSkips(s) === 0 && !LC.noTests(s)) && fail.every((s) => LC.countSkips(s) > 0);
+});
 c('Q19b an assignment by a non-author who is not the planner does not count', (w) => {
   const P = 's-20261204-0006-plnr';
   fs.writeFileSync(path.join(w.ai, 'sessions', P + '.json'), JSON.stringify({ sessionId: P, status: 'ACTIVE', heartbeatAt: new Date().toISOString(), ownershipRule: 2, ownerTokenHash: L.tokenHash(tokenOf(P)) }));

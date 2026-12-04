@@ -179,7 +179,8 @@ const SKIP_PATTERNS = [/#\s*skip(?:ped)?\s+(\d+)/gi, /(\d+)\s+skipped\b/gi, /\bs
 // A TAP/node:test directive "# SKIP" / "# TODO" anywhere on a line counts, so a
 // runner that prints no summary is still caught (WO-0717 #39).
 // TAP directives are case-insensitive (`# skip`, `#Skip: why`).
-const SKIP_LINE_PATTERNS = [/#\s*(?:SKIP|TODO)\b/gi, /\bSKIPPED\b/g];
+// A directive, not a summary: "# todo 0" / "# skip 3" lines are counts, read by SKIP_PATTERNS above.
+const SKIP_LINE_PATTERNS = [/#\s*(?:SKIP|TODO)\b(?![ \t]+\d+[ \t]*$)/gim, /\bSKIPPED\b/g];
 function countSkips(text) {
   let n = 0;
   for (const re of SKIP_PATTERNS) for (const m of text.matchAll(re)) n += Number(m[1]) || 0;
