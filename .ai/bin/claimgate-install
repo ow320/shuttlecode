@@ -14,7 +14,9 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const SETTINGS = process.env.CLAIMGATE_SETTINGS || path.join(os.homedir(), '.claude', 'settings.json');
+const SETTINGS_LINK = process.env.CLAIMGATE_SETTINGS || path.join(os.homedir(), '.claude', 'settings.json');
+// Write through a symlinked settings file to its target instead of replacing the link (WO-0728 QA).
+const SETTINGS = (() => { try { return fs.realpathSync(SETTINGS_LINK); } catch { return SETTINGS_LINK; } })();
 const GATE = path.resolve(__dirname, 'claimgate');
 const COMMAND = `CLAIMGATE_MODE=warn node "${GATE}"`;
 const MATCHER = 'Edit|Write|MultiEdit|NotebookEdit';
@@ -24,7 +26,13 @@ const arg = process.argv[2] || '';
 function load() {
   if (!fs.existsSync(SETTINGS)) return { raw: null, json: {} };
   const raw = fs.readFileSync(SETTINGS, 'utf8');
-  return { raw, json: raw.trim() ? JSON.parse(raw) : {} };
+  const json = raw.trim() ? JSON.parse(raw) : {};
+  // WO-0728 QA: refuse shapes this tool would mis-handle (null, arrays, non-object hooks, non-array PreToolUse).
+  const plain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+  if (!plain(json)) throw new Error('the top level is not a JSON object');
+  if (json.hooks !== undefined && !plain(json.hooks)) throw new Error('"hooks" is not an object');
+  if (json.hooks && json.hooks.PreToolUse !== undefined && !Array.isArray(json.hooks.PreToolUse)) throw new Error('"hooks.PreToolUse" is not an array');
+  return { raw, json };
 }
 function save(raw, json) {
   if (raw !== null) {
@@ -46,7 +54,7 @@ function entries(json) {
 }
 
 let st;
-try { st = load(); } catch (e) { console.error('claimgate-install: ' + SETTINGS + ' is not valid JSON; nothing changed (' + e.message + ')'); process.exit(3); }
+try { st = load(); } catch (e) { console.error('claimgate-install: ' + SETTINGS + ' is not valid JSON or not a settings object; nothing changed (' + e.message + ')'); process.exit(3); }
 const found = entries(st.json);
 
 if (arg === '--check') {

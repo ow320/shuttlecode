@@ -47,7 +47,9 @@ function re(glob) {
     else r += c.replace(/[.+^$()|[\]\\]/g, '\\$&');
   }
   if (brace) return null;
-  return new RegExp(r + '(?:/.*)?$');
+  // A wildcard pattern matches whole paths only: `src/*` covers src/a.ts, not src/a/b.ts (WO-0728 QA). Plain
+  // directory prefixes are _lib.globCovers' job.
+  return new RegExp(r + '$');
 }
 
 // realpath of the nearest existing ancestor, with the non-existent tail re-attached.
@@ -138,7 +140,9 @@ function main(raw) {
       let s = null;
       try { s = JSON.parse(fs.readFileSync(path.join(aiDir, 'sessions', l.sessionId + '.json'), 'utf8')); } catch { /* unreadable: lock stands */ }
       if (s && ['COMPLETE', 'ABANDONED'].includes(s.status)) continue;
+      // An unparsable heartbeat cannot prove the claim is live: treat it as stale (WO-0728 QA).
       const hbAge = s && s.heartbeatAt ? (Date.now() - Date.parse(s.heartbeatAt)) / 3600000 : 0;
+      if (Number.isNaN(hbAge)) { staleOnly = staleOnly || { id: l.sessionId, h: '?' }; continue; }
       if (hbAge > STALE_HOURS) { staleOnly = staleOnly || { id: l.sessionId, h: Math.round(hbAge) }; continue; }
       covered = true; break;
     } catch { /* unreadable lock: skip */ }

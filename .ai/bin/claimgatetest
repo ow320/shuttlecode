@@ -82,6 +82,29 @@ t('different file still warns', warned(run(S(P('other/r2.ts')), TMP)));
 t('other Claude session still warns', warned(run({ ...S(P('other/r.ts')), session_id: 'claude-sess-2' }, TMP)));
 t('repeat window 0 disables suppression', warned(run(S(P('other/r.ts')), { ...TMP, CLAIMGATE_REPEAT_MINUTES: '0' })));
 t('block mode never suppressed', run(S(P('other/r.ts')), { ...TMP, CLAIMGATE_MODE: 'block' }).status === 2);
+// WO-0728 QA fixes
+lock('l9', 'sA', ['one/*']);
+t('single-star claim does not cover a nested file (same rule as claim)', warned(run(W(P('one/a/b.ts')))) && silent(run(W(P('one/a.ts')))));
+fs.writeFileSync(path.join(ai, 'sessions', 'sBad.json'), JSON.stringify({ sessionId: 'sBad', status: 'ACTIVE', heartbeatAt: 'not-a-date' }));
+lock('l10', 'sBad', ['badhb/**']);
+t('unparsable heartbeat is not cover', warned(run(W(P('badhb/a.ts')))));
+{
+  const I = path.join(__dirname, 'claimgate-install');
+  const dir = path.join(base, 'inst'); fs.mkdirSync(dir);
+  const inst = (f, a = []) => spawnSync('node', [I, ...a], { encoding: 'utf8', env: { ...process.env, CLAIMGATE_SETTINGS: f } });
+  let shapesOk = true;
+  for (const [n, body] of [['null', 'null'], ['arr', '[]'], ['hooks', '{"hooks":[]}'], ['pre', '{"hooks":{"PreToolUse":{}}}']]) {
+    const f = path.join(dir, n + '.json'); fs.writeFileSync(f, body);
+    const r1 = inst(f), r2 = inst(f, ['--check']);
+    shapesOk = shapesOk && r1.status === 3 && r2.status === 3 && fs.readFileSync(f, 'utf8') === body;
+  }
+  t('installer refuses null/array/odd shapes with exit 3 and changes nothing', shapesOk);
+  const target = path.join(dir, 'real.json'), link = path.join(dir, 'link.json');
+  fs.writeFileSync(target, '{"theme":"dark"}'); fs.symlinkSync(target, link);
+  const r = inst(link);
+  t('installer writes through a symlinked settings file', r.status === 0 && fs.lstatSync(link).isSymbolicLink() && JSON.parse(fs.readFileSync(target, 'utf8')).hooks.PreToolUse.length === 1
+    && inst(link, ['--check']).status === 0 && inst(link).stdout.includes('already installed'));
+}
 for (let i = 0; i < 200; i++) lock('f' + i, 'sA', ['fix' + i + '/**']);
 const times = []; for (let i = 0; i < 5; i++) times.push(run(W(P('other/z.ts'))).ms);
 const best = Math.min(...times);
