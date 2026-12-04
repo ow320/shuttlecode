@@ -512,6 +512,102 @@ c('E9c a newline inside a changed path cannot hide a protected file', () => {
   return LC.protectedTouched(['a\nb/package.json', '.ai/bin/a\nb', 'x/vitest.config.\nts'], []).length === 3;
 });
 
+// ---- WO-0732 (L-001 executable): planner != author, recovery re-plan, assignments validated when written ----
+const planned = (w, risk = 'standard') => {
+  const id = newWo(w);
+  wo(w, ['plan', id, '--ac-file', path.join(w.ws, 'ac.md'), '--risk', risk, '--session', C]);
+  tr(w, id, 'PLANNED', C);
+  return id;
+};
+const replan = (w, id, approval, sid = C, acFile = 'ac.md') => wo(w, ['plan', id, '--ac-file', path.join(w.ws, acFile), '--risk', 'standard', '--session', sid,
+  ...(approval === undefined ? [] : ['--recovery-approval', String(approval)])]);
+const ownerDecision = (w, id, extra = {}) => ev(w, id, 'owner-decision', { decision: 'AUTHORIZE_CERTIFICATION_RECOVERY', scope: id, quote: 'authorized',
+  sha: 'a'.repeat(40), project: 'engine', environment: 'none', ...extra }, C).json.event.seq;
+c('L001 the planner cannot start executing standard work (refused, cites L-001)', (w) => {
+  const id = planned(w);
+  const r = tr(w, id, 'EXECUTING', C);
+  return refused(r, /L-001/) && state(w, id).state === 'PLANNED' && tr(w, id, 'EXECUTING', A).status === 0;
+});
+c('L001 the planner may execute routine work, recorded with a warning', (w) => {
+  const id = planned(w, 'routine');
+  const r = tr(w, id, 'EXECUTING', C);
+  return r.status === 0 && /L-001/.test(r.json.event.data.warning);
+});
+c('L001 a session assigned QA on the work cannot start executing it', (w) => {
+  const id = planned(w);
+  assign(w, id, B);
+  return refused(tr(w, id, 'EXECUTING', B), /assigned QA\/REVIEWER/);
+});
+c('R1 a re-plan after start is refused without an approval', (w) => {
+  const id = toVerifying(w);
+  const r = replan(w, id);
+  return r.status === 2 && /recovery-approval/.test(r.stdout) && state(w, id).state === 'VERIFYING';
+});
+c('R2 a re-plan is refused for a wrong, non-owner, other-work-order or missing approval', (w) => {
+  const id = toVerifying(w);
+  const note = ev(w, id, 'note', { t: 1 }, C).json.event.seq;
+  const wrongDecision = ownerDecision(w, id, { decision: 'APPROVE_PRODUCTION' });
+  const otherWo = ownerDecision(w, id, { scope: 'WO-9999' });
+  const noScope = ownerDecision(w, id, { scope: undefined });
+  const results = [note, wrongDecision, otherWo, noScope, 999].map((n) => replan(w, id, n));
+  return results.every((r) => r.status === 2 && /recovery re-plan refused/.test(r.stdout)) && state(w, id).state === 'VERIFYING';
+});
+c('R3 a valid approval allows the re-plan; history intact, state and authors kept, approval single use', (w) => {
+  const id = toVerifying(w);
+  const before = fs.readFileSync(path.join(w.ai, 'work-orders', id + '.events.jsonl'), 'utf8');
+  const n = ownerDecision(w, id);
+  const afterDecision = fs.readFileSync(path.join(w.ai, 'work-orders', id + '.events.jsonl'), 'utf8');
+  const r = replan(w, id, n);
+  const e = r.json && r.json.event;
+  const s = state(w, id);
+  const now = fs.readFileSync(path.join(w.ai, 'work-orders', id + '.events.jsonl'), 'utf8');
+  return r.status === 0 && e.data.recovery === true && e.data.approval === n && s.state === 'VERIFYING' && s.authors.includes(A) &&
+    now.startsWith(afterDecision) && afterDecision.startsWith(before) && replan(w, id, n).status === 2;
+});
+c('R4 an author cannot write the recovery re-plan', (w) => {
+  const id = toVerifying(w);
+  const n = ownerDecision(w, id);
+  const r = replan(w, id, n, A);
+  return r.status === 2 && /authored/.test(r.stdout);
+});
+c('R5 same criteria keep the earlier certificate valid; changed criteria invalidate it', (w) => {
+  const same = toVerifying(w);
+  const cert1 = certify(w, same, B, [passCheck(w, same)]);
+  replan(w, same, ownerDecision(w, same));
+  const ok = tr(w, same, 'CERTIFIED', B, ['--certificate', String(cert1)]).status === 0;
+  const chg = toVerifying(w);
+  const cert2 = certify(w, chg, B, [passCheck(w, chg)]);
+  replan(w, chg, ownerDecision(w, chg), C, 'ac2.md');
+  return ok && refused(tr(w, chg, 'CERTIFIED', B, ['--certificate', String(cert2)]), /acceptance criteria/);
+});
+c('S1 an assignment to the planner or to an author is refused when written', (w) => {
+  const id = toVerifying(w);
+  const r1 = assign(w, id, C);
+  const r2 = assign(w, id, A);
+  const r3 = assign(w, id, A, C, 'REVIEWER');
+  return [r1, r2, r3].every((r) => r.status === 2 && /assignment refused/.test(r.stdout)) && !wo(w, ['events', id]).stdout.includes('"assigned"');
+});
+c('S2 an assignment written by a non-planner or by an author is refused when written', (w) => {
+  const id = toVerifying(w);
+  const r1 = assign(w, id, B, B);
+  const r2 = assign(w, id, B, A);
+  return r1.status === 2 && /only the planner/.test(r1.stdout) && r2.status === 2;
+});
+c('S3 an assignment before any plan is refused; a valid one is accepted and certifies', (w) => {
+  const early = newWo(w);
+  const r0 = assign(w, early, B);
+  const id = toVerifying(w);
+  const r1 = assign(w, id, B);
+  const cert = certify(w, id, B, [passCheck(w, id)]);
+  return r0.status === 2 && /no plan/.test(r0.stdout) && r1.status === 0 && !r1.json.event.data.warning &&
+    tr(w, id, 'CERTIFIED', B, ['--certificate', String(cert)]).status === 0;
+});
+c('S4 routine work: the same assignment violations are accepted with a warning', (w) => {
+  const id = toVerifying(w, 'routine');
+  const r = assign(w, id, C);
+  return r.status === 0 && /routine/.test(r.json.event.data.warning);
+});
+
 // Lesson turned into a check (WO-0717: three repair rounds were caused by test
 // names that the evidence skip detector reads as skipped tests). No case name may
 // trip the detector, or this suite can never certify itself.

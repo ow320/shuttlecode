@@ -691,6 +691,22 @@ the lifecycle on their first event. A `PROPOSED` record starts at REQUESTED.
 Any other record starts at its mapped state, marked `unverifiedStart`, because
 its history was never checked.
 
+**Planner is not the author (WO-0732, lesson L-001).** The session that recorded the current plan is the planner (the CTO).
+For standard and critical work, `transition --to EXECUTING` is refused when the transitioning session is the planner, or was
+assigned QA/REVIEWER on the work order; a different session must execute, or the plan must be re-recorded by another session
+first. Routine work is allowed and the event carries `data.warning`. `assigned` events are validated **when written**: a plan
+must exist, the writer must be the planner and not an author, the assignee must not be the planner, and a QA/REVIEWER assignee
+must not be an author (ENGINEER assignees are expected to become the author). Standard and critical work refuse (exit `2`);
+routine work records a warning. `enginecert` re-checks recorded transitions with these rules; a planner=author EXECUTING
+recorded before `PLANNER_RULE_EPOCH` (WO-0727, WO-0728) stays in the log and is reported as "historical planner=author", not failed.
+
+**Recovery re-plan.** `plan` is refused after PLANNED unless `--recovery-approval N` names an `owner-decision` event N on that
+work order with `decision: AUTHORIZE_CERTIFICATION_RECOVERY` and `scope` equal to the work-order id. The writer must not be an
+author, and N may be used by one plan only. The `planned` event records `recovery: true, approval: N`; the state does not change,
+all earlier events stay, authors are kept, and certification rules are unchanged: the same criteria hash keeps existing evidence
+and certificates valid, a changed hash invalidates them as before. Certificate rules did not change, so `POLICY_VERSION` stays
+`engine-lifecycle@2`.
+
 **Protected paths (WO-0721).** The gate is opt-in per work order: without `--repo` on the plan, it does not apply. Plan with `--repo <path>` and the lifecycle records
 the repository HEAD as `base` when work first moves to EXECUTING. At CERTIFIED it
 lists the files changed in `base..head` (renames list both paths; globs match case-insensitively). If the base cannot be read, EXECUTING is refused. Moving to EXECUTING before the first commit of the work is what makes the base true. If any of them is protected, the

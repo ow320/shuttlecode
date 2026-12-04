@@ -28,6 +28,10 @@ const HOLD = new Set(['BLOCKED', 'PAUSED']);
 // Anchors exist from this instant (workspace commit 22eea30). A record without
 // one is accepted only if its whole log predates it.
 const ANCHOR_EPOCH = Date.parse('2026-12-04T00:28:22Z');
+// WO-0732 (L-001): from this instant the planner of a standard/critical work order cannot move it to
+// EXECUTING. A planner=author EXECUTING recorded earlier (WO-0727, WO-0728) stays in the log and is reported, not failed.
+const PLANNER_RULE_EPOCH = Date.parse('2026-12-04T15:40:00Z');
+const ASSIGN_ROLES = ['QA', 'REVIEWER', 'ENGINEER'];
 const EVENT_TYPES = ['imported', 'created', 'planned', 'assigned', 'transition', 'evidence', 'certificate', 'finding',
   'disposition', 'checkpoint', 'usage', 'owner-decision', 'deployed', 'verified', 'note'];
 
@@ -141,7 +145,7 @@ function replay(events) {
     switch (e.type) {
       case 'imported': st.state = d.state; st.unverifiedStart = true; break;
       case 'created': st.state = 'REQUESTED'; break;
-      case 'planned': st.ac = d.ac; st.acHash = d.acHash; st.risk = d.risk; if (d.repo) st.repo = d.repo; break;
+      case 'planned': st.planner = e.session; st.ac = d.ac; st.acHash = d.acHash; st.risk = d.risk; if (d.repo) st.repo = d.repo; break;
       case 'finding': st.openFindings.set(e.seq, d); break;
       case 'disposition': if (d.finding && ['RESOLVED', 'NOT_APPLICABLE', 'FOLLOW_UP_WO'].includes(d.disposition)) st.openFindings.delete(d.finding); break;
       case 'transition':
@@ -233,7 +237,19 @@ function checkTransition(st, events, to, req) {
   // Resuming a hold returns to the exact state held before; that state's entry
   // evidence was already checked when it was first reached.
   if (HOLD.has(st.state) && to === st.beforeHold) { data.resumedFrom = st.state; return { ok: true, data }; }
-  if (['BLOCKED', 'PAUSED', 'FAILED', 'CANCELLED', 'ROLLED_BACK'].includes(to)) err = needReason();
+  // WO-0732 (L-001): the session that planned the work does not execute it, and neither does a session
+  // the planner assigned to verify it. Standard/critical refuse; routine records a warning.
+  if (to === 'EXECUTING' && req.session !== undefined) {
+    let why = null;
+    if (st.planner && req.session === st.planner) why = 'the session that recorded the plan (' + st.planner + ') cannot start executing it';
+    else if (events.some((e) => e.type === 'assigned' && e.data.session === req.session && ['QA', 'REVIEWER'].includes(e.data.role))) why = req.session + ' was assigned QA/REVIEWER on this work order and cannot author it';
+    if (why) {
+      const historical = req.at !== undefined && Date.parse(req.at) < PLANNER_RULE_EPOCH;
+      if (st.risk === 'routine' || historical) data.warning = 'L-001: ' + why + (historical ? ' (historical, recorded before the safeguard)' : ' (routine work: allowed)');
+      else err = 'L-001: ' + why + '; a different session must execute it, or the plan must be re-recorded by another session before execution';
+    }
+  }
+  if (err) { /* planner rule */ } else if (['BLOCKED', 'PAUSED', 'FAILED', 'CANCELLED', 'ROLLED_BACK'].includes(to)) err = needReason();
   else if (to === 'PLANNED' && st.state === 'REQUESTED') {
     if (!st.acHash || !st.risk) err = 'record the plan first: workorder plan <id> --ac-file <file> --risk <tier>';
   } else if (to === 'EXECUTING' && req.base) {
@@ -283,6 +299,23 @@ function checkTransition(st, events, to, req) {
     else data.verifiedEvent = ev.seq;
   }
   return err ? { ok: false, reason: err } : { ok: true, data };
+}
+
+/**
+ * WO-0732: validate an `assigned` event when it is written (replayed state, inside the mutex).
+ * Returns { error } (refuse), { warning } (routine work) or {}.
+ */
+function checkAssignment(st, session, data) {
+  let why = null;
+  if (!ASSIGN_ROLES.includes(data.role)) why = 'unknown role ' + data.role;
+  else if (!st.acHash || !st.planner) why = 'no plan is recorded; the planner assigns after planning';
+  else if (session !== st.planner) why = 'only the planner (' + st.planner + ') may assign, not ' + session;
+  else if (st.authors.has(session)) why = 'the writer ' + session + ' authored this work and cannot assign';
+  else if (data.session === st.planner) why = 'the planner cannot be assigned';
+  else if (data.role !== 'ENGINEER' && st.authors.has(data.session)) why = data.session + ' authored this work and cannot be assigned ' + data.role;
+  if (!why) return {};
+  if (st.risk === 'routine' && st.planner && ASSIGN_ROLES.includes(data.role)) return { warning: 'assignment (routine work: allowed): ' + why };
+  return { error: 'assignment refused: ' + why };
 }
 
 function checkCertificate(st, bySeq, req, data) {
@@ -388,5 +421,5 @@ function lastSeq(bySeq, pred) {
   return n;
 }
 
-module.exports = { DEFAULT_PROTECTED, protectedTouched, globRe, ANCHOR_EPOCH, anchorOf, checkAnchor, noTests, POLICY_VERSION, RISKS, STATES, TERMINAL, EVENT_TYPES, LEGACY, FROM_LEGACY, ChainError,
+module.exports = { PLANNER_RULE_EPOCH, checkAssignment, DEFAULT_PROTECTED, protectedTouched, globRe, ANCHOR_EPOCH, anchorOf, checkAnchor, noTests, POLICY_VERSION, RISKS, STATES, TERMINAL, EVENT_TYPES, LEGACY, FROM_LEGACY, ChainError,
   sha256, eventsFile, readEvents, appendEvent, replay, allowedNext, checkTransition, runEvidence, countSkips, gitHead };

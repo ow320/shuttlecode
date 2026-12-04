@@ -48,7 +48,7 @@ for (const f of logs) {
     events = LC.readEvents(L.AI_DIR, id);
     LC.checkAnchor(L.AI_DIR, id, events, record);
   } catch (e) { add('replay', id + ' chain+anchor', false, e.message); continue; }
-  let bad = []; let earlier = 0; let checked = 0;
+  let bad = []; let earlier = 0; let checked = 0; let hist = [];
   for (let i = 0; i < events.length; i++) {
     const e = events[i];
     if (e.type !== 'transition') continue;
@@ -64,14 +64,15 @@ for (const f of logs) {
     const req = { head: d.head, certificate: d.certificateSeq, approval: d.approvalSeq, stagingEvidence: d.stagingEvidence,
       deployedEvent: d.deployedEvent, verifiedEvent: d.verifiedEvent, reason: d.reason || d.noStagingReason || d.noDeployReason,
       project: appr && appr.data.project, environment: appr && appr.data.environment, base: d.base,
-      changed: d.protectedTouched ? d.protectedTouched : (st.repo && st.base ? [] : undefined), protectedPatterns: [] };
+      changed: d.protectedTouched ? d.protectedTouched : (st.repo && st.base ? [] : undefined), protectedPatterns: [], session: e.session, at: e.at };
     const chk = LC.checkTransition(st, prior, d.to, req);
     checked++;
+    if (chk.ok && chk.data.warning && /historical/.test(chk.data.warning)) hist.push(e.seq);
     if (!chk.ok) bad.push('seq ' + e.seq + ' ' + d.from + '->' + d.to + ': ' + chk.reason);
   }
   replayed++;
   add('replay', id + ' (' + events.length + ' events, state ' + LC.replay(events).state + ')', bad.length === 0,
-    checked + ' transitions re-checked' + (earlier ? ', ' + earlier + ' certificate(s) under an earlier policy (chain verified)' : '') + (bad.length ? ' · ' + bad.join(' | ') : ''));
+    checked + ' transitions re-checked' + (earlier ? ', ' + earlier + ' certificate(s) under an earlier policy (chain verified)' : '') + (hist.length ? ', event ' + hist.join('/') + ': historical planner=author (kept in log)' : '') + (bad.length ? ' · ' + bad.join(' | ') : ''));
 }
 add('replay', 'at least one real lifecycle log replayed', replayed > 0, replayed + ' log(s)');
 

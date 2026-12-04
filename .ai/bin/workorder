@@ -201,6 +201,11 @@ function lifecycleWrite(kind) {
     const ac = text.split('\n').map((l) => l.trim()).filter((l) => /^(AC)?\d+[.):]/i.test(l));
     if (!ac.length) die(2, 'INVALID', '--ac-file has no numbered criteria (lines like "1. ..." or "AC1: ...")');
     pre = { ac, acHash: LC.sha256(ac.join('\n')), risk };
+    if (opt('recovery-approval') !== null) {
+      const n = Number(opt('recovery-approval'));
+      if (!Number.isInteger(n) || n < 1) die(2, 'INVALID', '--recovery-approval needs the number of an owner-decision event');
+      pre.recovery = true; pre.approval = n;
+    }
     if (opt('repo')) {
       let top = null;
       try { top = require('child_process').execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd: path.resolve(opt('repo')), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch { /* */ }
@@ -297,10 +302,25 @@ function lifecycleCriticalInner(kind, session, pre, ran, ctx) {
   if (LC.TERMINAL.has(st.state) && kind !== 'transition') return { ok: false, code: 2, result: 'INVALID', message: arg + ' is ' + st.state };
   let res;
   if (kind === 'plan') {
-    if (!['REQUESTED', 'PLANNED', 'FAILED'].includes(st.state)) return { ok: false, code: 2, result: 'INVALID', message: 'acceptance criteria can only be (re)planned in REQUESTED, PLANNED or FAILED, not ' + st.state };
+    if (pre.recovery) {
+      // WO-0732: a re-plan after start is possible only with a recorded Owner authorization (certification recovery).
+      const a = events.find((x) => x.seq === pre.approval);
+      const bad = (m) => ({ ok: false, code: 2, result: 'INVALID', message: 'recovery re-plan refused: ' + m });
+      if (!a) return bad('event ' + pre.approval + ' does not exist on ' + arg);
+      if (a.type !== 'owner-decision') return bad('event ' + a.seq + ' is a ' + a.type + ', not an owner-decision');
+      if (a.data.decision !== 'AUTHORIZE_CERTIFICATION_RECOVERY') return bad('event ' + a.seq + ' decides ' + a.data.decision + ', not AUTHORIZE_CERTIFICATION_RECOVERY');
+      if (a.data.scope !== arg) return bad('event ' + a.seq + ' is scoped to ' + (a.data.scope || '(no scope)') + ', not ' + arg);
+      if (st.authors.has(session)) return bad(session + ' authored this work and cannot re-plan it');
+      if (events.some((x) => x.type === 'planned' && x.data.approval === a.seq)) return bad('approval ' + a.seq + ' was already used by an earlier plan');
+    } else if (!['REQUESTED', 'PLANNED', 'FAILED'].includes(st.state)) return { ok: false, code: 2, result: 'INVALID', message: 'acceptance criteria can only be (re)planned in REQUESTED, PLANNED or FAILED, not ' + st.state + ' (after start only with --recovery-approval <owner-decision AUTHORIZE_CERTIFICATION_RECOVERY event>)' };
     if (st.risk && LC.RISKS.indexOf(pre.risk) < LC.RISKS.indexOf(st.risk)) return { ok: false, code: 2, result: 'INVALID', message: 'risk can only rise: ' + st.risk + ' -> ' + pre.risk + ' refused' };
     res = LC.appendEvent(L.AI_DIR, arg, events, 'planned', session, pre, key);
   } else if (kind === 'event') {
+    if (pre.type === 'assigned') {
+      const ck = LC.checkAssignment(st, session, pre.data);
+      if (ck.error) return { ok: false, code: 2, result: 'INVALID', message: ck.error };
+      if (ck.warning) pre.data = { ...pre.data, warning: ck.warning };
+    }
     res = LC.appendEvent(L.AI_DIR, arg, events, pre.type, session, pre.data, key);
   } else if (kind === 'evidence') {
     const data = pre.evKind === 'check' ? { kind: 'check', ...ran } : { kind: 'staging', sha: opt('sha'), ref: opt('ref') };
@@ -326,7 +346,7 @@ function lifecycleCriticalInner(kind, session, pre, ran, ctx) {
       const manifest = gitOut(['show', st.head + ':.ai-protected.json']);
       try { protectedPatterns = (manifest && JSON.parse(manifest).protectedPaths) || []; } catch { protectedPatterns = []; }
     }
-    const chk = LC.checkTransition(st, events, opt('to'), { base, changed, protectedPatterns,
+    const chk = LC.checkTransition(st, events, opt('to'), { session, base, changed, protectedPatterns,
       head: opt('head'), certificate: opt('certificate'), approval: opt('approval'), stagingEvidence: opt('staging-evidence'),
       deployedEvent: opt('deployed-event'), verifiedEvent: opt('verified-event'), reason: opt('reason'),
       project: opt('project'), environment: opt('environment') });
@@ -336,7 +356,7 @@ function lifecycleCriticalInner(kind, session, pre, ran, ctx) {
   st = persistCache(record, events);
   const e = res.event;
   return { ok: true, payload: { result: res.existing ? 'EXISTING' : 'APPENDED', workOrder: arg, event: e, state: st.state },
-    human: (res.existing ? 'EXISTING  ' : 'OK  ') + arg + '  event ' + e.seq + ' ' + e.type + (e.type === 'evidence' && e.data.outcome ? ' ' + e.data.outcome + ' (exit ' + e.data.exit + ', skipped ' + e.data.skipped + ')' : '') + '  -> state ' + st.state };
+    human: (res.existing ? 'EXISTING  ' : 'OK  ') + arg + '  event ' + e.seq + ' ' + e.type + (e.data && e.data.warning && !res.existing ? ' WARNING: ' + e.data.warning : '') + (e.type === 'evidence' && e.data.outcome ? ' ' + e.data.outcome + ' (exit ' + e.data.exit + ', skipped ' + e.data.skipped + ')' : '') + '  -> state ' + st.state };
 }
 
 switch (cmd) {
