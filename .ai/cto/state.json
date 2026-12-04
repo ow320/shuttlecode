@@ -24,7 +24,18 @@
     "WO-0732",
     "WO-0733"
   ],
-  "ownerDecisions": [],
+  "ownerDecisions": [
+    {
+      "id": 1,
+      "text": "Recovery re-plan of WO-0727/0728 needs WO-0732's plan --recovery-approval (plan refused outside REQUESTED/PLANNED/FAILED today): planner records revalidation notes now, re-plans after WO-0732 lands.",
+      "since": "2026-12-04T15:30:58.669Z"
+    },
+    {
+      "id": 2,
+      "text": "Implementations delegated to forged-engineer agents acting as engineer session c732 to keep CTO context lean; POLICY_VERSION unchanged unless certificate rules change; enginecert reports pre-safeguard planner=author EXECUTING as historical.",
+      "since": "2026-12-04T15:30:58.669Z"
+    }
+  ],
   "followUps": [
     {
       "id": 1,
@@ -43,9 +54,7 @@
     }
   ],
   "next": [
-    "Launch ONE fresh forged-planner agent (model sonnet): revalidate WO-0727/0728 AC vs Owner requirements and evidence; plan WO-0732 and WO-0731 before anyone executes them",
-    "Implement WO-0732 and WO-0731 as engineer session (not the planner); continue the existing QA reviewer only if its context is still efficient, else one forged-qa (sonnet; opus only for the WO-0731 deploy review if judgment demands)",
-    "After certification: merge feature/deploy-safety-wo0727 (+WO-0731) into forged main, Actions-usage check, push; no production deploy"
+    "After planner report: launch forged-engineer for WO-0732 (root .ai/bin) and WO-0731 (forged-wo0727) in parallel"
   ],
-  "updatedAt": "2026-12-04T15:27:31.822Z"
+  "updatedAt": "2026-12-04T15:30:58.669Z"
 }
