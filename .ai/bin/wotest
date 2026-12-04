@@ -424,6 +424,20 @@ c('W39 a mid-line skip directive with no summary line never passes; untracked co
   return r.json.event.data.outcome !== 'PASS' && r.json.event.data.untracked === 1;
 });
 
+c('Q18b lower-case TAP skip directives never pass', (w) => {
+  const id = toVerifying(w);
+  return ['console.log("ok 1 - x # " + "skip")', 'console.log("ok 1 # " + "skip: why")', 'console.log("ok 2 - y #" + "todo later")']
+    .every((s) => check(w, id, A, s).json.event.data.outcome !== 'PASS');
+});
+c('Q19b an assignment by a non-author who is not the planner does not count', (w) => {
+  const P = 's-20261204-0006-plnr';
+  fs.writeFileSync(path.join(w.ai, 'sessions', P + '.json'), JSON.stringify({ sessionId: P, status: 'ACTIVE', heartbeatAt: new Date().toISOString(), ownershipRule: 2, ownerTokenHash: L.tokenHash(tokenOf(P)) }));
+  const id = toVerifying(w); // planned by C
+  const s = passCheck(w, id);
+  assign(w, id, B, P);
+  return refused(tr(w, id, 'CERTIFIED', B, ['--certificate', String(certify(w, id, B, [s], {}, { assign: false }))]), /planner/);
+});
+
 // Lesson turned into a check (WO-0717: three repair rounds were caused by test
 // names that the evidence skip detector reads as skipped tests). No case name may
 // trip the detector, or this suite can never certify itself.

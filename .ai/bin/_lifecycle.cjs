@@ -178,7 +178,8 @@ const SKIP_PATTERNS = [/#\s*skip(?:ped)?\s+(\d+)/gi, /(\d+)\s+skipped\b/gi, /\bs
 // upper-case SKIPPED marker count one each.
 // A TAP/node:test directive "# SKIP" / "# TODO" anywhere on a line counts, so a
 // runner that prints no summary is still caught (WO-0717 #39).
-const SKIP_LINE_PATTERNS = [/#\s*(?:SKIP|TODO)\b/g, /\bSKIPPED\b/g];
+// TAP directives are case-insensitive (`# skip`, `#Skip: why`).
+const SKIP_LINE_PATTERNS = [/#\s*(?:SKIP|TODO)\b/gi, /\bSKIPPED\b/g];
 function countSkips(text) {
   let n = 0;
   for (const re of SKIP_PATTERNS) for (const m of text.matchAll(re)) n += Number(m[1]) || 0;
@@ -304,13 +305,16 @@ function checkCertificate(st, bySeq, req, data) {
     // A reviewer is real only if it wrote to this log itself (every write is authenticated).
     const writers = new Set([...bySeq.values()].map((e) => e.session));
     for (const r of reviews) if (!writers.has(r.session)) return 'reviewer ' + r.session + ' has written nothing to this work order';
-    // Independence is ASSIGNED, not self-declared (WO-0717 #38): the certifier and
-    // every reviewer must be named in an `assigned` event written before the
-    // certificate by a session that is neither the assignee nor an author.
+    // Independence is ASSIGNED, not self-declared (WO-0717 #38, #19): the certifier
+    // and every reviewer must be named in an `assigned` event written before the
+    // certificate by THE PLANNER (the session that recorded the current plan --
+    // the CTO), and the planner must be neither the assignee nor an author.
+    const planEv = [...bySeq.values()].filter((e) => e.type === 'planned').pop();
+    const planner = planEv && planEv.session;
     const assignedOk = (sid) => [...bySeq.values()].some((e) => e.type === 'assigned' && e.seq < cert.seq &&
-      e.data.session === sid && ['QA', 'REVIEWER'].includes(e.data.role) && e.session !== sid && !st.authors.has(e.session));
+      e.data.session === sid && ['QA', 'REVIEWER'].includes(e.data.role) && e.session === planner && e.session !== sid && !st.authors.has(e.session));
     for (const sid of new Set([cert.session, ...reviews.map((r) => r.session)])) {
-      if (!assignedOk(sid)) return sid + ' was not assigned as QA/REVIEWER (before the certificate) by a session that is neither it nor an author';
+      if (!assignedOk(sid)) return sid + ' was not assigned as QA/REVIEWER (before the certificate) by the planner, who must be neither it nor an author';
     }
     if (st.risk === 'critical' && !reviews.some((r) => r.role === 'QA' && r.verdict === 'PASS')) return 'critical work needs a QA PASS review';
   }
