@@ -1,0 +1,200 @@
+#!/usr/bin/env node
+'use strict';
+// context WO-NNNN [--budget <KB, default 12>] [--out <file>] [--json]
+// One compact, task-specific context package for a work order. Read-only,
+// deterministic apart from the generated timestamp (WO-0718 / WO-0711 E4).
+// Exit: 0 ok | 2 bad args | 4 no such work order | 5 lifecycle chain broken
+
+const fs = require('fs');
+const path = require('path');
+const { spawnSync } = require('child_process');
+const L = require('./_lib.cjs');
+const LC = require('./_lifecycle.cjs');
+
+function usage(msg) {
+  if (msg) console.error('context: ' + msg);
+  console.error('usage: context WO-NNNN [--budget <KB>] [--out <file>] [--json]');
+  process.exit(2);
+}
+
+const args = process.argv.slice(2);
+let id = null, budgetKB = 12, out = null, asJson = false;
+for (let i = 0; i < args.length; i++) {
+  const a = args[i];
+  if (a === '--budget') { budgetKB = Number(args[++i]); if (!(budgetKB > 0)) usage('--budget needs a positive number of KB'); }
+  else if (a === '--out') { out = args[++i]; if (!out) usage('--out needs a file'); }
+  else if (a === '--json') asJson = true;
+  else if (a.startsWith('-')) usage('unknown option ' + a);
+  else if (!id) id = a;
+  else usage('unexpected argument ' + a);
+}
+if (!id || !/^WO-\d{4,}$/.test(id)) usage('a work order id like WO-0718 is required');
+const budget = Math.floor(budgetKB * 1024);
+const bytes = (s) => Buffer.byteLength(s, 'utf8');
+
+function trunc(s, max) { // truncate to at most max bytes on a line boundary where possible
+  if (bytes(s) <= max) return s;
+  let b = Buffer.from(s, 'utf8').subarray(0, Math.max(0, max)).toString('utf8').replace(/�$/, '');
+  const nl = b.lastIndexOf('\n');
+  if (nl > max / 2) b = b.slice(0, nl);
+  return b;
+}
+const one = (v, n) => { const s = String(v == null ? '' : v).replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n - 1) + '…' : s; };
+
+const recFile = path.join(L.AI_DIR, 'work-orders', id + '.json');
+if (!fs.existsSync(recFile)) { console.error('context: no such work order ' + id); process.exit(4); }
+let record;
+try { record = JSON.parse(fs.readFileSync(recFile, 'utf8')); } catch (e) { console.error('context: unreadable record ' + id + ': ' + e.message); process.exit(4); }
+
+let events;
+try { events = LC.readEvents(L.AI_DIR, id); }
+catch (e) {
+  if (e instanceof LC.ChainError) {
+    const msg = 'CHAIN_BROKEN ' + id + ': ' + e.message + ' -- lifecycle state is NOT trustworthy; no context package produced.';
+    if (asJson) console.log(JSON.stringify({ workOrder: id, chainBroken: true, error: e.message }, null, 2)); else console.log(msg);
+    process.exit(5);
+  }
+  throw e;
+}
+const hasLife = Array.isArray(events) && events.length > 0;
+const st = hasLife ? LC.replay(events) : null;
+const seq = hasLife ? st.seq : 0;
+const generated = new Date().toISOString();
+const header = '# Context package ' + id + '  (generated ' + generated + ', event seq ' + seq + ', ' + (hasLife ? 'chain verified' : 'no lifecycle') + ')';
+
+// 1. Objective
+const s1 = '## 1. Objective\n' + (record.title || '(untitled)') + (record.description ? '\n\n' + record.description : '') + '\n';
+
+// 2. Acceptance criteria and risk
+let planned = null;
+for (const e of events || []) if (e.type === 'planned') planned = e;
+let s2 = '## 2. Acceptance criteria and risk\n';
+if (planned) {
+  const d = planned.data || {};
+  s2 += 'risk: ' + (d.risk || (st && st.risk) || 'unknown') + '   acHash: ' + (d.acHash || '-') + '   (planned seq ' + planned.seq + ')\n';
+  for (const a of d.ac || []) s2 += '- ' + String(a).replace(/\n/g, ' ') + '\n';
+} else s2 += 'No plan recorded.' + (record.lifecycle && record.lifecycle.risk ? ' risk: ' + record.lifecycle.risk : '') + '\n';
+
+// 3. State
+let s3 = '## 3. State\n';
+let eventsPart = '';
+if (hasLife) {
+  s3 += 'state: ' + st.state + '   head: ' + (st.head || '-') + '   unverifiedStart: ' + st.unverifiedStart + '   risk: ' + (st.risk || '-') + '\n';
+  s3 += 'allowed next: ' + (LC.allowedNext(st).join(', ') || '(terminal)') + '\n';
+  const f = [...st.openFindings.entries()];
+  s3 += 'open findings: ' + f.length + '\n';
+  for (const [s, d] of f) s3 += '- #' + s + ' [' + one(d.criterion, 40) + '] ' + one(d.location, 80) + ' -- ' + one(d.text, 220) + '\n';
+  let cp = null; for (const e of events) if (e.type === 'checkpoint') cp = e;
+  if (cp) s3 += 'last checkpoint (seq ' + cp.seq + ', ' + cp.at + '): ' + one(JSON.stringify(cp.data), 600) + '\n';
+  eventsPart = 'last events:\n' + events.slice(-5).map((e) => '- #' + e.seq + ' ' + e.type + ' ' + e.session + ' ' + one(JSON.stringify(e.data), 140)).join('\n') + '\n';
+} else {
+  s3 += 'No lifecycle log (legacy record). status: ' + (record.status || '-') + (record.owner ? '   owner: ' + record.owner : '') + '\n';
+}
+
+// 4. Scope
+const locks = L.loadState().locks.filter((k) => k.workOrder === id)
+  .sort((a, b) => String(a.repo).localeCompare(String(b.repo)) || String(a.lockId).localeCompare(String(b.lockId)));
+let s4 = '## 4. Scope\n' + (locks.length ? '' : 'No locks held for this work order.\n');
+for (const k of locks) s4 += '- ' + k.repo + ': ' + (k.paths || []).join(', ') + '  ' + k.mode + '  ' + k.sessionId + '\n';
+
+// 5. Dependencies
+let s5 = '## 5. Dependencies\n';
+const deps = record.dependencies || [];
+if (!deps.length) s5 += 'None.\n';
+for (const d of deps) {
+  const depId = typeof d === 'string' ? d : (d.id || d.workOrder || String(d));
+  let line = depId + '  ';
+  try {
+    const r = JSON.parse(fs.readFileSync(path.join(L.AI_DIR, 'work-orders', depId + '.json'), 'utf8'));
+    line += ((r.lifecycle && r.lifecycle.state) || r.status || '?') + '  ' + (r.title || '');
+  } catch { line += 'UNKNOWN  (record not found)'; }
+  s5 += line + '\n';
+}
+
+// 6. Last handoff
+const handoffs = (record.results && record.results.handoffs) || [];
+let handoffText = '';
+if (handoffs.length) {
+  const last = handoffs[handoffs.length - 1];
+  try { handoffText = fs.readFileSync(path.resolve(L.ROOT, last), 'utf8'); handoffText = trunc(handoffText, 2048) + (bytes(handoffText) > 2048 ? '\n… handoff cut at 2 KB' : ''); handoffText = 'file: ' + last + '\n\n' + handoffText; }
+  catch { handoffText = 'file: ' + last + ' (unreadable)'; }
+} else handoffText = 'No handoff recorded.';
+
+// 7. Repo map slices
+function repoMaps(tokens) {
+  const mapScript = path.join(L.ROOT, 'forged', 'scripts', 'repomap.mjs');
+  const byRepo = new Map();
+  for (const k of locks) {
+    if (!k.repoPath) continue;
+    if (!byRepo.has(k.repoPath)) byRepo.set(k.repoPath, new Set());
+    for (const p of k.paths || []) byRepo.get(k.repoPath).add(p);
+  }
+  if (!byRepo.size) return 'repo map unavailable (no repository in scope)\n';
+  const per = Math.max(100, Math.floor(tokens / byRepo.size));
+  let text = '';
+  for (const [rp, globs] of [...byRepo.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    const g = spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd: rp, encoding: 'utf8', timeout: 10000 });
+    const top = g.status === 0 ? g.stdout.trim() : null;
+    const own = top && path.join(top, 'scripts', 'repomap.mjs');
+    const script = own && fs.existsSync(own) ? own : (fs.existsSync(mapScript) ? mapScript : null);
+    if (!top || !script) { text += '### ' + rp + '\nrepo map unavailable\n'; continue; }
+    const a = [script, '--root', top, '--budget', String(per)];
+    for (const x of [...globs].sort()) a.push('--focus', x);
+    const r = spawnSync(process.execPath, a, { encoding: 'utf8', timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
+    text += '### ' + rp + '\n' + (r.status === 0 && r.stdout.trim() ? r.stdout.trimEnd() + '\n' : 'repo map unavailable\n');
+  }
+  return text;
+}
+
+// Assemble with bottom-up truncation: repo map, then handoff, then events.
+const warn = [];
+const truncated = [];
+const S = (name, body) => '## ' + name + '\n' + body;
+function assemble(map, hand, evs) {
+  return [header, '', s1, s2, s3 + evs, s4, s5, S('6. Last handoff', hand + '\n'), S('7. Repo map slice(s)', map)].join('\n');
+}
+let map = repoMaps(Math.max(200, Math.floor(budget * 0.5 / 4)));
+let hand = handoffText, evs = eventsPart;
+let total = bytes(assemble(map, hand, evs));
+function shrink(get, set, label, floor) {
+  if (total <= budget) return;
+  const marker = '\n… truncated (' + label + ')';
+  const cur = get(); const over = total - budget;
+  const keep = Math.max(floor, bytes(cur) - over - bytes(marker));
+  set(keep >= bytes(cur) ? cur : (keep > 0 ? trunc(cur, keep).trimEnd() : '') + marker);
+  truncated.push(label);
+  total = bytes(assemble(map, hand, evs));
+}
+shrink(() => map, (v) => { map = v; }, 'repo map', 0);
+shrink(() => hand, (v) => { hand = v; }, 'last handoff', 0);
+shrink(() => evs, (v) => { evs = v; }, 'last events', 0);
+let pkg = assemble(map, hand, evs);
+if (bytes(pkg) > budget) {
+  const w = 'WARNING: sections 1-3 alone exceed the ' + budgetKB + ' KB budget (' + bytes(pkg) + ' bytes); emitted in full.';
+  warn.push(w);
+  pkg = pkg.replace('\n' + s1, '\n' + w + '\n\n' + s1);
+}
+if (pkg.endsWith('\n') === false) pkg += '\n';
+
+let outText;
+if (asJson) {
+  outText = JSON.stringify({
+    workOrder: id, generated, eventSeq: seq, chain: hasLife ? 'verified' : 'no lifecycle', budgetBytes: budget, bytes: bytes(pkg), truncated, warnings: warn,
+    objective: { title: record.title || null, description: record.description || '' },
+    acceptance: planned ? { risk: (planned.data || {}).risk || null, acHash: (planned.data || {}).acHash || null, ac: (planned.data || {}).ac || [] } : null,
+    state: hasLife ? { state: st.state, head: st.head, unverifiedStart: st.unverifiedStart, risk: st.risk, allowedNext: LC.allowedNext(st),
+      openFindings: [...st.openFindings.entries()].map(([s, d]) => ({ seq: s, criterion: d.criterion, location: d.location, text: d.text })),
+      lastCheckpoint: (() => { let c = null; for (const e of events) if (e.type === 'checkpoint') c = e; return c ? { seq: c.seq, at: c.at, data: c.data } : null; })(),
+      lastEvents: events.slice(-5).map((e) => ({ seq: e.seq, type: e.type, session: e.session, data: e.data })) } : null,
+    scope: locks.map((k) => ({ repo: k.repo, repoPath: k.repoPath, paths: k.paths, mode: k.mode, session: k.sessionId })),
+    dependencies: deps, lastHandoff: handoffText === 'No handoff recorded.' ? null : hand, repoMap: map, markdown: pkg,
+  }, null, 2) + '\n';
+} else outText = pkg;
+
+if (out) {
+  const tmp = out + '.tmp-' + process.pid;
+  fs.mkdirSync(path.dirname(path.resolve(out)), { recursive: true });
+  fs.writeFileSync(tmp, outText);
+  fs.renameSync(tmp, out);
+  console.log(path.resolve(out) + ' ' + bytes(outText) + ' bytes');
+} else process.stdout.write(outText);

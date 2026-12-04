@@ -1,0 +1,137 @@
+#!/usr/bin/env node
+'use strict';
+// Tests for .ai/bin/context (WO-0718). Disposable fixtures in os.tmpdir() only.
+//   .ai/bin/contexttest      exit 0 all passed | 1 failures
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { spawnSync } = require('child_process');
+
+const CTX = path.join(__dirname, 'context');
+const WO_BIN = path.join(__dirname, 'workorder');
+const L = require('./_lib.cjs');
+const A = 's-20261204-0001-auth';
+const C = 's-20261204-0003-cto';
+const tok = (s) => 'tok-' + s;
+
+function world() {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-ctxtest-'));
+  const ai = path.join(ws, '.ai');
+  for (const d of ['sessions', 'locks', 'work-orders', 'runtime', 'handoffs']) fs.mkdirSync(path.join(ai, d), { recursive: true });
+  for (const sid of [A, C]) fs.writeFileSync(path.join(ai, 'sessions', sid + '.json'), JSON.stringify({ sessionId: sid, status: 'ACTIVE',
+    heartbeatAt: new Date().toISOString(), ownershipRule: 2, ownerTokenHash: L.tokenHash(tok(sid)) }));
+  fs.writeFileSync(path.join(ws, 'ac.md'), '1. it works\n2. it is tested\n');
+  return { ws, ai };
+}
+const env = (w, s) => ({ ...process.env, AI_DIR: w.ai, AI_WORKSPACE_ROOT: w.ws, AI_SESSION_TOKEN: s ? tok(s) : '' });
+function wo(w, args, sid, input) {
+  const r = spawnSync(process.execPath, [WO_BIN, ...args, '--json'], { encoding: 'utf8', input, env: env(w, sid) });
+  let json = null; try { json = JSON.parse(r.stdout); } catch { /* */ }
+  return { status: r.status, json, stdout: r.stdout, stderr: r.stderr };
+}
+function ctx(w, args) {
+  const r = spawnSync(process.execPath, [CTX, ...args], { encoding: 'utf8', env: env(w) });
+  return { status: r.status, out: r.stdout, err: r.stderr };
+}
+const stripTs = (s) => s.replace(/generated [^,]+,/, 'generated X,');
+
+/** A work order with plan, EXECUTING, a finding, a checkpoint, a lock, a handoff, a dependency and a fake repomap. */
+function fixture(w, { big = false } = {}) {
+  const id = wo(w, ['new', '--title', 'Fixture objective'], A).json.workOrder;
+  wo(w, ['plan', id, '--ac-file', path.join(w.ws, 'ac.md'), '--risk', 'routine', '--session', C], C);
+  wo(w, ['transition', id, '--to', 'PLANNED', '--session', C], C);
+  wo(w, ['transition', id, '--to', 'EXECUTING', '--session', A], A);
+  wo(w, ['event', id, '--type', 'finding', '--data-json', '-', '--session', A], A,
+    JSON.stringify({ criterion: 'AC2', location: 'src/x.js:12', text: 'FINDING-TEXT-MARK something is wrong' }));
+  wo(w, ['event', id, '--type', 'checkpoint', '--data-json', '-', '--session', A], A, JSON.stringify({ next: 'CHECKPOINT-MARK finish tests' }));
+  const dep = wo(w, ['new', '--title', 'Dependency title'], A).json.workOrder;
+  const rf = path.join(w.ai, 'work-orders', id + '.json');
+  const rec = JSON.parse(fs.readFileSync(rf, 'utf8'));
+  rec.description = 'DESC-MARK describes the job';
+  rec.dependencies = [dep];
+  rec.results = { handoffs: ['.ai/handoffs/h1.md', '.ai/handoffs/h2.md'] };
+  fs.writeFileSync(rf, JSON.stringify(rec, null, 2));
+  fs.writeFileSync(path.join(w.ws, '.ai/handoffs/h1.md'), 'OLD-HANDOFF');
+  fs.writeFileSync(path.join(w.ws, '.ai/handoffs/h2.md'), 'LAST-HANDOFF-MARK\n' + (big ? 'filler line of handoff\n'.repeat(400) : ''));
+  fs.writeFileSync(path.join(w.ai, 'locks', 'l1.json'), JSON.stringify({ sessionId: A, lockId: 'l1', workOrder: id, repo: 'app', repoPath: w.ws,
+    paths: ['src/**'], mode: 'WRITE' }));
+  fs.mkdirSync(path.join(w.ws, 'forged', 'scripts'), { recursive: true });
+  fs.writeFileSync(path.join(w.ws, 'forged', 'scripts', 'repomap.mjs'),
+    big ? 'console.log("REPOMAP-MARK\\n" + "map line long enough to matter\\n".repeat(2000));' : 'console.log("REPOMAP-MARK " + process.argv.slice(2).join(" "));');
+  require('child_process').execFileSync('git', ['init', '-q'], { cwd: w.ws });
+  return { id, dep };
+}
+
+const cases = [];
+const c = (name, fn) => cases.push({ name, fn });
+
+c('package has objective, AC, state, open finding, checkpoint, scope, dep, last handoff, repo map', (w) => {
+  const { id, dep } = fixture(w);
+  const r = ctx(w, [id]);
+  return r.status === 0 && /^# Context package WO-\d+ .*chain verified\)/.test(r.out) && r.out.includes('DESC-MARK') && r.out.includes('1. it works')
+    && /state: EXECUTING/.test(r.out) && r.out.includes('FINDING-TEXT-MARK') && r.out.includes('src/x.js:12') && r.out.includes('CHECKPOINT-MARK')
+    && /app: src\/\*\*  WRITE  s-/.test(r.out) && r.out.includes(dep + '  ') && r.out.includes('Dependency title')
+    && r.out.includes('LAST-HANDOFF-MARK') && !r.out.includes('OLD-HANDOFF') && r.out.includes('REPOMAP-MARK') && r.out.includes('--focus src/**');
+});
+c('record without a lifecycle log works', (w) => {
+  const rec = { id: 'WO-0001', title: 'Legacy thing', description: 'old', status: 'OPEN', dependencies: [] };
+  fs.writeFileSync(path.join(w.ai, 'work-orders', 'WO-0001.json'), JSON.stringify(rec));
+  const r = ctx(w, ['WO-0001']);
+  return r.status === 0 && /no lifecycle\)/.test(r.out) && r.out.includes('Legacy thing') && r.out.includes('legacy record');
+});
+c('tampered log: exit 5 and CHAIN_BROKEN, no package', (w) => {
+  const { id } = fixture(w);
+  const f = path.join(w.ai, 'work-orders', id + '.events.jsonl');
+  const lines = fs.readFileSync(f, 'utf8').split('\n');
+  lines[1] = lines[1].replace('"routine"', '"critical"');
+  fs.writeFileSync(f, lines.join('\n'));
+  const r = ctx(w, [id]);
+  return r.status === 5 && r.out.includes('CHAIN_BROKEN') && !r.out.includes('## 1.');
+});
+c('budget truncation keeps sections 1-3 and marks truncated parts', (w) => {
+  const { id } = fixture(w, { big: true });
+  const full = ctx(w, [id, '--budget', '64']);
+  const r = ctx(w, [id, '--budget', '3']);
+  return Buffer.byteLength(full.out) > 6000 && r.status === 0 && Buffer.byteLength(r.out) <= 3 * 1024
+    && /… truncated \(repo map\)/.test(r.out) && r.out.includes('1. it works') && r.out.includes('state: EXECUTING') && r.out.includes('FINDING-TEXT-MARK');
+});
+c('sections 1-3 alone over budget are emitted with a warning', (w) => {
+  const { id } = fixture(w, { big: true });
+  const r = ctx(w, [id, '--budget', '0.3']);
+  return r.status === 0 && r.out.includes('WARNING: sections 1-3') && r.out.includes('1. it works') && r.out.includes('CHECKPOINT-MARK') && /truncated \(repo map\)/.test(r.out);
+});
+c('unknown work order: exit 4', (w) => ctx(w, ['WO-9999']).status === 4);
+c('bad args: exit 2', (w) => ctx(w, []).status === 2 && ctx(w, ['WO-0001', '--budget', 'x']).status === 2 && ctx(w, ['WO-0001', '--nope']).status === 2);
+c('--out writes atomically and reports path + size', (w) => {
+  const { id } = fixture(w);
+  const o = path.join(w.ws, 'sub', 'pkg.md');
+  const r = ctx(w, [id, '--out', o]);
+  const text = fs.readFileSync(o, 'utf8');
+  return r.status === 0 && r.out.includes(o) && r.out.includes(Buffer.byteLength(text) + ' bytes') && text.includes('## 1. Objective')
+    && fs.readdirSync(path.dirname(o)).every((n) => !n.includes('.tmp-'));
+});
+c('--json is structured and matches the markdown', (w) => {
+  const { id } = fixture(w);
+  const j = JSON.parse(ctx(w, [id, '--json']).out);
+  return j.chain === 'verified' && j.acceptance.ac.length === 2 && j.state.state === 'EXECUTING' && j.state.openFindings.length === 1
+    && j.state.lastCheckpoint && j.scope.length === 1 && j.markdown.includes('## 1. Objective');
+});
+c('deterministic across two runs (ignoring timestamp)', (w) => {
+  const { id } = fixture(w);
+  const a = ctx(w, [id]).out, b = ctx(w, [id]).out;
+  return a.length > 100 && stripTs(a) === stripTs(b);
+});
+
+let failed = 0;
+console.log('CONTEXT PACKAGE TESTS');
+for (const k of cases) {
+  const w = world();
+  let ok = false; let err = '';
+  try { ok = !!k.fn(w); } catch (e) { err = ' threw: ' + (e && e.message); }
+  if (!ok) failed++;
+  console.log((ok ? 'PASS  ' : 'FAIL  ') + k.name + err);
+  fs.rmSync(w.ws, { recursive: true, force: true });
+}
+console.log((cases.length - failed) + '/' + cases.length + ' passed');
+process.exit(failed ? 1 : 0);
