@@ -123,6 +123,34 @@ c('deterministic across two runs (ignoring timestamp)', (w) => {
   return a.length > 100 && stripTs(a) === stripTs(b);
 });
 
+c('WO-0730 lessons: path-overlapping and always-lessons are included, unrelated ones are not', (w) => {
+  const { id } = fixture(w);
+  fs.writeFileSync(path.join(w.ai, 'lessons.json'), JSON.stringify({ lessons: [
+    { id: 'L-1', text: 'LESSON-PATH-MARK', paths: ['ap*:src/deep/**'], guard: 'test-x', source: 'WO-1 event 2' },
+    { id: 'L-2', text: 'LESSON-OTHER-MARK', paths: ['app:docs/**', 'other:src/**'] },
+    { id: 'L-3', text: 'LESSON-ALWAYS-MARK', paths: [], always: true },
+    { id: 'L-4', text: 'LESSON-WIDE-MARK', paths: ['app:**'] },
+  ] }));
+  const r = ctx(w, [id]);
+  const j = JSON.parse(ctx(w, [id, '--json']).out);
+  return r.status === 0 && r.out.includes('## 8. Relevant lessons') && r.out.includes('L-1: LESSON-PATH-MARK [guard: test-x] (WO-1 event 2)')
+    && r.out.includes('LESSON-ALWAYS-MARK') && r.out.includes('LESSON-WIDE-MARK') && !r.out.includes('LESSON-OTHER-MARK')
+    && r.out.indexOf('L-1') < r.out.indexOf('L-3') && JSON.stringify(j.lessons) === JSON.stringify(['L-1', 'L-4', 'L-3']);
+});
+c('WO-0730 no registry and broken registry are reported, never fatal', (w) => {
+  const { id } = fixture(w);
+  const a = ctx(w, [id]);
+  fs.writeFileSync(path.join(w.ai, 'lessons.json'), '{broken');
+  const b = ctx(w, [id]);
+  return a.status === 0 && a.out.includes('No lesson registry') && b.status === 0 && b.out.includes('lesson registry unreadable');
+});
+c('WO-0730 the real registry is valid: ids unique, text short, every path is repo:glob, sources cited', () => {
+  const reg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'lessons.json'), 'utf8'));
+  const ids = reg.lessons.map((l) => l.id);
+  return reg.lessons.length > 0 && new Set(ids).size === ids.length && reg.lessons.every((l) => /^L-\d{3}$/.test(l.id) && l.text.length <= 320
+    && (l.paths || []).every((p) => /^[A-Za-z0-9_.*-]+:\S+$/.test(p)) && ((l.paths || []).length || l.always) && /WO-\d{4}/.test(l.source || ''));
+});
+
 let failed = 0;
 console.log('CONTEXT PACKAGE TESTS');
 for (const k of cases) {

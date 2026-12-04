@@ -111,6 +111,32 @@ for (const d of deps) {
   s5 += line + '\n';
 }
 
+// 8. Relevant lessons (WO-0730, Phase 3 E13). .ai/lessons.json holds lessons distilled from recorded findings,
+// each with the repo:path globs it applies to (repo may end in * to cover worktrees, e.g. forged*) or always:true.
+// A lesson is selected when one of its globs overlaps a claimed path of this work order (static prefixes before the
+// first wildcard: one is a prefix of the other). Path matches first, then always-lessons; at most 8.
+function staticPrefix(g) { const m = String(g).replace(/^\.\//, '').match(/^[^*?{[]*/); return m ? m[0] : ''; }
+function overlaps(a, b) { const x = staticPrefix(a), y = staticPrefix(b); return x.startsWith(y) || y.startsWith(x); }
+function repoMatch(pat, key) { return new RegExp('^' + String(pat).replace(/[.+^$()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$').test(String(key)); }
+let lessons = [];
+let lessonsNote = '';
+try {
+  const all = JSON.parse(fs.readFileSync(path.join(L.AI_DIR, 'lessons.json'), 'utf8'));
+  const list = Array.isArray(all) ? all : (all.lessons || []);
+  const hit = [], always = [];
+  for (const les of list) {
+    if (!les || !les.id || !les.text) continue;
+    const byPath = (les.paths || []).some((lp) => {
+      const i = String(lp).indexOf(':'); if (i < 0) return false;
+      const rk = lp.slice(0, i), g = lp.slice(i + 1);
+      return locks.some((k) => repoMatch(rk, k.repo) && (k.paths || []).some((kp) => overlaps(g, kp)));
+    });
+    if (byPath) hit.push(les); else if (les.always) always.push(les);
+  }
+  lessons = [...hit, ...always].slice(0, 8);
+} catch (e) { lessonsNote = e.code === 'ENOENT' ? 'No lesson registry (.ai/lessons.json).\n' : 'lesson registry unreadable: ' + e.message + '\n'; }
+let lessonsText = lessonsNote || (lessons.length ? lessons.map((l) => '- ' + l.id + ': ' + l.text + (l.guard ? ' [guard: ' + l.guard + ']' : '') + (l.source ? ' (' + l.source + ')' : '')).join('\n') + '\n' : 'None match this scope.\n');
+
 // 6. Last handoff
 const handoffs = (record.results && record.results.handoffs) || [];
 let handoffText = '';
@@ -151,7 +177,7 @@ const warn = [];
 const truncated = [];
 const S = (name, body) => '## ' + name + '\n' + body;
 function assemble(map, hand, evs) {
-  return [header, '', s1, s2, s3 + evs, s4, s5, S('6. Last handoff', hand + '\n'), S('7. Repo map slice(s)', map)].join('\n');
+  return [header, '', s1, s2, s3 + evs, s4, s5, S('6. Last handoff', hand + '\n'), S('7. Repo map slice(s)', map), S('8. Relevant lessons', lessonsText)].join('\n');
 }
 let map = repoMaps(Math.max(200, Math.floor(budget * 0.5 / 4)));
 let hand = handoffText, evs = eventsPart;
@@ -166,6 +192,7 @@ function shrink(get, set, label, floor) {
   total = bytes(assemble(map, hand, evs));
 }
 shrink(() => map, (v) => { map = v; }, 'repo map', 0);
+shrink(() => lessonsText, (v) => { lessonsText = v; }, 'lessons', 0);
 shrink(() => hand, (v) => { hand = v; }, 'last handoff', 0);
 shrink(() => evs, (v) => { evs = v; }, 'last events', 0);
 let pkg = assemble(map, hand, evs);
@@ -187,7 +214,7 @@ if (asJson) {
       lastCheckpoint: (() => { let c = null; for (const e of events) if (e.type === 'checkpoint') c = e; return c ? { seq: c.seq, at: c.at, data: c.data } : null; })(),
       lastEvents: events.slice(-5).map((e) => ({ seq: e.seq, type: e.type, session: e.session, data: e.data })) } : null,
     scope: locks.map((k) => ({ repo: k.repo, repoPath: k.repoPath, paths: k.paths, mode: k.mode, session: k.sessionId })),
-    dependencies: deps, lastHandoff: handoffText === 'No handoff recorded.' ? null : hand, repoMap: map, markdown: pkg,
+    dependencies: deps, lessons: lessons.map((l) => l.id), lastHandoff: handoffText === 'No handoff recorded.' ? null : hand, repoMap: map, markdown: pkg,
   }, null, 2) + '\n';
 } else outText = pkg;
 
