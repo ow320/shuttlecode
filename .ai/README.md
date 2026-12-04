@@ -665,12 +665,12 @@ DEPLOYING | DEPLOYED | PRODUCTION_VERIFIED -> ROLLED_BACK
 | CERTIFIED | a `certificate` event bound to the current head, AC hash and policy version, citing `evidence` events. Every cited check must have run **at that head**, through `workorder evidence -- <cmd>`, with outcome PASS on a tree with no uncommitted tracked changes. These never pass:
 
 - a non-zero exit;
-- skipped or todo tests, including TAP `# SKIP`/`# TODO` directives and the `SKIPPED` marker;
+- skipped or todo tests, including a `# SKIP`/`# TODO` directive anywhere on a line and the `SKIPPED` marker;
 - zero tests or empty output;
 - exit 21 (NOT RUN);
 - a command that cannot start.
 
-No open findings. For standard and critical work, the certifying session and every reviewer differ from every session that moved the work to EXECUTING. Every reviewer must have written to this work order itself. Critical work also needs a QA PASS review |
+No open findings. For standard and critical work, the certifying session and every reviewer differ from every session that moved the work to EXECUTING. Every reviewer must have written to this work order itself. The certifier and every reviewer must be named in an `assigned` event (role QA or REVIEWER), written before the certificate by a session that is neither the assignee nor an author. In practice the CTO session plans and assigns, an engineer session moves the work to EXECUTING, and a QA session certifies. Critical work also needs a QA PASS review |
 | AWAITING_PRODUCTION_APPROVAL | staging evidence for the certified sha (required for critical work), or `--reason` why there is no staging |
 | DEPLOYING | an `owner-decision` (APPROVE_PRODUCTION, the Owner's quoted words) for exactly the certified sha, project and environment. The transition must state `--project` and `--environment`. It must not be expired, must not predate the certificate, and is **single use** |
 | DEPLOYED / PRODUCTION_VERIFIED | `deployed` and `verified` events for the approved sha, project and environment, recorded after the transition they support; the verification outcome must be PASS |
@@ -684,13 +684,20 @@ idempotent: a retry finds the event it already made. After every append, the
 record stores an anchor: the sequence number and hash of the last line. A log
 that fails verification is refused with exit `5`. That covers an edited line,
 a broken chain, a torn write, a tail that no longer matches its anchor, and a
-truncation
+truncation, or an anchor deleted from a record whose log continues past the
+anchor epoch (2026-12-04T00:28:22Z; older logs may lack one)
 and nothing is appended. A refused transition exits `6`. Legacy records enter
 the lifecycle on their first event. A `PROPOSED` record starts at REQUESTED.
 Any other record starts at its mapped state, marked `unverifiedStart`, because
 its history was never checked.
 
-Limits, stated plainly. These records are files under `.ai/`. A session that
+Untracked files do not block evidence. Shared checkouts always carry untracked
+records, so evidence only reports their count.
+
+Limits, stated plainly. These records are files under `.ai/`. Separate sessions
+prove separate identities, not separate minds. One actor running the CTO,
+engineer and QA sessions can still collude, so independence rests on QA
+being a fresh agent briefed without the engineer's reasoning. A session that
 edits the log *and* its anchor together, or that steals another session's
 token, is not stopped. The chain and anchor make tampering detectable and
 deliberate, not impossible. An `owner-decision`, a `deployed` and a `verified`
@@ -708,6 +715,19 @@ review question.
 ```
 
 `.ai/bin/wotest` holds the adversarial cases and is run by `selftest`.
+
+**Context package (WO-0718).** `.ai/bin/context WO-0008 [--budget 12] [--out f]`
+assembles one compact file to start or resume work from:
+
+- the objective, acceptance criteria and risk;
+- the replayed state, open findings, the last checkpoint and recent events;
+- the claimed scope and dependencies;
+- the last handoff;
+- a repo-map slice for the claimed paths.
+
+It stays within a byte budget and refuses with exit `5` if the log fails
+verification. Hand it to an agent instead of letting the agent rediscover the
+work order. `.ai/bin/contexttest` holds its tests.
 
 ## Using this layer from a dispatcher
 

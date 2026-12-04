@@ -14,7 +14,7 @@
 //   workorder plan WO-0008 --ac-file ac.md --risk routine|standard|critical --session s-...
 //   workorder evidence WO-0008 --name unit --session s-... [--cwd dir] -- <command> [args...]
 //   workorder evidence WO-0008 --kind staging --sha <40-hex> --ref <tag> --session s-...
-//   workorder event WO-0008 --type finding|disposition|checkpoint|usage|certificate|owner-decision|deployed|verified|note
+//   workorder event WO-0008 --type finding|disposition|assigned|checkpoint|usage|certificate|owner-decision|deployed|verified|note
 //                           --data-json <file|-> --session s-... [--key <idempotency key>]
 //   workorder transition WO-0008 --to <STATE> --session s-... [--head <sha>] [--certificate N] [--approval N]
 //                           [--staging-evidence N] [--deployed-event N] [--verified-event N] [--reason R] [--key K]
@@ -203,13 +203,14 @@ function lifecycleWrite(kind) {
     pre = { ac, acHash: LC.sha256(ac.join('\n')), risk };
   } else if (kind === 'event') {
     const type = opt('type');
-    const allowed = ['finding', 'disposition', 'checkpoint', 'usage', 'certificate', 'owner-decision', 'deployed', 'verified', 'note'];
+    const allowed = ['finding', 'disposition', 'assigned', 'checkpoint', 'usage', 'certificate', 'owner-decision', 'deployed', 'verified', 'note'];
     if (!allowed.includes(type)) die(2, 'INVALID', '--type must be one of ' + allowed.join(', '));
     const data = opt('data-json') ? readJsonArg(opt('data-json')) : {};
     if (!data || typeof data !== 'object' || Array.isArray(data)) die(2, 'INVALID', '--data-json must be an object');
     if (type === 'finding' && !(data.criterion && data.location)) die(2, 'INVALID', 'a finding cites a criterion (AC number or Owner words) and a location (path:line)');
     if (type === 'owner-decision' && !(data.decision && data.quote)) die(2, 'INVALID', "an owner-decision records the decision and the Owner's own words (quote)");
     if (type === 'certificate') data.policyVersion = data.policyVersion || LC.POLICY_VERSION;
+    if (type === 'assigned' && !(['QA', 'REVIEWER', 'ENGINEER'].includes(data.role) && /^s-\d{8}-\d{4}-[A-Za-z0-9-]+$/.test(data.session || ''))) die(2, 'INVALID', 'an assigned event names a role (QA/REVIEWER/ENGINEER) and a session id');
     if (['deployed', 'verified', 'owner-decision'].includes(type) && data.decision !== 'REJECT' && !(data.sha && data.project && data.environment)) die(2, 'INVALID', 'a ' + type + ' event names the sha, project and environment');
     pre = { type, data };
   } else if (kind === 'evidence') {
@@ -248,10 +249,31 @@ function lifecycleWrite(kind) {
   if (ran && ran.outcome !== 'PASS') process.exitCode = 1;
 }
 
+// Cache the replayed state (and the anchor) on the record; `status` is derived.
+function persistCache(record, events) {
+  const st = LC.replay(events);
+  record.lifecycle = { state: st.state, seq: st.seq, risk: st.risk, head: st.head, unverifiedStart: st.unverifiedStart, policyVersion: LC.POLICY_VERSION,
+    anchor: LC.anchorOf(L.AI_DIR, arg) };
+  if (st.state) record.status = LC.LEGACY[st.state];
+  record.updatedAt = new Date().toISOString();
+  L.atomicWriteJson(fileFor(arg), record);
+  return st;
+}
+
+// Whatever the outcome, if this call appended anything (even only the bootstrap
+// event before a refusal), the record's anchor must follow the log.
 function lifecycleCritical(kind, session, pre, ran) {
+  const ctx = {};
+  const r = lifecycleCriticalInner(kind, session, pre, ran, ctx);
+  if (!r.ok && ctx.events && ctx.events.length > ctx.startLen) persistCache(ctx.record, ctx.events);
+  return r;
+}
+
+function lifecycleCriticalInner(kind, session, pre, ran, ctx) {
   const record = read(arg);
   const events = LC.readEvents(L.AI_DIR, arg); // throws ChainError on tampering
   LC.checkAnchor(L.AI_DIR, arg, events, record); // throws ChainError on truncation / tail edits
+  Object.assign(ctx, { record, events, startLen: events.length });
   const key = opt('key');
   if (!events.length) {
     // First lifecycle write: legacy records start where their status maps to, marked unverified.
@@ -283,13 +305,7 @@ function lifecycleCritical(kind, session, pre, ran) {
     if (!chk.ok) return { ok: false, code: 6, result: 'TRANSITION_REFUSED', message: chk.reason };
     res = LC.appendEvent(L.AI_DIR, arg, events, 'transition', session, chk.data, key);
   }
-  st = LC.replay(events);
-  // Cache the replayed state on the record; `status` is derived, never set independently.
-  record.lifecycle = { state: st.state, seq: st.seq, risk: st.risk, head: st.head, unverifiedStart: st.unverifiedStart, policyVersion: LC.POLICY_VERSION,
-    anchor: LC.anchorOf(L.AI_DIR, arg) };
-  if (st.state) record.status = LC.LEGACY[st.state];
-  record.updatedAt = new Date().toISOString();
-  L.atomicWriteJson(fileFor(arg), record);
+  st = persistCache(record, events);
   const e = res.event;
   return { ok: true, payload: { result: res.existing ? 'EXISTING' : 'APPENDED', workOrder: arg, event: e, state: st.state },
     human: (res.existing ? 'EXISTING  ' : 'OK  ') + arg + '  event ' + e.seq + ' ' + e.type + (e.type === 'evidence' && e.data.outcome ? ' ' + e.data.outcome + ' (exit ' + e.data.exit + ', skipped ' + e.data.skipped + ')' : '') + '  -> state ' + st.state };

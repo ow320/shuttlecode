@@ -64,7 +64,10 @@ function toVerifying(w, risk = 'standard') {
   if (r.status !== 0) throw new Error('setup failed: ' + r.stdout + r.stderr);
   return id;
 }
-function certify(w, id, sid, evidenceSeqs, extra = {}) {
+// The CTO (C, not an author) assigns the certifier before it certifies.
+const assign = (w, id, sid, by = C, role = 'QA') => ev(w, id, 'assigned', { role, session: sid }, by);
+function certify(w, id, sid, evidenceSeqs, extra = {}, opts = {}) {
+  if (opts.assign !== false) assign(w, id, sid);
   const c = ev(w, id, 'certificate', { verdict: 'PASS', head: w.head(), acHash: acHashOf(w, id), evidence: evidenceSeqs,
     reviews: [{ session: B, role: 'QA', verdict: 'PASS' }], ...extra }, sid);
   return c.json.event.seq;
@@ -91,6 +94,11 @@ c('invalid jumps are refused (REQUESTED->CERTIFIED, EXECUTING->CLOSED)', (w) => 
   wo(w, ['plan', id, '--ac-file', path.join(w.ws, 'ac.md'), '--risk', 'routine', '--session', C]);
   tr(w, id, 'PLANNED', C); tr(w, id, 'EXECUTING', A);
   return refused(r1, /not allowed/) && refused(tr(w, id, 'CLOSED', A), /not allowed/);
+});
+c('a refused first transition still anchors the bootstrap event (next write is not CHAIN_BROKEN)', (w) => {
+  const id = newWo(w);
+  const r1 = tr(w, id, 'CERTIFIED', C);
+  return refused(r1) && ev(w, id, 'note', { t: 1 }, C).status === 0 && wo(w, ['state', id]).status === 0;
 });
 c('PLANNED needs a recorded plan (AC + risk)', (w) => refused(tr(w, newWo(w), 'PLANNED', C), /plan/));
 c('a failing check cannot certify', (w) => {
@@ -351,6 +359,69 @@ c('Q19 an idempotency key cannot be reused for a different event', (w) => {
 c('Q18 deployed/verified/owner-decision events must name sha, project and environment', (w) => {
   const id = newWo(w);
   return ev(w, id, 'deployed', { sha: 'a'.repeat(40) }, C).status === 2 && ev(w, id, 'verified', { sha: 'a'.repeat(40), outcome: 'PASS' }, C).status === 2;
+});
+
+// ---- WO-0717 (QA follow-ups 37-39) ----
+c('W37 removing the anchor from a current record is refused (truncation no longer hides)', (w) => {
+  const id = toVerifying(w);
+  passCheck(w, id);
+  const rf = path.join(w.ai, 'work-orders', id + '.json');
+  const rec = JSON.parse(fs.readFileSync(rf)); delete rec.lifecycle.anchor; fs.writeFileSync(rf, JSON.stringify(rec));
+  const { f, ls } = lastLine(w, id); fs.writeFileSync(f, ls.slice(0, -1).join('\n') + '\n');
+  return ev(w, id, 'note', { t: 1 }, A).status === 5 && wo(w, ['state', id]).status === 5;
+});
+c('W37 a log written entirely before the anchor epoch is still readable without an anchor', (w) => {
+  const LC = require('./_lifecycle.cjs');
+  const id = newWo(w);
+  ev(w, id, 'note', { t: 1 }, C); ev(w, id, 'note', { t: 2 }, C);
+  const { f, ls } = lastLine(w, id);
+  let prev = null; const out = [];
+  for (const l of ls) { const e = JSON.parse(l); e.at = '2026-12-01T00:00:00.000Z'; e.prev = prev; const s = JSON.stringify(e); out.push(s); prev = LC.sha256(s); }
+  fs.writeFileSync(f, out.join('\n') + '\n');
+  const rf = path.join(w.ai, 'work-orders', id + '.json');
+  const rec = JSON.parse(fs.readFileSync(rf)); delete rec.lifecycle.anchor; fs.writeFileSync(rf, JSON.stringify(rec));
+  return wo(w, ['state', id]).status === 0 && ev(w, id, 'note', { t: 3 }, C).status === 0;
+});
+c('W38 a sockpuppet that was never assigned cannot certify', (w) => {
+  const id = toVerifying(w);
+  const s = passCheck(w, id);
+  ev(w, id, 'note', { hello: 1 }, B);
+  return refused(tr(w, id, 'CERTIFIED', B, ['--certificate', String(certify(w, id, B, [s], {}, { assign: false }))]), /not assigned/);
+});
+c('W38 an assignment written by an author does not count', (w) => {
+  const id = toVerifying(w);
+  const s = passCheck(w, id);
+  assign(w, id, B, A);
+  return refused(tr(w, id, 'CERTIFIED', B, ['--certificate', String(certify(w, id, B, [s], {}, { assign: false }))]), /not assigned/);
+});
+c('W38 self-assignment does not count', (w) => {
+  const id = toVerifying(w);
+  const s = passCheck(w, id);
+  assign(w, id, B, B);
+  return refused(tr(w, id, 'CERTIFIED', B, ['--certificate', String(certify(w, id, B, [s], {}, { assign: false }))]), /not assigned/);
+});
+c('W38 an assignment made after the certificate does not count', (w) => {
+  const id = toVerifying(w);
+  const cert = certify(w, id, B, [passCheck(w, id)], {}, { assign: false });
+  assign(w, id, B);
+  return refused(tr(w, id, 'CERTIFIED', B, ['--certificate', String(cert)]), /not assigned/);
+});
+c('W38 every reviewer must be assigned too', (w) => {
+  const D = 's-20261204-0005-revw';
+  fs.writeFileSync(path.join(w.ai, 'sessions', D + '.json'), JSON.stringify({ sessionId: D, status: 'ACTIVE', heartbeatAt: new Date().toISOString(), ownershipRule: 2, ownerTokenHash: L.tokenHash(tokenOf(D)) }));
+  const id = toVerifying(w);
+  ev(w, id, 'note', { review: 'ok' }, D);
+  const cert = certify(w, id, B, [passCheck(w, id)], { reviews: [{ session: B, role: 'QA', verdict: 'PASS' }, { session: D, role: 'REVIEWER', verdict: 'PASS' }] });
+  const r1 = tr(w, id, 'CERTIFIED', B, ['--certificate', String(cert)]);
+  assign(w, id, D, C, 'REVIEWER');
+  const cert2 = certify(w, id, B, [passCheck(w, id)], { reviews: [{ session: B, role: 'QA', verdict: 'PASS' }, { session: D, role: 'REVIEWER', verdict: 'PASS' }] });
+  return refused(r1, /not assigned/) && tr(w, id, 'CERTIFIED', B, ['--certificate', String(cert2)]).status === 0;
+});
+c('W39 a mid-line "# SKIP" with no summary line never passes; untracked count is recorded', (w) => {
+  const id = toVerifying(w);
+  fs.writeFileSync(path.join(w.repo, 'new-untracked.txt'), 'x');
+  const r = check(w, id, A, 'console.log("✔ a (1ms)\n﹣ b (0ms) # " + "SKIP")');
+  return r.json.event.data.outcome !== 'PASS' && r.json.event.data.untracked === 1;
 });
 
 (async () => {

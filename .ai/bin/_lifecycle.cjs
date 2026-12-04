@@ -23,7 +23,10 @@ const STATES = ['REQUESTED', 'PLANNED', 'EXECUTING', 'VERIFYING', 'REPAIR_REQUIR
   'BLOCKED', 'PAUSED', 'FAILED', 'ROLLED_BACK', 'CANCELLED'];
 const TERMINAL = new Set(['CLOSED', 'CANCELLED']);
 const HOLD = new Set(['BLOCKED', 'PAUSED']);
-const EVENT_TYPES = ['imported', 'created', 'planned', 'transition', 'evidence', 'certificate', 'finding',
+// Anchors exist from this instant (workspace commit 22eea30). A record without
+// one is accepted only if its whole log predates it.
+const ANCHOR_EPOCH = Date.parse('2026-12-04T00:28:22Z');
+const EVENT_TYPES = ['imported', 'created', 'planned', 'assigned', 'transition', 'evidence', 'certificate', 'finding',
   'disposition', 'checkpoint', 'usage', 'owner-decision', 'deployed', 'verified', 'note'];
 
 // Forward edges. BLOCKED/PAUSED (from any non-terminal state, back to the state
@@ -96,7 +99,13 @@ function anchorOf(aiDir, id) {
 }
 function checkAnchor(aiDir, id, events, record) {
   const a = record && record.lifecycle && record.lifecycle.anchor;
-  if (!a) return; // written before anchors existed (WO-0716 r1); the next write anchors it
+  if (!a) {
+    // Only a log written entirely before anchors existed may lack one (WO-0717 #37):
+    // deleting the anchor from a newer record must not switch the check off.
+    const last = events.length ? Date.parse(events[events.length - 1].at) : null;
+    if (last !== null && !(last < ANCHOR_EPOCH)) throw new ChainError(id + ': the record has no anchor but its log continues past the anchor epoch (anchor removed?)');
+    return;
+  }
   if (events.length < a.seq) throw new ChainError(id + ': event log has ' + events.length + ' events, the anchor says ' + a.seq + ' (truncated)');
   const lines = fs.readFileSync(eventsFile(aiDir, id), 'utf8').split('\n').filter((l) => l.length);
   if (sha256(lines[a.seq - 1]) !== a.hash) throw new ChainError(id + ': event ' + a.seq + ' no longer matches its anchor (edited)');
@@ -167,7 +176,9 @@ const SKIP_PATTERNS = [/#\s*skip(?:ped)?\s+(\d+)/gi, /(\d+)\s+skipped\b/gi, /\bs
   /(?:^|[^\w#])skipped\s+(\d+)/gim, /#\s*todo\s+(\d+)/gi, /(?:^|[^\w#])todo\s+(\d+)/gim, /(\d+)\s+(?:todo|pending)\b/gi];
 // TAP directives ("ok 3 - x # SKIP", "not ok 4 - y # TODO") and a bare
 // upper-case SKIPPED marker count one each.
-const SKIP_LINE_PATTERNS = [/^\s*(?:not\s+)?ok\b[^\n]*#\s*(?:SKIP|TODO)\b/gim, /\bSKIPPED\b/g];
+// A TAP/node:test directive "# SKIP" / "# TODO" anywhere on a line counts, so a
+// runner that prints no summary is still caught (WO-0717 #39).
+const SKIP_LINE_PATTERNS = [/#\s*(?:SKIP|TODO)\b/g, /\bSKIPPED\b/g];
 function countSkips(text) {
   let n = 0;
   for (const re of SKIP_PATTERNS) for (const m of text.matchAll(re)) n += Number(m[1]) || 0;
@@ -191,12 +202,16 @@ function runEvidence(aiDir, id, seqHint, name, cmd, cwd) {
   // Tracked modifications mean the check did not run against the recorded head.
   let dirty = null;
   try { dirty = execFileSync('git', ['status', '--porcelain', '--untracked-files=no'], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim().length > 0; } catch { dirty = null; }
+  // Untracked files are recorded, not refused: shared checkouts always carry
+  // untracked records (handoffs, evidence logs), so refusing would block every check.
+  let untracked = null;
+  try { untracked = execFileSync('git', ['ls-files', '--others', '--exclude-standard'], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024 }).split('\n').filter(Boolean).length; } catch { untracked = null; }
   const logDir = path.join(aiDir, 'work-orders', 'evidence');
   fs.mkdirSync(logDir, { recursive: true });
   const logFile = path.join(logDir, id + '-' + seqHint + '-' + name.replace(/[^A-Za-z0-9._-]/g, '_') + '.log');
   fs.writeFileSync(logFile, output);
   return { name, cmd, cwd, exit, signal: r.signal || null, error: r.error ? String(r.error.message) : null, outcome, skipped,
-    outputSha256: sha256(output), log: path.relative(path.dirname(aiDir), logFile), head: gitHead(cwd), dirty,
+    outputSha256: sha256(output), log: path.relative(path.dirname(aiDir), logFile), head: gitHead(cwd), dirty, untracked,
     durationMs: Date.now() - started, tail: output.split('\n').slice(-15).join('\n') };
 }
 
@@ -289,6 +304,14 @@ function checkCertificate(st, bySeq, req, data) {
     // A reviewer is real only if it wrote to this log itself (every write is authenticated).
     const writers = new Set([...bySeq.values()].map((e) => e.session));
     for (const r of reviews) if (!writers.has(r.session)) return 'reviewer ' + r.session + ' has written nothing to this work order';
+    // Independence is ASSIGNED, not self-declared (WO-0717 #38): the certifier and
+    // every reviewer must be named in an `assigned` event written before the
+    // certificate by a session that is neither the assignee nor an author.
+    const assignedOk = (sid) => [...bySeq.values()].some((e) => e.type === 'assigned' && e.seq < cert.seq &&
+      e.data.session === sid && ['QA', 'REVIEWER'].includes(e.data.role) && e.session !== sid && !st.authors.has(e.session));
+    for (const sid of new Set([cert.session, ...reviews.map((r) => r.session)])) {
+      if (!assignedOk(sid)) return sid + ' was not assigned as QA/REVIEWER (before the certificate) by a session that is neither it nor an author';
+    }
     if (st.risk === 'critical' && !reviews.some((r) => r.role === 'QA' && r.verdict === 'PASS')) return 'critical work needs a QA PASS review';
   }
   if (st.openFindings.size) return 'open findings must be disposed first: ' + [...st.openFindings.keys()].join(', ');
@@ -320,5 +343,5 @@ function lastSeq(bySeq, pred) {
   return n;
 }
 
-module.exports = { anchorOf, checkAnchor, noTests, POLICY_VERSION, RISKS, STATES, TERMINAL, EVENT_TYPES, LEGACY, FROM_LEGACY, ChainError,
+module.exports = { ANCHOR_EPOCH, anchorOf, checkAnchor, noTests, POLICY_VERSION, RISKS, STATES, TERMINAL, EVENT_TYPES, LEGACY, FROM_LEGACY, ChainError,
   sha256, eventsFile, readEvents, appendEvent, replay, allowedNext, checkTransition, runEvidence, countSkips, gitHead };
