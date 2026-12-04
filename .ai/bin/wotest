@@ -1,0 +1,302 @@
+#!/usr/bin/env node
+'use strict';
+// Adversarial tests for the work-order lifecycle (WO-0716). Disposable fixtures
+// in os.tmpdir() only: a coordination root, sessions, and a git repository for
+// evidence. Nothing live is read or written.
+//
+//   .ai/bin/wotest        exit 0 all passed | 1 failures
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { execFileSync, spawnSync, spawn } = require('child_process');
+
+const WO_BIN = path.join(__dirname, 'workorder');
+const A = 's-20261204-0001-auth';   // author / engineer
+const B = 's-20261204-0002-veri';   // independent verifier / QA
+const C = 's-20261204-0003-cto';    // CTO
+const DONE = 's-20261204-0004-done';
+
+function world() {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-wotest-'));
+  const ai = path.join(ws, '.ai');
+  for (const d of ['sessions', 'locks', 'work-orders', 'runtime']) fs.mkdirSync(path.join(ai, d), { recursive: true });
+  for (const [sid, status] of [[A, 'ACTIVE'], [B, 'ACTIVE'], [C, 'ACTIVE'], [DONE, 'COMPLETE']]) {
+    fs.writeFileSync(path.join(ai, 'sessions', sid + '.json'), JSON.stringify({ sessionId: sid, status, heartbeatAt: new Date().toISOString() }));
+  }
+  const repo = path.join(ws, 'app');
+  fs.mkdirSync(repo);
+  const g = (args) => execFileSync('git', args, { cwd: repo, stdio: 'ignore', env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' } });
+  g(['init', '-q']); fs.writeFileSync(path.join(repo, 'a.txt'), '1'); g(['add', '.']); g(['commit', '-q', '-m', 'c1']);
+  const head = () => execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+  const commit = () => { fs.appendFileSync(path.join(repo, 'a.txt'), 'x'); g(['commit', '-qam', 'next']); return head(); };
+  fs.writeFileSync(path.join(ws, 'ac.md'), '1. it works\n2. it is tested\n');
+  fs.writeFileSync(path.join(ws, 'ac2.md'), '1. it works differently\n');
+  return { ws, ai, repo, head, commit };
+}
+
+function wo(w, args, input) {
+  const dd = args.indexOf('--');
+  const full = dd === -1 ? [...args, '--json'] : [...args.slice(0, dd), '--json', ...args.slice(dd)];
+  const r = spawnSync(process.execPath, [WO_BIN, ...full], { encoding: 'utf8', input,
+    env: { ...process.env, AI_DIR: w.ai, AI_WORKSPACE_ROOT: w.ws } });
+  let json = null; try { json = JSON.parse(r.stdout); } catch { /* */ }
+  return { status: r.status, json, stdout: r.stdout, stderr: r.stderr };
+}
+const newWo = (w) => wo(w, ['new', '--title', 'fixture']).json.workOrder;
+const ev = (w, id, type, data, sid, extra = []) => wo(w, ['event', id, '--type', type, '--data-json', '-', '--session', sid, ...extra], JSON.stringify(data));
+const tr = (w, id, to, sid, extra = []) => wo(w, ['transition', id, '--to', to, '--session', sid, ...extra]);
+const check = (w, id, sid, script) => wo(w, ['evidence', id, '--name', 'unit', '--session', sid, '--cwd', w.repo, '--', process.execPath, '-e', script]);
+const state = (w, id) => wo(w, ['state', id]).json;
+const acHashOf = (w, id) => state(w, id).acHash;
+
+/** Drive a work order to VERIFYING at the current head. */
+function toVerifying(w, risk = 'standard') {
+  const id = newWo(w);
+  wo(w, ['plan', id, '--ac-file', path.join(w.ws, 'ac.md'), '--risk', risk, '--session', C]);
+  tr(w, id, 'PLANNED', C); tr(w, id, 'EXECUTING', A);
+  const r = tr(w, id, 'VERIFYING', A, ['--head', w.head()]);
+  if (r.status !== 0) throw new Error('setup failed: ' + r.stdout + r.stderr);
+  return id;
+}
+function certify(w, id, sid, evidenceSeqs, extra = {}) {
+  const c = ev(w, id, 'certificate', { verdict: 'PASS', head: w.head(), acHash: acHashOf(w, id), evidence: evidenceSeqs,
+    reviews: [{ session: B, role: 'QA', verdict: 'PASS' }], ...extra }, sid);
+  return c.json.event.seq;
+}
+const passCheck = (w, id) => check(w, id, A, 'console.log("# pass 3\\n# skipped 0")').json.event.seq;
+
+const cases = [];
+const c = (name, fn) => cases.push({ name, fn });
+const refused = (r, re) => r.status === 6 && (!re || re.test(r.stdout));
+
+c('happy path (standard): plan -> execute -> verify -> evidence -> independent certificate -> CERTIFIED -> CLOSED', (w) => {
+  const id = toVerifying(w);
+  const s = passCheck(w, id);
+  const cert = certify(w, id, B, [s]);
+  const r1 = tr(w, id, 'CERTIFIED', B, ['--certificate', String(cert)]);
+  const r2 = tr(w, id, 'CLOSED', C, ['--reason', 'tooling, nothing deployed']);
+  const rec = JSON.parse(fs.readFileSync(path.join(w.ai, 'work-orders', id + '.json')));
+  return r1.status === 0 && r2.status === 0 && rec.status === 'COMPLETE' && rec.lifecycle.state === 'CLOSED';
+});
+c('false completion: CERTIFIED with no certificate is refused', (w) => refused(tr(w, toVerifying(w), 'CERTIFIED', B), /certificate/));
+c('invalid jumps are refused (REQUESTED->CERTIFIED, EXECUTING->CLOSED)', (w) => {
+  const id = newWo(w);
+  const r1 = tr(w, id, 'CERTIFIED', C);
+  wo(w, ['plan', id, '--ac-file', path.join(w.ws, 'ac.md'), '--risk', 'routine', '--session', C]);
+  tr(w, id, 'PLANNED', C); tr(w, id, 'EXECUTING', A);
+  return refused(r1, /not allowed/) && refused(tr(w, id, 'CLOSED', A), /not allowed/);
+});
+c('PLANNED needs a recorded plan (AC + risk)', (w) => refused(tr(w, newWo(w), 'PLANNED', C), /plan/));
+c('a failing check cannot certify', (w) => {
+  const id = toVerifying(w);
+  const s = check(w, id, A, 'process.exit(1)').json.event.seq;
+  return refused(tr(w, id, 'CERTIFIED', B, ['--certificate', String(certify(w, id, B, [s]))]), /FAIL/);
+});
+c('skipped tests (exit 0, "# skipped 2") cannot certify', (w) => {
+  const id = toVerifying(w);
+  const r = check(w, id, A, 'console.log("# pass 5\\n# skipped 2")');
+  return r.json.event.data.outcome === 'SKIPPED' && refused(tr(w, id, 'CERTIFIED', B, ['--certificate', String(certify(w, id, B, [r.json.event.seq]))]), /SKIPPED/);
+});
+c('skip formats are all detected (node:test ℹ, vitest, jest, TAP), and zero counts pass', (w) => {
+  const LC = require('./_lifecycle.cjs');
+  const pos = ['ℹ skipped 3', 'ℹ todo 1', '# skipped 2', 'Tests  5 passed | 2 skipped (7)', 'Tests: 1 skipped, 4 passed', '3 pending', 'skipped: 1'];
+  const zero = ['ℹ skipped 0\nℹ todo 0', '# skipped 0', 'Tests  7 passed (7)'];
+  return pos.every((s) => LC.countSkips(s) > 0) && zero.every((s) => LC.countSkips(s) === 0);
+});
+c('a NOT RUN guarded command (exit 21) cannot certify', (w) => {
+  const id = toVerifying(w);
+  const r = check(w, id, A, 'process.exit(21)');
+  return r.json.event.data.outcome === 'NOT_RUN' && refused(tr(w, id, 'CERTIFIED', B, ['--certificate', String(certify(w, id, B, [r.json.event.seq]))]), /NOT_RUN/);
+});
+c('a command that cannot start is NOT_RUN, never PASS', (w) => {
+  const id = toVerifying(w);
+  const r = wo(w, ['evidence', id, '--name', 'x', '--session', A, '--cwd', w.repo, '--', '/no/such/binary']);
+  return r.json.event.data.outcome === 'NOT_RUN';
+});
+c('evidence typed by an agent as a certificate claim is not evidence (certificate must cite evidence events)', (w) => {
+  const id = toVerifying(w);
+  const note = ev(w, id, 'note', { text: 'all tests pass' }, A).json.event.seq;
+  return refused(tr(w, id, 'CERTIFIED', B, ['--certificate', String(certify(w, id, B, [note]))]), /not a check evidence/);
+});
+c('self-certification: the author cannot certify standard work', (w) => {
+  const id = toVerifying(w);
+  return refused(tr(w, id, 'CERTIFIED', A, ['--certificate', String(certify(w, id, A, [passCheck(w, id)]))]), /author/);
+});
+c('self-review: a review by the author does not count', (w) => {
+  const id = toVerifying(w);
+  const cert = certify(w, id, B, [passCheck(w, id)], { reviews: [{ session: A, role: 'QA', verdict: 'PASS' }] });
+  return refused(tr(w, id, 'CERTIFIED', B, ['--certificate', String(cert)]), /authored/);
+});
+c('stale evidence: a check run at an older head cannot certify the new head', (w) => {
+  const id = toVerifying(w);
+  const s = passCheck(w, id);
+  tr(w, id, 'REPAIR_REQUIRED', B); // no finding -> refused; use a real repair path:
+  ev(w, id, 'finding', { criterion: 'AC1', location: 'a.txt:1', text: 'bug' }, B);
+  tr(w, id, 'REPAIR_REQUIRED', B); tr(w, id, 'EXECUTING', A);
+  const h2 = w.commit();
+  tr(w, id, 'VERIFYING', A, ['--head', h2]);
+  const fid = state(w, id).openFindings[0];
+  ev(w, id, 'disposition', { finding: fid, disposition: 'RESOLVED' }, B);
+  return refused(tr(w, id, 'CERTIFIED', B, ['--certificate', String(certify(w, id, B, [s]))]), /ran at/);
+});
+c('certificate bound to other acceptance criteria is refused', (w) => {
+  const id = toVerifying(w);
+  const cert = certify(w, id, B, [passCheck(w, id)], { acHash: 'f'.repeat(64) });
+  return refused(tr(w, id, 'CERTIFIED', B, ['--certificate', String(cert)]), /acceptance criteria/);
+});
+c('acceptance criteria cannot be rewritten mid-verification', (w) => {
+  const id = toVerifying(w);
+  return wo(w, ['plan', id, '--ac-file', path.join(w.ws, 'ac2.md'), '--risk', 'routine', '--session', A]).status === 2;
+});
+c('an open finding blocks certification until disposed', (w) => {
+  const id = toVerifying(w);
+  const s = passCheck(w, id);
+  const f = ev(w, id, 'finding', { criterion: 'AC2', location: 'a.txt:1', text: 'missing test' }, B).json.event.seq;
+  const r1 = tr(w, id, 'CERTIFIED', B, ['--certificate', String(certify(w, id, B, [s]))]);
+  ev(w, id, 'disposition', { finding: f, disposition: 'RESOLVED', evidence: 'n/a' }, C);
+  const r2 = tr(w, id, 'CERTIFIED', B, ['--certificate', String(certify(w, id, B, [s]))]);
+  return refused(r1, /open findings/) && r2.status === 0;
+});
+c('a finding must cite a criterion and a location', (w) => ev(w, toVerifying(w), 'finding', { text: 'looks wrong' }, B).status === 2);
+c('critical: needs a QA PASS review and staging evidence before production approval', (w) => {
+  const id = toVerifying(w, 'critical');
+  const s = passCheck(w, id);
+  const noQa = certify(w, id, B, [s], { reviews: [{ session: B, role: 'Security', verdict: 'PASS' }] });
+  const r1 = tr(w, id, 'CERTIFIED', B, ['--certificate', String(noQa)]);
+  tr(w, id, 'CERTIFIED', B, ['--certificate', String(certify(w, id, B, [s]))]);
+  const r2 = tr(w, id, 'AWAITING_PRODUCTION_APPROVAL', C, ['--reason', 'no staging']);
+  return refused(r1, /QA PASS/) && refused(r2, /staging/);
+});
+c('production path: approval bound to sha/project/env, single use, then deployed + verified -> CLOSED', (w) => {
+  const id = toVerifying(w);
+  tr(w, id, 'CERTIFIED', B, ['--certificate', String(certify(w, id, B, [passCheck(w, id)]))]);
+  const h = w.head();
+  const stg = wo(w, ['evidence', id, '--kind', 'staging', '--sha', h, '--ref', 'staging/x/1', '--session', C]).json.event.seq;
+  const r0 = tr(w, id, 'AWAITING_PRODUCTION_APPROVAL', C, ['--staging-evidence', String(stg)]);
+  const bad = ev(w, id, 'owner-decision', { decision: 'APPROVE_PRODUCTION', sha: 'a'.repeat(40), project: 'p', environment: 'production', quote: 'ship it' }, C).json.event.seq;
+  const r1 = tr(w, id, 'DEPLOYING', C, ['--approval', String(bad)]);
+  const expired = ev(w, id, 'owner-decision', { decision: 'APPROVE_PRODUCTION', sha: h, project: 'p', environment: 'production', quote: 'ship it', expiresAt: '2020-01-01T00:00:00Z' }, C).json.event.seq;
+  const r2 = tr(w, id, 'DEPLOYING', C, ['--approval', String(expired)]);
+  const good = ev(w, id, 'owner-decision', { decision: 'APPROVE_PRODUCTION', sha: h, project: 'p', environment: 'production', quote: 'ship it' }, C).json.event.seq;
+  const r3 = tr(w, id, 'DEPLOYING', C, ['--approval', String(good), '--environment', 'staging']);
+  const r4 = tr(w, id, 'DEPLOYING', C, ['--approval', String(good)]);
+  const depBad = ev(w, id, 'deployed', { sha: 'b'.repeat(40), tag: 'prod/x' }, C).json.event.seq;
+  const r5 = tr(w, id, 'DEPLOYED', C, ['--deployed-event', String(depBad)]);
+  const dep = ev(w, id, 'deployed', { sha: h, tag: 'prod/x' }, C).json.event.seq;
+  const r6 = tr(w, id, 'DEPLOYED', C, ['--deployed-event', String(dep)]);
+  const vFail = ev(w, id, 'verified', { sha: h, outcome: 'FAIL' }, C).json.event.seq;
+  const r7 = tr(w, id, 'PRODUCTION_VERIFIED', C, ['--verified-event', String(vFail)]);
+  const v = ev(w, id, 'verified', { sha: h, outcome: 'PASS', health: '200' }, C).json.event.seq;
+  const r8 = tr(w, id, 'PRODUCTION_VERIFIED', C, ['--verified-event', String(v)]);
+  const r9 = tr(w, id, 'CLOSED', C);
+  return r0.status === 0 && refused(r1, /approval is for/) && refused(r2, /expired/) && refused(r3, /environment/) &&
+    r4.status === 0 && refused(r5, /approval was for/) && r6.status === 0 && refused(r7, /FAIL/) && r8.status === 0 && r9.status === 0;
+});
+c('a used approval cannot be reused after rework', (w) => {
+  const id = toVerifying(w);
+  tr(w, id, 'CERTIFIED', B, ['--certificate', String(certify(w, id, B, [passCheck(w, id)]))]);
+  tr(w, id, 'AWAITING_PRODUCTION_APPROVAL', C, ['--reason', 'no staging env']);
+  const h = w.head();
+  const a = ev(w, id, 'owner-decision', { decision: 'APPROVE_PRODUCTION', sha: h, project: 'p', environment: 'production', quote: 'go' }, C).json.event.seq;
+  tr(w, id, 'DEPLOYING', C, ['--approval', String(a)]);
+  tr(w, id, 'ROLLED_BACK', C, ['--reason', 'health failed']); tr(w, id, 'EXECUTING', A);
+  tr(w, id, 'VERIFYING', A, ['--head', h]);
+  tr(w, id, 'CERTIFIED', B, ['--certificate', String(certify(w, id, B, [passCheck(w, id)]))]);
+  tr(w, id, 'AWAITING_PRODUCTION_APPROVAL', C, ['--reason', 'no staging env']);
+  return refused(tr(w, id, 'DEPLOYING', C, ['--approval', String(a)]), /predates|already used/);
+});
+c('owner-decision must carry the Owner\'s own words', (w) => ev(w, newWo(w), 'owner-decision', { decision: 'APPROVE_PRODUCTION', sha: 'a'.repeat(40) }, C).status === 2);
+c('tampered event log: CHAIN_BROKEN (exit 5) and nothing appended', (w) => {
+  const id = toVerifying(w);
+  const f = path.join(w.ai, 'work-orders', id + '.events.jsonl');
+  const lines = fs.readFileSync(f, 'utf8').split('\n');
+  lines[1] = lines[1].replace('"risk":"standard"', '"risk":"routine"');
+  fs.writeFileSync(f, lines.join('\n'));
+  const before = fs.readFileSync(f, 'utf8');
+  const r = ev(w, id, 'note', { text: 'x' }, A);
+  return r.status === 5 && fs.readFileSync(f, 'utf8') === before && wo(w, ['state', id]).status === 5;
+});
+c('torn write (no trailing newline): CHAIN_BROKEN', (w) => {
+  const id = toVerifying(w);
+  const f = path.join(w.ai, 'work-orders', id + '.events.jsonl');
+  fs.appendFileSync(f, '{"seq":99');
+  return ev(w, id, 'note', { text: 'x' }, A).status === 5;
+});
+c('duplicate event with the same idempotency key is recorded once', (w) => {
+  const id = toVerifying(w);
+  const r1 = ev(w, id, 'usage', { agent: 'qa', tokens: 1 }, B, ['--key', 'usage-qa-1']);
+  const r2 = ev(w, id, 'usage', { agent: 'qa', tokens: 1 }, B, ['--key', 'usage-qa-1']);
+  const n = fs.readFileSync(path.join(w.ai, 'work-orders', id + '.events.jsonl'), 'utf8').trim().split('\n').length;
+  return r1.json.result === 'APPENDED' && r2.json.result === 'EXISTING' && r1.json.event.seq === r2.json.event.seq && n === r1.json.event.seq;
+});
+c('set --status is refused once a lifecycle exists; status is derived', (w) => {
+  const id = toVerifying(w);
+  const r = wo(w, ['set', id, '--status', 'COMPLETE']);
+  const rec = JSON.parse(fs.readFileSync(path.join(w.ai, 'work-orders', id + '.json')));
+  return r.status === 2 && rec.status === 'ACTIVE';
+});
+c('set --status still works on a legacy record with no lifecycle', (w) => wo(w, ['set', newWo(w), '--status', 'ACTIVE']).status === 0);
+c('unregistered or terminal sessions cannot write', (w) => {
+  const id = newWo(w);
+  return ev(w, id, 'note', { t: 1 }, 's-20261204-9999-nope').status === 2 && ev(w, id, 'note', { t: 1 }, DONE).status === 2 &&
+    wo(w, ['event', id, '--type', 'note', '--data-json', '-']).status === 2;
+});
+c('legacy import: an ACTIVE record enters as EXECUTING, marked unverified', (w) => {
+  const id = newWo(w);
+  wo(w, ['set', id, '--status', 'ACTIVE', '--commit', 'x@1 -- y']);
+  ev(w, id, 'note', { text: 'start lifecycle' }, C);
+  const s = state(w, id);
+  return s.state === 'EXECUTING' && s.unverifiedStart === true;
+});
+c('hold and resume: BLOCKED needs a reason and resumes only to the prior state', (w) => {
+  const id = toVerifying(w);
+  const r1 = tr(w, id, 'BLOCKED', C);
+  const r2 = tr(w, id, 'BLOCKED', C, ['--reason', 'waiting on staging']);
+  const r3 = tr(w, id, 'CERTIFIED', C);
+  const r4 = tr(w, id, 'VERIFYING', C);
+  return refused(r1, /reason/) && r2.status === 0 && refused(r3, /not allowed/) && r4.status === 0;
+});
+c('resume keeps bindings: block during VERIFYING, resume, certify against the same head', (w) => {
+  const id = toVerifying(w);
+  const s = passCheck(w, id);
+  tr(w, id, 'PAUSED', C, ['--reason', 'lunch']); tr(w, id, 'VERIFYING', C);
+  const st = state(w, id);
+  return st.head === w.head() && tr(w, id, 'CERTIFIED', B, ['--certificate', String(certify(w, id, B, [s]))]).status === 0;
+});
+c('terminal: nothing moves a CLOSED work order', (w) => {
+  const id = newWo(w);
+  tr(w, id, 'CANCELLED', C, ['--reason', 'dropped']);
+  return refused(tr(w, id, 'PLANNED', C), /not allowed/) && ev(w, id, 'note', { t: 1 }, C).status === 2;
+});
+c('concurrent writers: 8 processes append at once, the chain stays valid', (w) => {
+  const id = newWo(w);
+  ev(w, id, 'note', { n: 0 }, C);
+  const procs = [];
+  for (let i = 0; i < 8; i++) {
+    procs.push(new Promise((res) => {
+      const p = spawn(process.execPath, [WO_BIN, 'event', id, '--type', 'note', '--data-json', '-', '--session', C],
+        { env: { ...process.env, AI_DIR: w.ai, AI_WORKSPACE_ROOT: w.ws, AI_MUTEX_TIMEOUT_MS: '20000' } });
+      p.stdin.end(JSON.stringify({ n: i + 1 })); p.on('exit', res);
+    }));
+  }
+  return Promise.all(procs).then((codes) => {
+    const s = state(w, id);
+    return codes.every((x) => x === 0) && s && s.seq === 10;
+  });
+});
+
+(async () => {
+  let failed = 0;
+  console.log('WORK-ORDER LIFECYCLE TESTS');
+  for (const k of cases) {
+    const w = world();
+    let ok = false; let err = '';
+    try { ok = !!(await k.fn(w)); } catch (e) { err = ' threw: ' + (e && e.message); }
+    if (!ok) failed++;
+    console.log((ok ? 'PASS  ' : 'FAIL  ') + k.name + err);
+    fs.rmSync(w.ws, { recursive: true, force: true });
+  }
+  console.log((cases.length - failed) + '/' + cases.length + ' passed');
+  process.exit(failed ? 1 : 0);
+})();

@@ -640,6 +640,56 @@ new work and gets a new number.
 Exit codes: `0` ok · `4` no such record · `12` mutex busy, retry · `2` malformed
 · `3` internal.
 
+## Work-order lifecycle (WO-0716)
+
+A work order can carry a machine-checked lifecycle, an append-only,
+hash-chained event log at `.ai/work-orders/WO-NNNN.events.jsonl`. Its state is
+**replayed** from the log. The `lifecycle` block in the JSON record is only a
+cache, and `status` is derived from it. Once a log exists, `set --status` is
+refused.
+
+```
+REQUESTED -> PLANNED -> EXECUTING -> VERIFYING -> CERTIFIED -> AWAITING_PRODUCTION_APPROVAL
+                          ^    VERIFYING -> REPAIR_REQUIRED -> EXECUTING
+CERTIFIED -> CLOSED (nothing deployed, --reason)
+AWAITING_PRODUCTION_APPROVAL -> DEPLOYING -> DEPLOYED -> PRODUCTION_VERIFIED -> CLOSED
+any open state -> BLOCKED | PAUSED (--reason; resume only to the state held before) | FAILED | CANCELLED
+DEPLOYING | DEPLOYED | PRODUCTION_VERIFIED -> ROLLED_BACK
+```
+
+| To | Requires (checked by the tool, not asserted by an agent) |
+|---|---|
+| PLANNED | `workorder plan` recorded numbered acceptance criteria (hashed) and a risk tier |
+| VERIFYING | `--head <40-hex sha>` of the work under verification |
+| REPAIR_REQUIRED | at least one open `finding` (each cites a criterion and a `path:line`) |
+| CERTIFIED | a `certificate` event bound to the current head, AC hash and policy version, citing `evidence` events. Every cited check must have run **at that head**, through `workorder evidence -- <cmd>`, with outcome PASS. A non-zero exit, skipped/todo tests, exit 21 (NOT RUN) or a command that cannot start never passes. No open findings. For standard and critical work, the certifying session and every reviewer differ from every session that moved the work to EXECUTING. Critical work also needs a QA PASS review |
+| AWAITING_PRODUCTION_APPROVAL | staging evidence for the certified sha (required for critical work), or `--reason` why there is no staging |
+| DEPLOYING | an `owner-decision` (APPROVE_PRODUCTION, the Owner's quoted words) for exactly the certified sha, project and environment. It must not be expired, must not predate the certificate, and is **single use** |
+| DEPLOYED / PRODUCTION_VERIFIED | `deployed` and `verified` events for the approved sha; the verification outcome must be PASS |
+
+Every write names `--session`, a registered, non-terminal session. `--key` makes a write
+idempotent: a retry finds the event it already made. A log that fails
+verification (edited line, broken chain, torn write) is refused with exit `5`
+and nothing is appended. A refused transition exits `6`. Legacy records enter
+the lifecycle on their first event. A `PROPOSED` record starts at REQUESTED.
+Any other record starts at its mapped state, marked `unverifiedStart`, because
+its history was never checked.
+
+Limits, stated plainly. An `owner-decision` is written by the session that heard
+the Owner, so the record is only as honest as that session. The deploy scripts
+do not yet read it (WO-0711 E10). Evidence proves what a command printed and
+returned, not that the command was the right one; choosing the checks is a
+review question.
+
+```bash
+.ai/bin/workorder plan WO-0008 --ac-file ac.md --risk standard --session s-...
+.ai/bin/workorder transition WO-0008 --to EXECUTING --session s-...
+.ai/bin/workorder evidence WO-0008 --name unit --session s-... --cwd forged -- npm test
+.ai/bin/workorder state WO-0008
+```
+
+`.ai/bin/wotest` holds the adversarial cases and is run by `selftest`.
+
 ## Using this layer from a dispatcher
 
 An orchestrator that launches workers must obtain ownership *for* them, rather

@@ -1,0 +1,281 @@
+'use strict';
+// Work-order lifecycle and append-only event log (WO-0716, WO-0711 E2).
+//
+// A work order's lifecycle lives in .ai/work-orders/WO-NNNN.events.jsonl, one
+// JSON event per line, hash-chained (each line carries the sha256 of the line
+// before it) and appended only under the coordination mutex. The state is
+// REPLAYED from the log; the `lifecycle` block in WO-NNNN.json is a cache.
+//
+// Transitions are checked against a fixed table and need EVIDENCE that this
+// module can verify: evidence events are produced by running the command here
+// (exit code, output digest, skip/not-run detection, head), never by an agent
+// typing "tests pass". See .ai/README.md, "Work-order lifecycle".
+
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { spawnSync, execFileSync } = require('child_process');
+
+const POLICY_VERSION = 'engine-lifecycle@1';
+const RISKS = ['routine', 'standard', 'critical'];
+const STATES = ['REQUESTED', 'PLANNED', 'EXECUTING', 'VERIFYING', 'REPAIR_REQUIRED', 'CERTIFIED',
+  'AWAITING_PRODUCTION_APPROVAL', 'DEPLOYING', 'DEPLOYED', 'PRODUCTION_VERIFIED', 'CLOSED',
+  'BLOCKED', 'PAUSED', 'FAILED', 'ROLLED_BACK', 'CANCELLED'];
+const TERMINAL = new Set(['CLOSED', 'CANCELLED']);
+const HOLD = new Set(['BLOCKED', 'PAUSED']);
+const EVENT_TYPES = ['imported', 'created', 'planned', 'transition', 'evidence', 'certificate', 'finding',
+  'disposition', 'checkpoint', 'usage', 'owner-decision', 'deployed', 'verified', 'note'];
+
+// Forward edges. BLOCKED/PAUSED (from any non-terminal state, back to the state
+// held before), FAILED and CANCELLED (from any non-terminal state) are handled
+// separately in allowedNext().
+const EDGES = {
+  REQUESTED: ['PLANNED'],
+  PLANNED: ['EXECUTING'],
+  EXECUTING: ['VERIFYING'],
+  VERIFYING: ['REPAIR_REQUIRED', 'CERTIFIED'],
+  REPAIR_REQUIRED: ['EXECUTING'],
+  CERTIFIED: ['EXECUTING', 'AWAITING_PRODUCTION_APPROVAL', 'CLOSED'],
+  AWAITING_PRODUCTION_APPROVAL: ['DEPLOYING', 'EXECUTING'],
+  DEPLOYING: ['DEPLOYED', 'ROLLED_BACK'],
+  DEPLOYED: ['PRODUCTION_VERIFIED', 'ROLLED_BACK'],
+  PRODUCTION_VERIFIED: ['CLOSED', 'ROLLED_BACK'],
+  FAILED: ['PLANNED', 'EXECUTING'],
+  ROLLED_BACK: ['EXECUTING', 'CLOSED'],
+};
+
+// The legacy `status` enum (still read by status/list and older tools) is
+// derived from the lifecycle so the two can never disagree.
+const LEGACY = {
+  REQUESTED: 'PROPOSED', PLANNED: 'PROPOSED', EXECUTING: 'ACTIVE', VERIFYING: 'ACTIVE', REPAIR_REQUIRED: 'ACTIVE',
+  CERTIFIED: 'ACTIVE', AWAITING_PRODUCTION_APPROVAL: 'ACTIVE', DEPLOYING: 'ACTIVE', DEPLOYED: 'ACTIVE',
+  PRODUCTION_VERIFIED: 'ACTIVE', CLOSED: 'COMPLETE', CANCELLED: 'CANCELLED', BLOCKED: 'BLOCKED', PAUSED: 'BLOCKED',
+  FAILED: 'BLOCKED', ROLLED_BACK: 'BLOCKED',
+};
+// A legacy record entering the lifecycle starts here, and the start is marked unverified.
+const FROM_LEGACY = { PROPOSED: 'REQUESTED', ACTIVE: 'EXECUTING', BLOCKED: 'BLOCKED', READY_FOR_HANDOFF: 'VERIFYING',
+  COMPLETE: 'CLOSED', CANCELLED: 'CANCELLED', UNKNOWN: 'BLOCKED' };
+
+const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');
+const eventsFile = (aiDir, id) => path.join(aiDir, 'work-orders', id + '.events.jsonl');
+
+class ChainError extends Error {}
+
+/** Read and verify the whole chain. Throws ChainError on any break. */
+function readEvents(aiDir, id) {
+  const file = eventsFile(aiDir, id);
+  if (!fs.existsSync(file)) return [];
+  const text = fs.readFileSync(file, 'utf8');
+  if (text && !text.endsWith('\n')) throw new ChainError(id + ': event log ends mid-line (torn write)');
+  const lines = text.split('\n').filter((l) => l.length);
+  const out = [];
+  let prev = null;
+  lines.forEach((line, i) => {
+    let e;
+    try { e = JSON.parse(line); } catch { throw new ChainError(id + ': event ' + (i + 1) + ' is not JSON'); }
+    if (e.seq !== i + 1) throw new ChainError(id + ': event ' + (i + 1) + ' has seq ' + e.seq);
+    if (e.wo !== id) throw new ChainError(id + ': event ' + e.seq + ' belongs to ' + e.wo);
+    if (e.prev !== prev) throw new ChainError(id + ': event ' + e.seq + ' does not chain to the line before it');
+    if (!EVENT_TYPES.includes(e.type)) throw new ChainError(id + ': event ' + e.seq + ' has unknown type ' + e.type);
+    prev = sha256(line);
+    out.push(e);
+  });
+  return out;
+}
+
+/** Append one event. Caller holds the coordination mutex. Returns the event. */
+function appendEvent(aiDir, id, events, type, session, data, idempotencyKey) {
+  if (idempotencyKey) {
+    const dup = events.find((e) => e.key === idempotencyKey);
+    if (dup) return { event: dup, existing: true };
+  }
+  const file = eventsFile(aiDir, id);
+  const last = events.length ? sha256(fs.readFileSync(file, 'utf8').split('\n').filter((l) => l.length).pop()) : null;
+  const e = { seq: events.length + 1, at: new Date().toISOString(), wo: id, type, session, data: data || {}, prev: last,
+    ...(idempotencyKey ? { key: idempotencyKey } : {}) };
+  const fd = fs.openSync(file, 'a');
+  try { fs.writeSync(fd, JSON.stringify(e) + '\n'); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  events.push(e);
+  return { event: e, existing: false };
+}
+
+/** Replay the log into a state summary. */
+function replay(events) {
+  const st = { state: null, unverifiedStart: false, risk: null, ac: null, acHash: null, head: null, authors: new Set(),
+    beforeHold: null, certificate: null, approval: null, deployed: null, verified: null, openFindings: new Map(), seq: 0 };
+  for (const e of events) {
+    st.seq = e.seq;
+    const d = e.data || {};
+    switch (e.type) {
+      case 'imported': st.state = d.state; st.unverifiedStart = true; break;
+      case 'created': st.state = 'REQUESTED'; break;
+      case 'planned': st.ac = d.ac; st.acHash = d.acHash; st.risk = d.risk; break;
+      case 'finding': st.openFindings.set(e.seq, d); break;
+      case 'disposition': if (d.finding && ['RESOLVED', 'NOT_APPLICABLE', 'FOLLOW_UP_WO'].includes(d.disposition)) st.openFindings.delete(d.finding); break;
+      case 'transition':
+        if (HOLD.has(d.to) && !HOLD.has(d.from)) st.beforeHold = d.from;
+        if (d.resumedFrom) { st.state = d.to; break; } // a resume restores state; it binds nothing new
+        if (d.to === 'EXECUTING') { st.authors.add(e.session); st.certificate = null; }
+        if (d.to === 'VERIFYING') st.head = d.head;
+        if (d.to === 'CERTIFIED') st.certificate = d.certificateSeq;
+        if (d.to === 'DEPLOYING') st.approval = d.approvalSeq;
+        st.state = d.to;
+        break;
+      default: break;
+    }
+  }
+  return st;
+}
+
+function allowedNext(st) {
+  if (!st.state || TERMINAL.has(st.state)) return [];
+  if (HOLD.has(st.state)) return [st.beforeHold, 'FAILED', 'CANCELLED'].filter(Boolean);
+  return [...(EDGES[st.state] || []), 'BLOCKED', 'PAUSED', 'FAILED', 'CANCELLED'];
+}
+
+function gitHead(cwd) {
+  try { return execFileSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); }
+  catch { return null; }
+}
+
+// Skip / not-run detection over a command's output. Any positive count makes
+// the evidence a non-pass, whatever the exit code says.
+// Formats covered: TAP/node:test ("# skipped 2", "ℹ skipped 2", "ℹ todo 1"),
+// vitest/jest ("2 skipped", "1 todo", "3 pending"), "skipped: 2" / "skipped=2".
+const SKIP_PATTERNS = [/#\s*skip(?:ped)?\s+(\d+)/gi, /(\d+)\s+skipped\b/gi, /\bskipped[:=]\s*(\d+)/gi,
+  /(?:^|[^\w#])skipped\s+(\d+)/gim, /#\s*todo\s+(\d+)/gi, /(?:^|[^\w#])todo\s+(\d+)/gim, /(\d+)\s+(?:todo|pending)\b/gi];
+function countSkips(text) {
+  let n = 0;
+  for (const re of SKIP_PATTERNS) for (const m of text.matchAll(re)) n += Number(m[1]) || 0;
+  return n;
+}
+
+/** Run a check and describe it as evidence. Never throws for a failing command. */
+function runEvidence(aiDir, id, seqHint, name, cmd, cwd) {
+  const started = Date.now();
+  const r = spawnSync(cmd[0], cmd.slice(1), { cwd, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
+  const output = (r.stdout || '') + (r.stderr || '');
+  const exit = r.error ? null : r.status;
+  const skipped = countSkips(output);
+  // Exit 21 is the guarded-command contract for NOT RUN (.ai/README.md).
+  const outcome = r.error ? 'NOT_RUN' : exit === 21 ? 'NOT_RUN' : exit !== 0 ? 'FAIL' : skipped > 0 ? 'SKIPPED' : 'PASS';
+  const logDir = path.join(aiDir, 'work-orders', 'evidence');
+  fs.mkdirSync(logDir, { recursive: true });
+  const logFile = path.join(logDir, id + '-' + seqHint + '-' + name.replace(/[^A-Za-z0-9._-]/g, '_') + '.log');
+  fs.writeFileSync(logFile, output);
+  return { name, cmd, cwd, exit, signal: r.signal || null, error: r.error ? String(r.error.message) : null, outcome, skipped,
+    outputSha256: sha256(output), log: path.relative(path.dirname(aiDir), logFile), head: gitHead(cwd),
+    durationMs: Date.now() - started, tail: output.split('\n').slice(-15).join('\n') };
+}
+
+/**
+ * Check one transition against the replayed state. Returns { ok, reason, data }
+ * where data is what the transition event must record.
+ */
+function checkTransition(st, events, to, req) {
+  const allowed = allowedNext(st);
+  if (!allowed.includes(to)) return { ok: false, reason: (st.state || '(no lifecycle)') + ' -> ' + to + ' is not allowed; allowed: ' + (allowed.join(', ') || 'none') };
+  const data = { from: st.state, to };
+  const bySeq = new Map(events.map((e) => [e.seq, e]));
+  const needReason = () => { if (!req.reason) return 'a --reason is required'; data.reason = req.reason; return null; };
+  let err = null;
+  // Resuming a hold returns to the exact state held before; that state's entry
+  // evidence was already checked when it was first reached.
+  if (HOLD.has(st.state) && to === st.beforeHold) { data.resumedFrom = st.state; return { ok: true, data }; }
+  if (['BLOCKED', 'PAUSED', 'FAILED', 'CANCELLED', 'ROLLED_BACK'].includes(to)) err = needReason();
+  else if (to === 'PLANNED' && st.state === 'REQUESTED') {
+    if (!st.acHash || !st.risk) err = 'record the plan first: workorder plan <id> --ac-file <file> --risk <tier>';
+  } else if (to === 'VERIFYING') {
+    if (!req.head || !/^[0-9a-f]{40}$/.test(req.head)) err = '--head <full 40-hex sha> is required';
+    else data.head = req.head;
+  } else if (to === 'REPAIR_REQUIRED') {
+    if (!st.openFindings.size) err = 'record the finding first (workorder event <id> --type finding)';
+  } else if (to === 'CERTIFIED') {
+    err = checkCertificate(st, bySeq, req, data);
+  } else if (to === 'AWAITING_PRODUCTION_APPROVAL') {
+    const cert = bySeq.get(st.certificate);
+    if (req.stagingEvidence) {
+      const ev = bySeq.get(Number(req.stagingEvidence));
+      if (!ev || ev.type !== 'evidence' || ev.data.kind !== 'staging') err = '--staging-evidence must name a staging evidence event';
+      else if (ev.data.sha !== cert.data.head) err = 'staging evidence is for ' + ev.data.sha + ', certified head is ' + cert.data.head;
+      else data.stagingEvidence = ev.seq;
+    } else if (st.risk === 'critical') err = 'critical work needs --staging-evidence';
+    else if (!req.reason) err = 'without staging evidence a --reason (why no staging) is required';
+    else data.noStagingReason = req.reason;
+  } else if (to === 'CLOSED' && st.state === 'CERTIFIED') {
+    if (!req.reason) err = 'closing without a deployment needs --reason (e.g. tooling/docs, nothing deployed)';
+    else data.noDeployReason = req.reason;
+  } else if (to === 'DEPLOYING') {
+    err = checkApproval(st, events, bySeq, req, data);
+  } else if (to === 'DEPLOYED') {
+    const ev = bySeq.get(Number(req.deployedEvent));
+    const appr = bySeq.get(st.approval);
+    if (!ev || ev.type !== 'deployed') err = '--deployed-event must name a deployed event';
+    else if (ev.data.sha !== appr.data.sha) err = 'deployed ' + ev.data.sha + ' but approval was for ' + appr.data.sha;
+    else data.deployedEvent = ev.seq;
+  } else if (to === 'PRODUCTION_VERIFIED') {
+    const ev = bySeq.get(Number(req.verifiedEvent));
+    const dep = [...events].reverse().find((e) => e.type === 'transition' && e.data.to === 'DEPLOYED');
+    const depSha = dep && bySeq.get(dep.data.deployedEvent).data.sha;
+    if (!ev || ev.type !== 'verified') err = '--verified-event must name a verified event';
+    else if (ev.data.sha !== depSha) err = 'verification is for ' + ev.data.sha + ', deployed sha is ' + depSha;
+    else if (ev.data.outcome !== 'PASS') err = 'production verification outcome is ' + ev.data.outcome;
+    else data.verifiedEvent = ev.seq;
+  }
+  return err ? { ok: false, reason: err } : { ok: true, data };
+}
+
+function checkCertificate(st, bySeq, req, data) {
+  const cert = bySeq.get(Number(req.certificate));
+  if (!cert || cert.type !== 'certificate') return '--certificate must name a certificate event';
+  const c = cert.data;
+  if (c.verdict !== 'PASS') return 'certificate verdict is ' + c.verdict;
+  if (!st.acHash || c.acHash !== st.acHash) return 'certificate is bound to acceptance criteria ' + c.acHash + ', current plan is ' + st.acHash;
+  if (c.head !== st.head) return 'certificate is for head ' + c.head + ', the work under verification is ' + st.head;
+  if (c.policyVersion !== POLICY_VERSION) return 'certificate policy ' + c.policyVersion + ' is not ' + POLICY_VERSION;
+  if (cert.seq < lastSeq(bySeq, (e) => e.type === 'transition' && e.data.to === 'VERIFYING')) return 'certificate predates the current verification';
+  const checks = c.evidence || [];
+  if (!checks.length) return 'a certificate needs at least one evidence event';
+  for (const s of checks) {
+    const ev = bySeq.get(Number(s));
+    if (!ev || ev.type !== 'evidence' || ev.data.kind !== 'check') return 'evidence ' + s + ' is not a check evidence event';
+    if (ev.data.outcome !== 'PASS') return 'evidence ' + s + ' (' + ev.data.name + ') is ' + ev.data.outcome;
+    if (ev.data.head !== st.head) return 'evidence ' + s + ' ran at ' + ev.data.head + ', not ' + st.head;
+  }
+  if (st.risk !== 'routine') {
+    if (st.authors.has(cert.session)) return 'the certifying session ' + cert.session + ' authored this work (author != verifier)';
+    const reviews = c.reviews || [];
+    if (!reviews.length) return st.risk + ' work needs at least one recorded review';
+    for (const r of reviews) if (st.authors.has(r.session)) return 'reviewer ' + r.session + ' authored this work';
+    if (st.risk === 'critical' && !reviews.some((r) => r.role === 'QA' && r.verdict === 'PASS')) return 'critical work needs a QA PASS review';
+  }
+  if (st.openFindings.size) return 'open findings must be disposed first: ' + [...st.openFindings.keys()].join(', ');
+  data.certificateSeq = cert.seq;
+  return null;
+}
+
+function checkApproval(st, events, bySeq, req, data) {
+  const appr = bySeq.get(Number(req.approval));
+  const cert = bySeq.get(st.certificate);
+  if (!appr || appr.type !== 'owner-decision') return '--approval must name an owner-decision event';
+  const a = appr.data;
+  if (a.decision !== 'APPROVE_PRODUCTION') return 'owner decision is ' + a.decision;
+  if (!cert || a.sha !== cert.data.head) return 'approval is for ' + a.sha + ', certified head is ' + (cert && cert.data.head);
+  if (!a.project || !a.environment) return 'approval must name its project and environment';
+  if (req.project && req.project !== a.project) return 'approval is for project ' + a.project;
+  if (req.environment && req.environment !== a.environment) return 'approval is for environment ' + a.environment;
+  if (a.expiresAt && Date.parse(a.expiresAt) < Date.now()) return 'approval expired at ' + a.expiresAt;
+  if (appr.seq < st.certificate) return 'approval predates the current certificate';
+  if (events.some((e) => e.type === 'transition' && e.data.approvalSeq === appr.seq)) return 'approval ' + appr.seq + ' was already used';
+  data.approvalSeq = appr.seq;
+  return null;
+}
+
+function lastSeq(bySeq, pred) {
+  let n = 0;
+  for (const e of bySeq.values()) if (pred(e) && e.seq > n) n = e.seq;
+  return n;
+}
+
+module.exports = { POLICY_VERSION, RISKS, STATES, TERMINAL, EVENT_TYPES, LEGACY, FROM_LEGACY, ChainError,
+  sha256, eventsFile, readEvents, appendEvent, replay, allowedNext, checkTransition, runEvidence, countSkips, gitHead };

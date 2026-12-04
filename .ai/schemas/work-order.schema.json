@@ -5,44 +5,136 @@
   "description": "One file per work order at .ai/work-orders/WO-XXXX.json. IDs are monotonically increasing and never reused.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["id", "title", "status", "createdAt", "updatedAt"],
+  "required": [
+    "id",
+    "title",
+    "status",
+    "createdAt",
+    "updatedAt"
+  ],
   "properties": {
-    "id": { "type": "string", "pattern": "^WO-[0-9]{4}$" },
-    "title": { "type": "string" },
-    "description": { "type": "string" },
-    "owner": { "type": ["string", "null"], "description": "Owning sessionId, or null when unassigned." },
-    "requestedBy": { "type": "string", "description": "Who asked for the work, e.g. 'owner'." },
-    "repos": { "type": "array", "items": { "type": "string" } },
-    "scope": { "type": "array", "items": { "type": "string" }, "description": "'repoKey:glob' entries." },
+    "id": {
+      "type": "string",
+      "pattern": "^WO-[0-9]{4}$"
+    },
+    "title": {
+      "type": "string"
+    },
+    "description": {
+      "type": "string"
+    },
+    "owner": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Owning sessionId, or null when unassigned."
+    },
+    "requestedBy": {
+      "type": "string",
+      "description": "Who asked for the work, e.g. 'owner'."
+    },
+    "repos": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "scope": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "'repoKey:glob' entries."
+    },
     "status": {
       "type": "string",
-      "enum": ["PROPOSED", "ACTIVE", "BLOCKED", "READY_FOR_HANDOFF", "COMPLETE", "CANCELLED", "UNKNOWN"],
+      "enum": [
+        "PROPOSED",
+        "ACTIVE",
+        "BLOCKED",
+        "READY_FOR_HANDOFF",
+        "COMPLETE",
+        "CANCELLED",
+        "UNKNOWN"
+      ],
       "description": "UNKNOWN records real work whose ownership or purpose could not be established. Never guess a classification to make a record look tidy."
     },
-    "dependencies": { "type": "array", "items": { "type": "string" } },
-    "blockers": { "type": "array", "items": { "type": "string" } },
-    "createdAt": { "type": "string", "format": "date-time" },
-    "updatedAt": { "type": "string", "format": "date-time" },
+    "dependencies": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "blockers": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "createdAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "updatedAt": {
+      "type": "string",
+      "format": "date-time"
+    },
     "externalRef": {
-      "type": ["object", "null"],
+      "type": [
+        "object",
+        "null"
+      ],
       "additionalProperties": false,
-      "required": ["system", "id"],
+      "required": [
+        "system",
+        "id"
+      ],
       "description": "The record this workspace work order stands for in another system's own numbering -- the Forged company's company/state/work-orders/, for instance, whose WO-NNNN space is separate from this one. Present so a dispatcher can find the workspace record for a unit of work it already has an id for, instead of allocating a second one.",
       "properties": {
-        "system": { "type": "string", "description": "e.g. 'forged-company'." },
-        "id": { "type": "string", "description": "The id in that system, e.g. 'WO-0012'." },
-        "role": { "type": ["string", "null"], "description": "The role it was dispatched to, when that system dispatches per role." }
+        "system": {
+          "type": "string",
+          "description": "e.g. 'forged-company'."
+        },
+        "id": {
+          "type": "string",
+          "description": "The id in that system, e.g. 'WO-0012'."
+        },
+        "role": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The role it was dispatched to, when that system dispatches per role."
+        }
       }
     },
     "waiting": {
-      "type": ["object", "null"],
+      "type": [
+        "object",
+        "null"
+      ],
       "additionalProperties": false,
-      "required": ["reason", "since"],
+      "required": [
+        "reason",
+        "since"
+      ],
       "description": "Why this work is not running. Set with status BLOCKED when the cause is concurrent work rather than failure: nothing is wrong, and it becomes eligible again when resumeWhen holds. Cleared when the work resumes.",
       "properties": {
-        "reason": { "type": "string" },
-        "since": { "type": "string", "format": "date-time" },
-        "requestedClaim": { "type": "array", "items": { "type": "string" }, "description": "'repoKey:glob' entries the claim asked for." },
+        "reason": {
+          "type": "string"
+        },
+        "since": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "requestedClaim": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "'repoKey:glob' entries the claim asked for."
+        },
         "blockedBy": {
           "type": "array",
           "description": "The conflicting claims, as the claim tool reported them.",
@@ -50,12 +142,42 @@
             "type": "object",
             "additionalProperties": false,
             "properties": {
-              "sessionId": { "type": ["string", "null"] },
-              "workOrder": { "type": ["string", "null"] },
-              "lock": { "type": ["string", "null"] },
-              "kind": { "type": ["string", "null"] },
-              "detail": { "type": ["string", "null"] },
-              "live": { "type": ["string", "null"] }
+              "sessionId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workOrder": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "lock": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "detail": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "live": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
             }
           }
         },
@@ -64,9 +186,24 @@
           "additionalProperties": false,
           "description": "The concrete, checkable condition. Every part of it must hold -- and none of it is authority: only a successful claim is.",
           "properties": {
-            "locksReleased": { "type": "array", "items": { "type": "string" }, "description": "Lock file names that must no longer exist." },
-            "workOrders": { "type": "array", "items": { "type": "string" }, "description": "'WO-0037:READY_FOR_HANDOFF|COMPLETE' -- that work order must have reached one of those statuses." },
-            "claimAvailable": { "type": "boolean", "description": "The requested claim must actually acquire. Always re-attempted atomically; never inferred from the absence of a lock file." }
+            "locksReleased": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Lock file names that must no longer exist."
+            },
+            "workOrders": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "'WO-0037:READY_FOR_HANDOFF|COMPLETE' -- that work order must have reached one of those statuses."
+            },
+            "claimAvailable": {
+              "type": "boolean",
+              "description": "The requested claim must actually acquire. Always re-attempted atomically; never inferred from the absence of a lock file."
+            }
           }
         }
       }
@@ -75,10 +212,90 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "commits": { "type": "array", "items": { "type": "string" }, "description": "'repoKey@sha — subject'." },
-        "tests": { "type": "array", "items": { "type": "string" } },
-        "handoffs": { "type": "array", "items": { "type": "string" } },
-        "notes": { "type": "string" }
+        "commits": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "'repoKey@sha \u2014 subject'."
+        },
+        "tests": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "handoffs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "notes": {
+          "type": "string"
+        }
+      }
+    },
+    "lifecycle": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "description": "Cache of the state replayed from WO-NNNN.events.jsonl (WO-0716). The event log is authoritative; when it exists, `status` is derived from lifecycle.state and `set --status` is refused.",
+      "properties": {
+        "state": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "REQUESTED",
+            "PLANNED",
+            "EXECUTING",
+            "VERIFYING",
+            "REPAIR_REQUIRED",
+            "CERTIFIED",
+            "AWAITING_PRODUCTION_APPROVAL",
+            "DEPLOYING",
+            "DEPLOYED",
+            "PRODUCTION_VERIFIED",
+            "CLOSED",
+            "BLOCKED",
+            "PAUSED",
+            "FAILED",
+            "ROLLED_BACK",
+            "CANCELLED",
+            null
+          ]
+        },
+        "seq": {
+          "type": "integer"
+        },
+        "risk": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "routine",
+            "standard",
+            "critical",
+            null
+          ]
+        },
+        "head": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "unverifiedStart": {
+          "type": "boolean"
+        },
+        "policyVersion": {
+          "type": "string"
+        }
       }
     }
   }
