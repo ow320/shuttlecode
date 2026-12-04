@@ -16,7 +16,9 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawnSync, execFileSync } = require('child_process');
 
-const POLICY_VERSION = 'engine-lifecycle@1';
+// Bump whenever certification rules change, so every certificate says which rules it met.
+// @1 WO-0716; @2 WO-0717 (planner assignment, anchors) + WO-0721 (protected paths).
+const POLICY_VERSION = 'engine-lifecycle@2';
 const RISKS = ['routine', 'standard', 'critical'];
 const STATES = ['REQUESTED', 'PLANNED', 'EXECUTING', 'VERIFYING', 'REPAIR_REQUIRED', 'CERTIFIED',
   'AWAITING_PRODUCTION_APPROVAL', 'DEPLOYING', 'DEPLOYED', 'PRODUCTION_VERIFIED', 'CLOSED',
@@ -139,13 +141,13 @@ function replay(events) {
     switch (e.type) {
       case 'imported': st.state = d.state; st.unverifiedStart = true; break;
       case 'created': st.state = 'REQUESTED'; break;
-      case 'planned': st.ac = d.ac; st.acHash = d.acHash; st.risk = d.risk; break;
+      case 'planned': st.ac = d.ac; st.acHash = d.acHash; st.risk = d.risk; if (d.repo) st.repo = d.repo; break;
       case 'finding': st.openFindings.set(e.seq, d); break;
       case 'disposition': if (d.finding && ['RESOLVED', 'NOT_APPLICABLE', 'FOLLOW_UP_WO'].includes(d.disposition)) st.openFindings.delete(d.finding); break;
       case 'transition':
         if (HOLD.has(d.to) && !HOLD.has(d.from)) st.beforeHold = d.from;
         if (d.resumedFrom) { st.state = d.to; break; } // a resume restores state; it binds nothing new
-        if (d.to === 'EXECUTING') { st.authors.add(e.session); st.certificate = null; }
+        if (d.to === 'EXECUTING') { st.authors.add(e.session); st.certificate = null; if (d.base && !st.base) st.base = d.base; }
         if (d.to === 'VERIFYING') st.head = d.head;
         if (d.to === 'CERTIFIED') st.certificate = d.certificateSeq;
         if (d.to === 'DEPLOYING') st.approval = d.approvalSeq;
@@ -234,6 +236,8 @@ function checkTransition(st, events, to, req) {
   if (['BLOCKED', 'PAUSED', 'FAILED', 'CANCELLED', 'ROLLED_BACK'].includes(to)) err = needReason();
   else if (to === 'PLANNED' && st.state === 'REQUESTED') {
     if (!st.acHash || !st.risk) err = 'record the plan first: workorder plan <id> --ac-file <file> --risk <tier>';
+  } else if (to === 'EXECUTING' && req.base) {
+    data.base = req.base;
   } else if (to === 'VERIFYING') {
     if (!req.head || !/^[0-9a-f]{40}$/.test(req.head)) err = '--head <full 40-hex sha> is required';
     else data.head = req.head;
@@ -320,6 +324,21 @@ function checkCertificate(st, bySeq, req, data) {
     if (st.risk === 'critical' && !reviews.some((r) => r.role === 'QA' && r.verdict === 'PASS')) return 'critical work needs a QA PASS review';
   }
   if (st.openFindings.size) return 'open findings must be disposed first: ' + [...st.openFindings.keys()].join(', ');
+  // Protected paths (WO-0721, E9): test discovery, CI, deploy, protection manifests,
+  // coordination tooling and instructions decide what "passing" means. A change to
+  // one is allowed only when the certificate names it as reviewed by a non-author.
+  if (st.repo && st.base) {
+    if (!Array.isArray(req.changed)) return 'cannot list the files changed in ' + st.repo + ' ' + st.base.slice(0, 7) + '..' + String(st.head).slice(0, 7) + ' (refusing rather than guessing)';
+    const touched = protectedTouched(req.changed, req.protectedPatterns || []);
+    if (touched.length) {
+      const ack = new Set(c.protectedPathsReviewed || []);
+      const missing = touched.filter((p) => !ack.has(p));
+      if (missing.length) return 'protected paths changed without review: ' + missing.join(', ') + ' (list them in certificate.protectedPathsReviewed)';
+      const reviews = (c.reviews || []).filter((r) => r.verdict === 'PASS' && !st.authors.has(r.session));
+      if (!reviews.length || st.authors.has(cert.session)) return 'protected paths changed: a non-author must certify and review (' + touched.join(', ') + ')';
+    }
+    data.protectedTouched = touched;
+  }
   data.certificateSeq = cert.seq;
   return null;
 }
@@ -342,11 +361,30 @@ function checkApproval(st, events, bySeq, req, data) {
   return null;
 }
 
+const DEFAULT_PROTECTED = ['.ai-protected.json', '**/.ai-protected.json', '**/vitest.config.*', '**/vitest.workspace.*',
+  '**/jest.config.*', '**/playwright.config.*', '.github/workflows/**', 'scripts/deploy/**', 'firebase.json', '**/package.json',
+  '.ai/bin/**', '.ai/schemas/**', 'CLAUDE.md', '**/CLAUDE.md'];
+function globRe(g) {
+  let re = '';
+  for (let i = 0; i < g.length; i++) {
+    const ch = g[i];
+    if (ch === '*' && g[i + 1] === '*') { if (g[i + 2] === '/') { re += '(?:.*/)?'; i += 2; } else { re += '.*'; i += 1; } }
+    else if (ch === '*') re += '[^/]*';
+    else if (ch === '?') re += '[^/]';
+    else re += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+  }
+  return new RegExp('^' + re + '$');
+}
+function protectedTouched(changed, extra) {
+  const res = [...DEFAULT_PROTECTED, ...extra].map(globRe);
+  return [...new Set(changed.filter((p) => res.some((r) => r.test(p))))].sort();
+}
+
 function lastSeq(bySeq, pred) {
   let n = 0;
   for (const e of bySeq.values()) if (pred(e) && e.seq > n) n = e.seq;
   return n;
 }
 
-module.exports = { ANCHOR_EPOCH, anchorOf, checkAnchor, noTests, POLICY_VERSION, RISKS, STATES, TERMINAL, EVENT_TYPES, LEGACY, FROM_LEGACY, ChainError,
+module.exports = { DEFAULT_PROTECTED, protectedTouched, globRe, ANCHOR_EPOCH, anchorOf, checkAnchor, noTests, POLICY_VERSION, RISKS, STATES, TERMINAL, EVENT_TYPES, LEGACY, FROM_LEGACY, ChainError,
   sha256, eventsFile, readEvents, appendEvent, replay, allowedNext, checkTransition, runEvidence, countSkips, gitHead };

@@ -201,6 +201,12 @@ function lifecycleWrite(kind) {
     const ac = text.split('\n').map((l) => l.trim()).filter((l) => /^(AC)?\d+[.):]/i.test(l));
     if (!ac.length) die(2, 'INVALID', '--ac-file has no numbered criteria (lines like "1. ..." or "AC1: ...")');
     pre = { ac, acHash: LC.sha256(ac.join('\n')), risk };
+    if (opt('repo')) {
+      let top = null;
+      try { top = require('child_process').execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd: path.resolve(opt('repo')), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch { /* */ }
+      if (!top) die(2, 'INVALID', '--repo ' + opt('repo') + ' is not a git repository');
+      pre.repo = fs.realpathSync(top);
+    }
   } else if (kind === 'event') {
     const type = opt('type');
     const allowed = ['finding', 'disposition', 'assigned', 'checkpoint', 'usage', 'certificate', 'owner-decision', 'deployed', 'verified', 'note'];
@@ -298,7 +304,16 @@ function lifecycleCriticalInner(kind, session, pre, ran, ctx) {
       if (dup.type !== 'transition' || dup.data.to !== opt('to')) return { ok: false, code: 2, result: 'INVALID', message: '--key ' + key + ' was already used by event ' + dup.seq + ' (' + dup.type + ')' };
       return { ok: true, payload: { result: 'EXISTING', workOrder: arg, event: dup }, human: 'EXISTING  ' + arg + '  event ' + dup.seq + ' (idempotency key)' };
     }
-    const chk = LC.checkTransition(st, events, opt('to'), {
+    const gitOut = (args) => { try { return require('child_process').execFileSync('git', args, { cwd: st.repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024 }); } catch { return null; } };
+    let base = null; let changed = null; let protectedPatterns = [];
+    if (st.repo && opt('to') === 'EXECUTING' && !st.base) base = (gitOut(['rev-parse', 'HEAD']) || '').trim() || null;
+    if (st.repo && st.base && opt('to') === 'CERTIFIED' && st.head) {
+      const out = gitOut(['diff', '--name-only', st.base, st.head]);
+      changed = out === null ? null : out.split('\n').filter(Boolean);
+      const manifest = gitOut(['show', st.head + ':.ai-protected.json']);
+      try { protectedPatterns = (manifest && JSON.parse(manifest).protectedPaths) || []; } catch { protectedPatterns = []; }
+    }
+    const chk = LC.checkTransition(st, events, opt('to'), { base, changed, protectedPatterns,
       head: opt('head'), certificate: opt('certificate'), approval: opt('approval'), stagingEvidence: opt('staging-evidence'),
       deployedEvent: opt('deployed-event'), verifiedEvent: opt('verified-event'), reason: opt('reason'),
       project: opt('project'), environment: opt('environment') });
@@ -411,11 +426,18 @@ switch (cmd) {
     if (cmd === 'events') { out({ result: 'OK', workOrder: arg, events }, events.map((e) => e.seq + '  ' + e.at + '  ' + e.type.padEnd(14) + (e.session || '') + '  ' + JSON.stringify(e.data).slice(0, 140)).join('\n') || '(no lifecycle events)'); break; }
     const st = LC.replay(events);
     const next = LC.allowedNext(st);
-    const view = { result: 'OK', workOrder: arg, state: st.state, legacyStatus: st.state ? LC.LEGACY[st.state] : read(arg).status,
+    // Staleness (E9): a certificate is for one head; say plainly when the repository has moved on.
+    let repoHead = null; let certHead = null;
+    if (st.repo) { try { repoHead = require('child_process').execFileSync('git', ['rev-parse', 'HEAD'], { cwd: st.repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch { repoHead = null; } }
+    if (st.certificate) { const ce = events.find((e) => e.seq === st.certificate); certHead = ce && ce.data.head; }
+    const certStale = !!(certHead && repoHead && certHead !== repoHead);
+    const view = { result: 'OK', workOrder: arg, state: st.state, repo: st.repo || null, base: st.base || null, repoHead, certifiedHead: certHead, certStale, legacyStatus: st.state ? LC.LEGACY[st.state] : read(arg).status,
       unverifiedStart: st.unverifiedStart, risk: st.risk, acHash: st.acHash, head: st.head, authors: [...st.authors],
       certificate: st.certificate, openFindings: [...st.openFindings.keys()], allowedNext: next, seq: st.seq };
     out(view, arg + '  ' + (st.state || '(no lifecycle; legacy status ' + read(arg).status + ')') + (st.unverifiedStart ? '  [imported: earlier history unverified]' : '') +
-      '\n  risk ' + (st.risk || '-') + '  head ' + (st.head || '-') + '  open findings ' + (st.openFindings.size) + '\n  next: ' + (next.join(', ') || 'none'));
+      '\n  risk ' + (st.risk || '-') + '  head ' + (st.head || '-') + '  open findings ' + (st.openFindings.size) +
+      (certHead ? '\n  certified head ' + certHead.slice(0, 7) + (certStale ? '  STALE: repository HEAD is now ' + repoHead.slice(0, 7) + ' -- what is deployed must be the certified head' : '  (current)') : '') +
+      '\n  next: ' + (next.join(', ') || 'none'));
     break;
   }
 

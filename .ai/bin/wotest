@@ -444,6 +444,43 @@ c('Q19b an assignment by a non-author who is not the planner does not count', (w
   return refused(tr(w, id, 'CERTIFIED', B, ['--certificate', String(certify(w, id, B, [s], {}, { assign: false }))]), /planner/);
 });
 
+// ---- WO-0721 (E9): protected-path gate + staleness ----
+function toVerifyingWithRepo(w, change) {
+  const id = newWo(w);
+  wo(w, ['plan', id, '--ac-file', path.join(w.ws, 'ac.md'), '--risk', 'standard', '--repo', w.repo, '--session', C]);
+  tr(w, id, 'PLANNED', C); tr(w, id, 'EXECUTING', A);
+  change();
+  execFileSync('git', ['add', '-A'], { cwd: w.repo }); execFileSync('git', ['commit', '-qm', 'change'], { cwd: w.repo, env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' } });
+  tr(w, id, 'VERIFYING', A, ['--head', w.head()]);
+  return id;
+}
+c('E9 a change to a protected path (test config) cannot certify without a named review', (w) => {
+  const id = toVerifyingWithRepo(w, () => fs.writeFileSync(path.join(w.repo, 'vitest.config.ts'), 'export default {}\n'));
+  const r1 = tr(w, id, 'CERTIFIED', B, ['--certificate', String(certify(w, id, B, [passCheck(w, id)]))]);
+  const r2 = tr(w, id, 'CERTIFIED', B, ['--certificate', String(certify(w, id, B, [passCheck(w, id)], { protectedPathsReviewed: ['vitest.config.ts'] }))]);
+  return refused(r1, /protected paths changed without review: vitest.config.ts/) && r2.status === 0;
+});
+c('E9 an ordinary change certifies normally; the base is recorded at EXECUTING', (w) => {
+  const id = toVerifyingWithRepo(w, () => fs.appendFileSync(path.join(w.repo, 'a.txt'), 'y'));
+  const s = state(w, id);
+  return !!s.base && tr(w, id, 'CERTIFIED', B, ['--certificate', String(certify(w, id, B, [passCheck(w, id)]))]).status === 0;
+});
+c('E9 the repository manifest can add protected paths', (w) => {
+  const id = toVerifyingWithRepo(w, () => {
+    fs.writeFileSync(path.join(w.repo, '.ai-protected.json'), JSON.stringify({ protectedPaths: ['money/**'] }));
+    fs.mkdirSync(path.join(w.repo, 'money')); fs.writeFileSync(path.join(w.repo, 'money', 'ledger.ts'), 'x');
+  });
+  const r = tr(w, id, 'CERTIFIED', B, ['--certificate', String(certify(w, id, B, [passCheck(w, id)], { protectedPathsReviewed: ['.ai-protected.json'] }))]);
+  return refused(r, /money\/ledger.ts/);
+});
+c('E9 state shows a certificate as stale once the repository moves past the certified head', (w) => {
+  const id = toVerifyingWithRepo(w, () => fs.appendFileSync(path.join(w.repo, 'a.txt'), 'y'));
+  tr(w, id, 'CERTIFIED', B, ['--certificate', String(certify(w, id, B, [passCheck(w, id)]))]);
+  const before = state(w, id).certStale;
+  w.commit();
+  return before === false && state(w, id).certStale === true;
+});
+
 // Lesson turned into a check (WO-0717: three repair rounds were caused by test
 // names that the evidence skip detector reads as skipped tests). No case name may
 // trip the detector, or this suite can never certify itself.

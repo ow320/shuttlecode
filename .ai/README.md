@@ -691,6 +691,22 @@ the lifecycle on their first event. A `PROPOSED` record starts at REQUESTED.
 Any other record starts at its mapped state, marked `unverifiedStart`, because
 its history was never checked.
 
+**Protected paths (WO-0721).** Plan with `--repo <path>` and the lifecycle records
+the repository HEAD as `base` when work first moves to EXECUTING. At CERTIFIED it
+lists the files changed in `base..head`. If any of them is protected, the
+certificate must list each one in `protectedPathsReviewed`, and a non-author must
+certify and review it. If the changed files cannot be listed, certification is
+refused. Protected paths are:
+
+- test discovery and runner config (`**/vitest.config.*`, `**/vitest.workspace.*`, `**/jest.config.*`, `**/playwright.config.*`);
+- CI (`.github/workflows/**`), deploy scripts (`scripts/deploy/**`) and `firebase.json`;
+- `**/package.json` and `.ai-protected.json`;
+- coordination tooling (`.ai/bin/**`, `.ai/schemas/**`) and every `CLAUDE.md`;
+- any `protectedPaths` the repository's `.ai-protected.json` adds.
+
+`workorder state` reports `certStale` when the repository HEAD has moved past the
+certified head.
+
 Untracked files do not block evidence. Shared checkouts always carry untracked
 records, so evidence only reports their count.
 
