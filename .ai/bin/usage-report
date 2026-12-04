@@ -47,6 +47,8 @@ function account(lines) {
     t.output += u.output_tokens || 0;
     t.cacheWrite += u.cache_creation_input_tokens || 0;
     t.cacheRead += u.cache_read_input_tokens || 0;
+    const ctx = (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0);
+    t.peakContext = Math.max(t.peakContext || 0, ctx); t.lastContext = ctx; // context occupied at that call
     const m = l.message.model || 'unknown';
     t.models[m] = (t.models[m] || 0) + 1;
     if (!t.first || l.timestamp < t.first) t.first = l.timestamp;
@@ -94,7 +96,7 @@ for (const id of woIds) {
     evidenceRuns: evidence.length, evidenceNotPass: evidence.filter((e) => e.data.outcome && e.data.outcome !== 'PASS').length,
     findings: findings.length, findingsByQa: findings.filter((e) => qaSessions.has(e.session)).length,
     repairRounds: tr.filter((e) => e.data.to === 'REPAIR_REQUIRED').length, certificates: by('certificate').length,
-    qaAssigned: qaSessions.size, state: (tr.pop() || { data: {} }).data.to || 'REQUESTED',
+    qaAssigned: qaSessions.size, ownerInterventions: by('owner-decision').length, state: (tr.pop() || { data: {} }).data.to || 'REQUESTED',
     hoursExecToCert: end ? Math.round((Date.parse(end) - Date.parse(start)) / 360000) / 10 : null });
 }
 
@@ -106,15 +108,15 @@ if (args.includes('--json')) { process.stdout.write(JSON.stringify(report, null,
 const k = (n) => (n >= 1e6 ? (n / 1e6).toFixed(2) + 'M' : n >= 1e3 ? Math.round(n / 1e3) + 'k' : String(n));
 const fresh = (a) => a.input + a.cacheWrite + a.output; // tokens not served from cache
 console.log('MEASURED from ' + path.basename(T) + (report.window.since ? ' since ' + report.window.since : '') + (report.window.until ? ' until ' + report.window.until : ''));
-console.log('\nMain session: ' + main.messages + ' model calls, ' + main.toolCalls + ' tool calls, ' + main.minutes + ' min; in ' + k(main.input) + ' · cache-write ' + k(main.cacheWrite) + ' · cache-read ' + k(main.cacheRead) + ' · out ' + k(main.output) + '; models ' + JSON.stringify(main.models));
+console.log('\nMain session: ' + main.messages + ' model calls, ' + main.toolCalls + ' tool calls, ' + main.minutes + ' min; in ' + k(main.input) + ' · cache-write ' + k(main.cacheWrite) + ' · cache-read ' + k(main.cacheRead) + ' · out ' + k(main.output) + '; context peak ' + k(main.peakContext || 0) + ' · last ' + k(main.lastContext || 0) + '; models ' + JSON.stringify(main.models));
 console.log('\nSubagents (' + agents.length + '):');
 console.log('| started | model | named | finished | description | WO | calls | tools | min | brief chars | fresh tok | cache-read | out |');
 console.log('|---|---|---|---|---|---|---|---|---|---|---|---|---|');
 for (const a of agents) console.log(`| ${a.first.slice(5, 16)} | ${a.model.replace('claude-', '')} | ${a.modelNamed} | ${a.finished ? 'yes' : 'NO'} | ${a.description} | ${a.wo.join(' ')} | ${a.messages} | ${a.toolCalls} | ${a.minutes} | ${a.briefChars} | ${k(fresh(a))} | ${k(a.cacheRead)} | ${k(a.output)} |`);
 console.log(`\nSubagent totals: fresh ${k(fresh(total))} · cache-read ${k(total.cacheRead)} · out ${k(total.output)}`);
 if (wos.length) {
-  console.log('\n| WO | risk | state | events | evidence runs (not PASS) | QA assigned | findings (by QA) | repair rounds | certificates | h EXECUTING→CERTIFIED/CLOSED |');
-  console.log('|---|---|---|---|---|---|---|---|---|---|');
-  for (const w of wos) console.log(w.missing ? `| ${w.id} | no lifecycle log | | | | | | | | |` : `| ${w.id} | ${w.risk} | ${w.state} | ${w.events} | ${w.evidenceRuns} (${w.evidenceNotPass}) | ${w.qaAssigned} | ${w.findings} (${w.findingsByQa}) | ${w.repairRounds} | ${w.certificates} | ${w.hoursExecToCert ?? '-'} |`);
+  console.log('\n| WO | risk | state | events | evidence runs (not PASS) | QA assigned | findings (by QA) | repair rounds | certificates | owner decisions | h EXECUTING→CERTIFIED/CLOSED |');
+  console.log('|---|---|---|---|---|---|---|---|---|---|---|');
+  for (const w of wos) console.log(w.missing ? `| ${w.id} | no lifecycle log | | | | | | | | | |` : `| ${w.id} | ${w.risk} | ${w.state} | ${w.events} | ${w.evidenceRuns} (${w.evidenceNotPass}) | ${w.qaAssigned} | ${w.findings} (${w.findingsByQa}) | ${w.repairRounds} | ${w.certificates} | ${w.ownerInterventions} | ${w.hoursExecToCert ?? '-'} |`);
 }
 console.log('\nUNAVAILABLE (not estimated): ' + report.unavailable.join('; '));

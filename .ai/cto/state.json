@@ -3,7 +3,10 @@
   "activeWorkOrders": [
     "WO-0727",
     "WO-0731",
-    "WO-0733"
+    "WO-0733",
+    "WO-0736",
+    "WO-0737",
+    "WO-0738"
   ],
   "ownerDecisions": [
     {
@@ -24,9 +27,7 @@
   ],
   "followUps": [],
   "next": [
-    "Before the first gated release: clear nothing by hand; the hosting guard --precheck no longer trips on a stale .firebase package (WO-0731 f17)",
-    "Reap s-20261204-1535-a727 (lost token, holds .ai/cto/plans/**) once pid 57467 exits and reap's evidence tests pass",
-    "Workspace-root repo is 59 commits ahead of its origin: push it only after the Actions/remote check (no CI there)"
+    "After QA: merge 0737+0738 branches to forged main (deploy.mjs overlap), push both repos after actions-usage"
   ],
-  "updatedAt": "2026-12-04T15:55:23.453Z"
+  "updatedAt": "2026-12-04T21:20:20.098Z"
 }

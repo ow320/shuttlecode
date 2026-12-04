@@ -2,5 +2,13 @@
   "checkpointAtPercent": 40,
   "renewAtPercent": 55,
   "neverBeyondPercent": 85,
-  "note": "WO-0733, measured 2026-12-04: a fresh session starts at ~66k tokens of fixed overhead (tools, system prompt, memory, skills) + the brief; native compaction kept 93k after reading the full 566k context once, and context regrew ~3k per call. Renew at task boundaries; compaction is the fallback when no safe boundary exists. Percent is of the session's context window (get_usage). Raw tokens are not the subscription's accounting; treat these as conservative proxies."
+  "note": "WO-0733, measured 2026-12-04: a fresh session starts at ~66k tokens of fixed overhead (tools, system prompt, memory, skills) + the brief; native compaction kept 93k after reading the full 566k context once, and context regrew ~3k per call. Renew at task boundaries; compaction is the fallback when no safe boundary exists. Percent is of the session's context window (get_usage). Raw tokens are not the subscription's accounting; treat these as conservative proxies.",
+  "targetTypicalContextK": 120,
+  "guidance": [
+    "Delegate from objective, boundaries and acceptance criteria; let engineers read implementation files in their scope.",
+    "Read a specific code section only when architectural judgment or independent verification needs it (grep/sed a slice, never whole large files).",
+    "Keep agent briefs under ~5k chars so agent initialization stays near ~15k tokens; name the model on every Agent call.",
+    "Measure each closed work order with `.ai/bin/usage-report --transcript <jsonl> --wo WO-N` (agent invocations, context peak, repair rounds, certificates, owner decisions) and journal one line with `cto checkpoint --note`."
+  ],
+  "guidanceNote": "WO-0736 (Owner 2026-12-04): guidance, not a hard limit. Measured CTO average 152k; target typical context below targetTypicalContextK. Improvements come from measured bottlenecks in real work orders, not speculative architecture."
 }

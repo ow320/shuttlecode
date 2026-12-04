@@ -137,6 +137,8 @@ if (cmd === 'brief') {
     '- Checkpoint at ' + b.checkpointAtPercent + '%; renew into a fresh session at the next safe boundary after ' + b.renewAtPercent + '%.',
     '- Keep large outputs in files and read slices; pipe long command output through tail/grep.',
     '- Do not load research, engineering docs or other work orders unless the task needs them.',
+    ...(b.targetTypicalContextK ? ['- Aim to keep typical CTO context under ' + b.targetTypicalContextK + 'k tokens (guidance, not a limit).'] : []),
+    ...((b.guidance || []).map((g) => '- ' + g)),
     '',
     '## Retrieve on demand (do not preload)',
     '- `.ai/bin/context WO-NNNN`: one work order (AC, state, findings, scope, handoff, lessons).',
