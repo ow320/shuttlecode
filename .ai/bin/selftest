@@ -2258,14 +2258,26 @@ if (!process.argv.includes('--no-race')) {
   raceSummary = (body[body.length - 1] || '').trim();
 }
 
+// =========================================================================
+// 5. Evidenced reaping (WO-0713) -- its own disposable fixtures, see reaptest
+// =========================================================================
+console.log('');
+console.log('5. EVIDENCED REAPING');
+console.log('');
+const reapRun = require('child_process').spawnSync(process.execPath, [path.join(__dirname, 'reaptest')], { encoding: 'utf8' });
+for (const line of (reapRun.stdout || '').split('\n').filter((l) => l.trim()).slice(1)) console.log(line);
+const reapFailed = reapRun.status ? 1 : 0;
+const reapSummary = ((reapRun.stdout || '').trim().split('\n').pop() || 'did not run').trim();
+
 const totalCases = rows.length + claimCases.length + guardCases.length;
-const totalFailed = failed + claimFailed + guardFailed + raceFailed;
+const totalFailed = failed + claimFailed + guardFailed + raceFailed + reapFailed;
 console.log('');
 console.log('SUMMARY');
 console.log('  conflict engine     ' + (rows.length - failed) + '/' + rows.length);
 console.log('  claim transactions  ' + (claimCases.length - claimFailed) + '/' + claimCases.length);
 console.log('  guarded suites      ' + (guardCases.length - guardFailed) + '/' + guardCases.length);
 console.log('  multi-process races ' + raceSummary);
+console.log('  evidenced reaping   ' + reapSummary);
 console.log('  ' + (totalCases - failed - claimFailed - guardFailed) + '/' + totalCases + ' cases passed' +
   (totalFailed ? '   -- FAILURES PRESENT' : ''));
 process.exit(totalFailed ? 1 : 0);

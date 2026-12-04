@@ -113,7 +113,14 @@ acquisition is made atomic, crash and recovery behaviour, handoffs — is in
    Stage explicit paths and read the staged diff before committing.
 4. **A stale heartbeat is not permission to take over.** Cross-check process
    existence, HEAD movement, commits and work-order state. If it stays ambiguous,
-   report `UNKNOWN` and work elsewhere.
+   report `UNKNOWN` and work elsewhere. The one sanctioned exception (Owner,
+   2026-12-03, WO-0713): `.ai/bin/reap --apply` may mark another session
+   `ABANDONED` and drop its locks when **every** evidence test passes. The
+   tests are a dead pid, a heartbeat ≥ 14 days old, no DEPLOY/MIGRATION/stable-tree
+   lock, version control present, no change under its locks since the heartbeat,
+   and no later commit naming it. The evidence is recorded on the session. It
+   never touches repository files. Run `.ai/bin/reap` (dry run) first; never
+   abandon a session by hand.
 5. **Coordinate without asking the owner.** Detecting and working around other
    sessions is engineering work, not a question for a human. Escalate only real
    product, scope, authority or irreversible decisions.

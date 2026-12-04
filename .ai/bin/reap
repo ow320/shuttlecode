@@ -1,0 +1,293 @@
+#!/usr/bin/env node
+'use strict';
+// Evidenced reaping of dead coordination sessions (WO-0713).
+//
+// Authority: the Owner amended the protocol on 2026-12-03 (WO-0711 E1 /
+// WO-0713). A session may be marked ABANDONED by a session other than itself
+// ONLY through this tool, ONLY when every test below passes, and ONLY with
+// the evidence written into the record. Anything short of that is UNKNOWN and
+// is left exactly as it is. A stale heartbeat alone still authorizes nothing.
+//
+//   reap                       dry run (default): classify, change nothing
+//   reap --json                dry run, machine-readable
+//   reap --apply --by <sessionId> --work-order WO-XXXX
+//                              mark DEAD_EVIDENCED sessions ABANDONED and
+//                              remove their lock files, one at a time, each
+//                              re-verified under the coordination mutex
+//   reap --session <id>        restrict to one session (dry run or apply)
+//
+// DEAD_EVIDENCED requires ALL of:
+//   E1 status is not terminal (COMPLETE / ABANDONED)
+//   E2 heartbeat older than REAP_MIN_DAYS (14; can be raised, never lowered)
+//   E3 the recorded pid is not alive (no pid recorded counts as not alive)
+//   E4 it holds no DEPLOY or MIGRATION lock, and no stableTree TEST lock
+//   E5 every locked repository path is a git repository or no longer exists
+//      (an unversioned directory has no history to prove inactivity)
+//   E6 no working-tree change under any of its locked paths has a file
+//      modification time later than its heartbeat
+//   E5 also: a lock with no repository path, a dangling link, or a missing
+//      repository whose parent directory is also missing -> UNKNOWN
+//   E6 deletions and renames out of a locked path are dated by the nearest
+//      existing ancestor directory; an undatable change -> UNKNOWN
+//   E7 no commit on ANY ref of a locked repository, made after its heartbeat,
+//      names its session id or its work order
+//
+// Known limits: gitignored files are invisible to git status, so edits to
+// build output or .env files are not seen; E7 uses committer dates.
+//
+// Reaping releases ownership records only. It never touches a file in any
+// repository, never resets, cleans, stashes or deletes work: uncommitted work
+// stays on disk and stays protected by "never overwrite work you did not
+// create". The number of such files is reported per session.
+//
+// Exit codes: 0 ok (dry run done, or apply done) | 2 invalid request |
+//             12 coordination mutex busy | 3 internal error
+
+const fs = require('fs');
+const path = require('path');
+const { execFileSync } = require('child_process');
+const L = require('./_lib.cjs');
+
+const MIN_DAYS_FLOOR = 14;
+const argv = process.argv.slice(2);
+const has = (f) => argv.includes(f);
+const opt = (f) => { const i = argv.indexOf(f); return i >= 0 ? argv[i + 1] : undefined; };
+
+function fail(code, msg) { process.stderr.write('reap: ' + msg + '\n'); process.exit(code); }
+
+if (has('--help') || has('-h')) {
+  process.stdout.write(fs.readFileSync(__filename, 'utf8').split('\n').slice(2, 37).map((l) => l.replace(/^\/\/ ?/, '')).join('\n') + '\n');
+  process.exit(0);
+}
+
+const APPLY = has('--apply');
+const JSON_OUT = has('--json');
+const ONLY = opt('--session');
+const BY = opt('--by');
+const WO = opt('--work-order');
+const minDaysRaw = opt('--min-days') ?? (process.env.REAP_MIN_DAYS || undefined);
+const MIN_DAYS = minDaysRaw === undefined ? MIN_DAYS_FLOOR : Number(minDaysRaw);
+if (!Number.isFinite(MIN_DAYS) || MIN_DAYS < MIN_DAYS_FLOOR) fail(2, '--min-days must be a number >= ' + MIN_DAYS_FLOOR);
+if (APPLY && !(BY && /^s-\d{8}-\d{4}-[a-z0-9]+$/.test(BY))) fail(2, '--apply needs --by <your sessionId>');
+if (APPLY && !(WO && /^WO-\d{4,}$/.test(WO))) fail(2, '--apply needs --work-order WO-XXXX');
+if (ONLY && !/^s-\d{8}-\d{4}-[a-z0-9]+$/.test(ONLY)) fail(2, '--session must be a session id');
+
+function gitOut(cwd, args) {
+  try {
+    return execFileSync('git', ['--no-optional-locks', ...args],
+      { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024 });
+  } catch { return null; }
+}
+
+// Literal head of a glob: every path it can match starts with this text.
+function headOf(glob) {
+  const g = String(glob).replace(/^\.\//, '');
+  const m = g.search(/[*?[{!]|[+@]\(/);
+  return m < 0 ? g : g.slice(0, m);
+}
+
+const _repoCache = new Map();
+function repoFacts(repoPath) {
+  if (_repoCache.has(repoPath)) return _repoCache.get(repoPath);
+  let facts;
+  if (!fs.existsSync(repoPath)) {
+    // "Gone" is evidence only when the place it lived is still there: a missing
+    // parent (unmounted volume, mistyped path) proves nothing.
+    let lst = null; try { lst = fs.lstatSync(repoPath); } catch { /* absent */ }
+    let parentIsDir = false;
+    try { parentIsDir = fs.statSync(path.dirname(repoPath)).isDirectory(); } catch { /* missing or unreadable */ }
+    facts = lst ? { kind: 'dangling' } : parentIsDir ? { kind: 'gone' } : { kind: 'parent-missing' };
+  }
+  else if (gitOut(repoPath, ['rev-parse', '--is-inside-work-tree']) === null) facts = { kind: 'unversioned' };
+  else {
+    const top = (gitOut(repoPath, ['rev-parse', '--show-toplevel']) || repoPath).trim();
+    const status = gitOut(repoPath, ['status', '--porcelain', '-z', '--untracked-files=all']);
+    const dirty = [];
+    if (status !== null) {
+      const parts = status.split('\0');
+      for (let i = 0; i < parts.length; i++) {
+        const e = parts[i];
+        if (!e) continue;
+        const code = e.slice(0, 2);
+        dirty.push(e.slice(3));
+        // rename/copy: the next field is the SOURCE path. A rename out of a
+        // locked path is a change under the lock, so it is checked too.
+        if (code[0] === 'R' || code[0] === 'C') { i++; if (parts[i]) dirty.push(parts[i]); }
+      }
+    }
+    facts = { kind: 'git', top, dirty, statusOk: status !== null };
+  }
+  _repoCache.set(repoPath, facts);
+  return facts;
+}
+
+function evaluate(session, locks, now) {
+  const reasons = [];   // why NOT dead (any entry => UNKNOWN)
+  const evidence = {};
+  const hbMs = Date.parse(session.heartbeatAt);
+  evidence.heartbeatAt = session.heartbeatAt || null;
+  evidence.heartbeatAgeDays = Number.isNaN(hbMs) ? null : +((now - hbMs) / 86400000).toFixed(1);
+  evidence.pid = session.pid || null;
+  evidence.locks = locks.map((k) => ({ lockId: k.lockId, repo: k.repo, mode: k.mode, paths: k.paths }));
+
+  if (L.TERMINAL_SESSION_STATUS.has(session.status)) return { verdict: 'TERMINAL', reasons: [], evidence };
+  if (Number.isNaN(hbMs)) reasons.push('E2 heartbeat missing or unparseable');
+  else if (now - hbMs < MIN_DAYS * 86400000) reasons.push('E2 heartbeat younger than ' + MIN_DAYS + ' days');
+
+  evidence.pidAlive = session.pid ? L.processAlive(session.pid) : false;
+  if (evidence.pidAlive) reasons.push('E3 recorded pid ' + session.pid + ' is alive');
+
+  for (const k of locks) {
+    if (k.mode === 'DEPLOY' || k.mode === 'MIGRATION') reasons.push('E4 holds a ' + k.mode + ' lock (' + k.lockId + ')');
+    if (k.stableTree) reasons.push('E4 holds a stable-tree lock (' + k.lockId + ')');
+  }
+
+  let dirtyUnder = 0;
+  // A repository path is evidence only if it is an absolute path string;
+  // anything else (missing, relative, junk, wrong type) proves nothing.
+  const validRepoPath = (p) => typeof p === 'string' && p.trim() === p && p.length > 1 && path.isAbsolute(p);
+  for (const k of locks) if (!validRepoPath(k.repoPath)) reasons.push('E5 lock ' + k.lockId + ' has no usable absolute repository path');
+  const repoPaths = [...new Set(locks.map((k) => k.repoPath).filter(validRepoPath))];
+  evidence.reposGone = [];
+  for (const rp of repoPaths) {
+    const f = repoFacts(rp);
+    if (f.kind === 'unversioned') { reasons.push('E5 ' + rp + ' is not under version control'); continue; }
+    if (f.kind === 'parent-missing') { reasons.push('E5 ' + rp + ' is missing and its parent is not a directory (unmounted or mistyped?)'); continue; }
+    if (f.kind === 'dangling') { reasons.push('E5 ' + rp + ' is a dangling link'); continue; }
+    if (f.kind === 'gone') { evidence.reposGone.push(rp); continue; }
+    if (!f.statusOk) { reasons.push('E5 git status failed in ' + rp); continue; }
+    const heads = locks.filter((k) => k.repoPath === rp).flatMap((k) => (k.paths || ['**']).map(headOf));
+    let rel;
+    try { rel = path.relative(fs.realpathSync(f.top), fs.realpathSync(rp)); } catch { rel = null; }
+    if (rel === null || rel.startsWith('..') || path.isAbsolute(rel)) {
+      reasons.push('E6 cannot relate ' + rp + ' to its git toplevel ' + f.top);
+      continue;
+    }
+    for (const file of f.dirty) {
+      // status paths are relative to the toplevel; lock paths to the repo path
+      const p = rel ? (file.startsWith(rel + '/') ? file.slice(rel.length + 1) : null) : file;
+      if (p === null || !heads.some((h) => p.startsWith(h) || h.startsWith(p))) continue;
+      dirtyUnder++;
+      let mtime = null;
+      try { mtime = fs.lstatSync(path.join(f.top, file)).mtimeMs; } catch {
+        // Deleted (or renamed away): the deletion changed the nearest existing
+        // ancestor directory, so its mtime is the best available evidence.
+        let d = path.dirname(path.join(f.top, file));
+        while (mtime === null && d.length >= f.top.length) {
+          try { mtime = fs.statSync(d).mtimeMs; } catch { d = path.dirname(d); }
+        }
+      }
+      if (mtime === null) { reasons.push('E6 cannot date the change to ' + path.join(rp, p)); break; }
+      if (!Number.isNaN(hbMs) && mtime > hbMs) {
+        reasons.push('E6 ' + path.join(rp, p) + ' changed after the heartbeat');
+        break;
+      }
+    }
+    if (!Number.isNaN(hbMs)) {
+      const needles = [session.sessionId, session.workOrder].filter(Boolean);
+      // Every ref, not just HEAD: work may have continued on another branch.
+      // (--since uses the committer date; a backdated commit evades it.)
+      const log = gitOut(rp, ['log', '--all', '--since=' + new Date(hbMs).toISOString(), '--format=%H%x00%s%x00%b%x1e']);
+      if (log === null) reasons.push('E7 git log failed in ' + rp);
+      else for (const rec of log.split('\x1e')) {
+        if (needles.some((n) => rec.includes(n))) { reasons.push('E7 commit after the heartbeat names ' + needles.join('/') + ' in ' + rp); break; }
+      }
+    }
+  }
+  evidence.uncommittedFilesUnderLocks = dirtyUnder;
+  return { verdict: reasons.length ? 'UNKNOWN' : 'DEAD_EVIDENCED', reasons, evidence };
+}
+
+function classifyAll() {
+  const st = L.loadState();
+  const now = Date.now();
+  const out = [];
+  for (const s of st.sessions) {
+    if (s._parseError) { out.push({ sessionId: s._name, verdict: 'UNKNOWN', reasons: ['record unparseable'], evidence: {} }); continue; }
+    if (ONLY && s.sessionId !== ONLY) continue;
+    if (L.TERMINAL_SESSION_STATUS.has(s.status)) continue;
+    const locks = st.locks.filter((k) => k.sessionId === s.sessionId && !k._parseError);
+    out.push({ sessionId: s.sessionId, status: s.status, workOrder: s.workOrder || null, ...evaluate(s, locks, now) });
+  }
+  return out;
+}
+
+function checkReaper() {
+  const st = L.loadState();
+  const me = st.sessionById.get(BY);
+  if (!me) fail(2, '--by ' + BY + ' is not a registered session; claim first');
+  if (L.TERMINAL_SESSION_STATUS.has(me.status)) fail(2, '--by ' + BY + ' is ' + me.status);
+}
+
+function applyOne(sessionId) {
+  const mutex = L.acquireMutex('reap-' + sessionId);
+  if (!mutex.held) return { sessionId, result: 'MUTEX_BUSY' };
+  try {
+    // Re-read and re-verify under the mutex: state may have moved since the scan.
+    _repoCache.clear();
+    const st = L.loadState();
+    const s = st.sessionById.get(sessionId);
+    if (!s) return { sessionId, result: 'GONE' };
+    const locks = st.locks.filter((k) => k.sessionId === sessionId && !k._parseError);
+    const v = evaluate(s, locks, Date.now());
+    if (v.verdict !== 'DEAD_EVIDENCED') return { sessionId, result: 'SKIPPED', reasons: v.reasons };
+    const file = path.join(L.AI_DIR, 'sessions', sessionId + '.json');
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const at = new Date().toISOString();
+    const logDir = path.join(L.AI_DIR, 'runtime');
+    fs.mkdirSync(logDir, { recursive: true });
+    const logFile = path.join(logDir, 'reap-log.jsonl');
+    // Intent first: a crash after this line leaves a trace of what was about to happen.
+    fs.appendFileSync(logFile, JSON.stringify({ at, phase: 'intent', sessionId, by: BY, workOrder: WO,
+      previousStatus: raw.status, locks: locks.map((k) => k.lockId), evidence: v.evidence }) + '\n');
+    raw.abandonment = {
+      at, by: BY, workOrder: WO, previousStatus: raw.status,
+      authority: 'Owner protocol amendment 2026-12-03 (WO-0711 E1 / WO-0713): evidenced reaping via .ai/bin/reap',
+      evidence: v.evidence,
+    };
+    raw.status = 'ABANDONED';
+    raw.waitingOn = null;
+    L.atomicWriteJson(file, raw);
+    const removed = [];
+    const failedLocks = [];
+    for (const k of locks) {
+      try { fs.unlinkSync(k._file); removed.push(k.lockId); } catch (e) {
+        if (e.code !== 'ENOENT') failedLocks.push({ lockId: k.lockId, error: e.code || String(e) });
+      }
+    }
+    fs.appendFileSync(logFile, JSON.stringify({ at: new Date().toISOString(), phase: 'done', sessionId,
+      removedLocks: removed, failedLocks }) + '\n');
+    return { sessionId, result: 'ABANDONED', removedLocks: removed, failedLocks };
+  } finally {
+    L.releaseMutex(mutex);
+  }
+}
+
+try {
+  const rows = classifyAll();
+  const dead = rows.filter((r) => r.verdict === 'DEAD_EVIDENCED');
+  let applied = null;
+  if (APPLY) { checkReaper(); applied = dead.map((r) => applyOne(r.sessionId)); }
+  if (JSON_OUT) {
+    process.stdout.write(JSON.stringify({ minDays: MIN_DAYS, mode: APPLY ? 'apply' : 'dry-run', sessions: rows, applied }, null, 2) + '\n');
+  } else {
+    const unknown = rows.filter((r) => r.verdict === 'UNKNOWN');
+    console.log('REAP ' + (APPLY ? 'APPLY' : 'DRY RUN') + '  min-days=' + MIN_DAYS + '  non-terminal=' + rows.length +
+      '  DEAD_EVIDENCED=' + dead.length + '  UNKNOWN=' + unknown.length);
+    for (const r of dead) {
+      console.log('  DEAD     ' + r.sessionId + '  ' + (r.status || '') + '  ' + (r.workOrder || '') + '  hb ' + r.evidence.heartbeatAgeDays + 'd  locks ' +
+        r.evidence.locks.length + '  uncommitted-under-locks ' + r.evidence.uncommittedFilesUnderLocks);
+    }
+    for (const r of unknown) console.log('  UNKNOWN  ' + r.sessionId + '  ' + (r.status || '') + '  ' + r.reasons.join('; '));
+    if (applied) {
+      const n = (x) => applied.filter((a) => a.result === x).length;
+      console.log('APPLIED  abandoned=' + n('ABANDONED') + '  skipped-on-recheck=' + n('SKIPPED') + '  mutex-busy=' + n('MUTEX_BUSY') +
+        '  locks-removed=' + applied.reduce((t, a) => t + (a.removedLocks ? a.removedLocks.length : 0), 0) +
+        '  lock-removal-failures=' + applied.reduce((t, a) => t + (a.failedLocks ? a.failedLocks.length : 0), 0));
+    }
+  }
+  // exitCode, not exit(): exit() can cut off a large --json write to a pipe.
+  process.exitCode = applied && applied.some((a) => a.result === 'MUTEX_BUSY') ? 12 : 0;
+} catch (err) {
+  fail(3, (err && err.stack) || String(err));
+}

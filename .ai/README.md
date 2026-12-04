@@ -215,8 +215,25 @@ monotonically increasing, never reused.
 **Session statuses:** `INSPECTING` `ACTIVE` `TESTING` `WAITING` `BLOCKED`
 `READY_FOR_HANDOFF` `COMPLETE` `ABANDONED`.
 
-`ABANDONED` may be written by the session itself or by the human owner after
-investigation. **An agent must never mark another session ABANDONED.**
+`ABANDONED` may be written by the session itself, by the human owner after
+investigation, or by `.ai/bin/reap --apply` (Owner protocol amendment,
+2026-12-03, WO-0713). **An agent must never mark another session ABANDONED by
+hand or by any other means.** `reap` abandons a session only when every one
+of its evidence tests passes:
+
+- the recorded pid is dead;
+- the heartbeat is at least 14 days old (the threshold can be raised, never lowered);
+- the session holds no DEPLOY, MIGRATION or stable-tree lock;
+- every locked path is under version control or gone;
+- no working-tree change under its locks is newer than its heartbeat;
+- no commit on that HEAD since then names its session or work order.
+
+Each test is re-run under the coordination mutex before the record changes.
+The evidence goes into the session's `abandonment` field and into
+`runtime/reap-log.jsonl`. Only ownership records change; repository files,
+including uncommitted work, are never touched and stay protected by "never
+overwrite work you did not create". Anything short of full evidence stays
+`UNKNOWN`. `.ai/bin/reaptest` (run by `selftest`) holds the adversarial cases.
 
 `COMPLETE` and `ABANDONED` are final. `claim` refuses to act under a session in
 either status (`SESSION_TERMINAL`, exit `14`) instead of quietly setting it back
@@ -589,7 +606,7 @@ Before treating a session as finished, cross-check:
 
 Only an explicit `COMPLETE` or `ABANDONED` status on the owning session releases
 its locks automatically — that is the session's own positive statement about
-itself. Everything else blocks until a human decides. If the evidence stays
+itself (or, for `ABANDONED`, `reap`'s recorded evidence; see Records). Everything else blocks until a human decides. If the evidence stays
 ambiguous, report `UNKNOWN`/stalled and work elsewhere. **Unknown work is
 preserved by default.**
 
