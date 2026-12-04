@@ -672,7 +672,7 @@ DEPLOYING | DEPLOYED | PRODUCTION_VERIFIED -> ROLLED_BACK
 
 No open findings. For standard and critical work, the certifying session and every reviewer differ from every session that moved the work to EXECUTING. Every reviewer must have written to this work order itself. The certifier and every reviewer must be named in an `assigned` event (role QA or REVIEWER), written before the certificate by the planner (the session that recorded the current plan), who must be neither the assignee nor an author. In practice the CTO session plans and assigns, an engineer session moves the work to EXECUTING, and a QA session certifies. Critical work also needs a QA PASS review |
 | AWAITING_PRODUCTION_APPROVAL | staging evidence for the certified sha (required for critical work), or `--reason` why there is no staging |
-| DEPLOYING | an `owner-decision` (APPROVE_PRODUCTION, the Owner's quoted words) for exactly the certified sha, project and environment. The transition must state `--project` and `--environment`. It must not be expired, must not predate the certificate, and is **single use** |
+| DEPLOYING | an `owner-decision` carrying the Owner's signed approval token (WO-0737; APPROVE_PRODUCTION, the Owner's quoted words) for exactly the certified sha, project and environment. The transition must state `--project` and `--environment`. It must not be expired, must not predate the certificate, and is **single use** |
 | DEPLOYED / PRODUCTION_VERIFIED | `deployed` and `verified` events for the approved sha, project and environment, recorded after the transition they support; the verification outcome must be PASS |
 
 Every write names `--session`, a registered, non-terminal session, and must
@@ -707,6 +707,28 @@ all earlier events stay, authors are kept, and certification rules are unchanged
 and certificates valid, a changed hash invalidates them as before. Certificate rules did not change, so `POLICY_VERSION` stays
 `engine-lifecycle@2`.
 
+**Owner approvals are signed (WO-0737).** An `owner-decision` authorizes DEPLOYING or a recovery re-plan only if it
+carries an approval token from `.ai/bin/owner-approve`. The Owner runs that command in their own terminal, and it needs
+the Owner's passphrase. The token is ed25519-signed, verifies under the key pinned in `.ai/bin/owner-approve.pub`, and
+is bound to:
+
+- the work order;
+- the kind (`APPROVE_PRODUCTION` or `AUTHORIZE_CERTIFICATION_RECOVERY`);
+- the sha, project and environment (production only);
+- an expiry of at most 7 days;
+- a single-use nonce.
+
+A session records it with `workorder event WO --type owner-decision --approval-token <token|file> --session <id>`. The
+decision fields are taken from the token. An `owner-decision` written without a token is still recorded, but it is
+refused as authorization, and the refusal message names the Owner's commands.
+
+- First time only, in the Owner's terminal: `.ai/bin/owner-approve setup`.
+- Each approval: `.ai/bin/owner-approve production --work-order WO --sha <sha>` or `… recovery --work-order WO`.
+- Transitions recorded before `OWNER_AUTH_EPOCH` are reported as historical on replay.
+
+The forged deploy gate verifies the same token against `forged/scripts/deploy/owner-approval.pub`. Design and limits:
+`forged/docs/engineering-engine/owner-approval-authenticity.md`.
+
 **Protected paths (WO-0721).** The gate is opt-in per work order: without `--repo` on the plan, it does not apply. Plan with `--repo <path>` and the lifecycle records
 the repository HEAD as `base` when work first moves to EXECUTING. At CERTIFIED it
 lists the files changed in `base..head` (renames list both paths; globs match case-insensitively). If the base cannot be read, EXECUTING is refused. Moving to EXECUTING before the first commit of the work is what makes the base true. If any of them is protected, the
@@ -734,8 +756,9 @@ edits the log *and* its anchor together, or that steals another session's
 token, is not stopped. The chain and anchor make tampering detectable and
 deliberate, not impossible. An `owner-decision`, a `deployed` and a `verified`
 event are written by the session that heard the Owner or ran the deploy, so
-those records are only as honest as that session. The deploy scripts
-do not yet read it (WO-0711 E10). Evidence proves what a command printed and
+those records are only as honest as that session. Since WO-0737 an
+`owner-decision` authorizes only with the Owner's signature, but a session that
+can edit the verifier or the pinned key is not stopped by it. Evidence proves what a command printed and
 returned, not that the command was the right one; choosing the checks is a
 review question.
 

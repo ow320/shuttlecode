@@ -31,6 +31,11 @@ const ANCHOR_EPOCH = Date.parse('2026-12-04T00:28:22Z');
 // WO-0732 (L-001): from this instant the planner of a standard/critical work order cannot move it to
 // EXECUTING. A planner=author EXECUTING recorded earlier (WO-0727, WO-0728) stays in the log and is reported, not failed.
 const PLANNER_RULE_EPOCH = Date.parse('2026-12-04T15:40:00Z');
+// WO-0737: from this instant an owner-decision authorizes a protected action (DEPLOYING, recovery re-plan) only if
+// it carries a valid Owner approval token (.ai/bin/owner-approve). Uses recorded earlier stay in the log and are
+// reported as historical on replay, not failed.
+const OWNER_AUTH_EPOCH = Date.parse('2026-12-04T19:30:00Z');
+const OA = require('./owner-approve-lib.cjs');
 const ASSIGN_ROLES = ['QA', 'REVIEWER', 'ENGINEER'];
 const EVENT_TYPES = ['imported', 'created', 'planned', 'assigned', 'transition', 'evidence', 'certificate', 'finding',
   'disposition', 'checkpoint', 'usage', 'owner-decision', 'deployed', 'verified', 'note'];
@@ -391,8 +396,31 @@ function checkApproval(st, events, bySeq, req, data) {
   if (a.expiresAt && Date.parse(a.expiresAt) < Date.now()) return 'approval expired at ' + a.expiresAt;
   if (appr.seq < st.certificate) return 'approval predates the current certificate';
   if (events.some((e) => e.type === 'transition' && e.data.approvalSeq === appr.seq)) return 'approval ' + appr.seq + ' was already used';
+  // WO-0737: the approval must be the Owner's, not a session's assertion of it.
+  const auth = ownerAuthCheck(appr, { kind: 'APPROVE_PRODUCTION', workOrder: appr.wo, sha: cert.data.head, project: req.project, environment: req.environment }, req);
+  if (auth.error) return auth.error;
+  if (auth.warning) data.warning = auth.warning;
+  const nonce = OA.nonceOf(appr);
+  if (nonce && events.some((e) => e.type === 'transition' && e.data.approvalSeq && OA.nonceOf(bySeq.get(e.data.approvalSeq)) === nonce)) return 'the signed approval in event ' + appr.seq + ' (nonce ' + nonce.slice(0, 8) + ') was already used by an earlier deployment';
   data.approvalSeq = appr.seq;
   return null;
+}
+
+/**
+ * WO-0737: does this owner-decision event authorize the action? req.at (replay of a recorded transition) before
+ * OWNER_AUTH_EPOCH: historical, reported as a warning. req.trustedKeyText / req.now: injected by tests only through
+ * the module API; the CLI always uses the key pinned next to this file and the real clock.
+ * @returns {{ error?: string, warning?: string }}
+ */
+function ownerAuthCheck(event, expect, req = {}) {
+  if (req.at !== undefined && Date.parse(req.at) < OWNER_AUTH_EPOCH) {
+    return event.data && event.data.approvalToken ? {} : { warning: 'WO-0737: owner-decision ' + event.seq + ' has no Owner signature (historical, recorded before the safeguard)' };
+  }
+  const opts = {};
+  if (req.trustedKeyText !== undefined) opts.trustedKeyText = req.trustedKeyText;
+  if (req.now !== undefined) opts.now = req.now;
+  const why = OA.ownerAuthorization(event, expect, opts);
+  return why ? { error: why } : {};
 }
 
 const DEFAULT_PROTECTED = ['.ai-protected.json', '**/.ai-protected.json', '**/vitest.config.*', '**/vitest.workspace.*',
@@ -421,5 +449,5 @@ function lastSeq(bySeq, pred) {
   return n;
 }
 
-module.exports = { PLANNER_RULE_EPOCH, checkAssignment, DEFAULT_PROTECTED, protectedTouched, globRe, ANCHOR_EPOCH, anchorOf, checkAnchor, noTests, POLICY_VERSION, RISKS, STATES, TERMINAL, EVENT_TYPES, LEGACY, FROM_LEGACY, ChainError,
+module.exports = { OWNER_AUTH_EPOCH, ownerAuthCheck, PLANNER_RULE_EPOCH,checkAssignment, DEFAULT_PROTECTED, protectedTouched, globRe, ANCHOR_EPOCH, anchorOf, checkAnchor, noTests, POLICY_VERSION, RISKS, STATES, TERMINAL, EVENT_TYPES, LEGACY, FROM_LEGACY, ChainError,
   sha256, eventsFile, readEvents, appendEvent, replay, allowedNext, checkTransition, runEvidence, countSkips, gitHead };

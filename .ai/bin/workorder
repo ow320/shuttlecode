@@ -16,6 +16,10 @@
 //   workorder evidence WO-0008 --kind staging --sha <40-hex> --ref <tag> --session s-...
 //   workorder event WO-0008 --type finding|disposition|assigned|checkpoint|usage|certificate|owner-decision|deployed|verified|note
 //                           --data-json <file|-> --session s-... [--key <idempotency key>]
+//   workorder event WO-0008 --type owner-decision --approval-token <token|file> --session s-...
+//                           WO-0737: an Owner approval signed by `.ai/bin/owner-approve`; decision, sha, project,
+//                           environment, scope, quote and expiry are taken from the signed token. An owner-decision
+//                           without a token is still recorded, but authorizes nothing (DEPLOYING, recovery re-plan).
 //   workorder transition WO-0008 --to <STATE> --session s-... [--head <sha>] [--certificate N] [--approval N]
 //                           [--staging-evidence N] [--deployed-event N] [--verified-event N] [--reason R] [--key K]
 //   workorder state WO-0008         replayed state, allowed next states, what each needs
@@ -49,6 +53,7 @@ const fs = require('fs');
 const path = require('path');
 const L = require('./_lib.cjs');
 const LC = require('./_lifecycle.cjs');
+const OA = require('./owner-approve-lib.cjs');
 
 const STATUSES = ['PROPOSED', 'ACTIVE', 'BLOCKED', 'READY_FOR_HANDOFF', 'COMPLETE', 'CANCELLED', 'UNKNOWN'];
 const TERMINAL = new Set(['COMPLETE', 'CANCELLED']);
@@ -218,6 +223,22 @@ function lifecycleWrite(kind) {
     if (!allowed.includes(type)) die(2, 'INVALID', '--type must be one of ' + allowed.join(', '));
     const data = opt('data-json') ? readJsonArg(opt('data-json')) : {};
     if (!data || typeof data !== 'object' || Array.isArray(data)) die(2, 'INVALID', '--data-json must be an object');
+    if (opt('approval-token') !== null) {
+      // WO-0737: the signed approval is the source of truth; the readable fields are filled from it.
+      if (type !== 'owner-decision') die(2, 'INVALID', '--approval-token is only for --type owner-decision');
+      const src = opt('approval-token');
+      let token = src;
+      try { if (src && fs.existsSync(src)) token = fs.readFileSync(src, 'utf8').trim(); } catch { /* treat as the token itself */ }
+      const v = OA.verifyToken(token, { trustedKeyText: OA.trustedKeyText(), expect: { workOrder: arg } });
+      if (!v.ok) die(2, 'INVALID', 'the Owner approval token is not valid for ' + arg + ': ' + v.problems.join('; '));
+      const p = v.payload;
+      const fromToken = { decision: p.kind, ...(p.kind === 'AUTHORIZE_CERTIFICATION_RECOVERY' ? { scope: p.workOrder } : {}),
+        ...(p.sha ? { sha: p.sha } : {}), ...(p.project ? { project: p.project } : {}), ...(p.environment ? { environment: p.environment } : {}),
+        ...(p.quote ? { quote: p.quote } : {}), expiresAt: p.expiresAt, approvalToken: token, approvalKeyId: OA.keyIdOf(OA.trustedKeyText()) };
+      for (const [k, val] of Object.entries(fromToken)) if (k !== 'approvalKeyId' && data[k] !== undefined && data[k] !== val) die(2, 'INVALID', '--data-json says ' + k + ' ' + JSON.stringify(data[k]) + ' but the signed approval says ' + JSON.stringify(val));
+      Object.assign(data, fromToken);
+      if (!data.quote) data.quote = p.quote || '(signed Owner approval ' + p.nonce.slice(0, 8) + ')';
+    }
     if (type === 'finding' && !(data.criterion && data.location)) die(2, 'INVALID', 'a finding cites a criterion (AC number or Owner words) and a location (path:line)');
     if (type === 'owner-decision' && !(data.decision && data.quote)) die(2, 'INVALID', "an owner-decision records the decision and the Owner's own words (quote)");
     if (type === 'certificate') {
@@ -229,7 +250,7 @@ function lifecycleWrite(kind) {
       data.policyVersion = data.policyVersion || LC.POLICY_VERSION;
     }
     if (type === 'assigned' && !(['QA', 'REVIEWER', 'ENGINEER'].includes(data.role) && /^s-\d{8}-\d{4}-[A-Za-z0-9-]+$/.test(data.session || ''))) die(2, 'INVALID', 'an assigned event names a role (QA/REVIEWER/ENGINEER) and a session id');
-    if (['deployed', 'verified', 'owner-decision'].includes(type) && data.decision !== 'REJECT' && !(data.sha && data.project && data.environment)) die(2, 'INVALID', 'a ' + type + ' event names the sha, project and environment');
+    if (['deployed', 'verified', 'owner-decision'].includes(type) && data.decision !== 'REJECT' && !(data.approvalToken && data.decision === 'AUTHORIZE_CERTIFICATION_RECOVERY') && !(data.sha && data.project && data.environment)) die(2, 'INVALID', 'a ' + type + ' event names the sha, project and environment');
     pre = { type, data };
   } else if (kind === 'evidence') {
     const evKind = opt('kind', 'check');
@@ -312,6 +333,11 @@ function lifecycleCriticalInner(kind, session, pre, ran, ctx) {
       if (a.data.scope !== arg) return bad('event ' + a.seq + ' is scoped to ' + (a.data.scope || '(no scope)') + ', not ' + arg);
       if (st.authors.has(session)) return bad(session + ' authored this work and cannot re-plan it');
       if (events.some((x) => x.type === 'planned' && x.data.approval === a.seq)) return bad('approval ' + a.seq + ' was already used by an earlier plan');
+      // WO-0737: only a signed Owner approval authorizes the recovery; a session-written decision is a record.
+      const auth = LC.ownerAuthCheck(a, { kind: 'AUTHORIZE_CERTIFICATION_RECOVERY', workOrder: arg });
+      if (auth.error) return bad(auth.error);
+      const nonce = OA.nonceOf(a);
+      if (nonce && events.some((x) => x.type === 'planned' && x.data.approval && OA.nonceOf(events.find((y) => y.seq === x.data.approval)) === nonce)) return bad('the signed approval in event ' + a.seq + ' was already used by an earlier plan');
     } else if (!['REQUESTED', 'PLANNED', 'FAILED'].includes(st.state)) return { ok: false, code: 2, result: 'INVALID', message: 'acceptance criteria can only be (re)planned in REQUESTED, PLANNED or FAILED, not ' + st.state + ' (after start only with --recovery-approval <owner-decision AUTHORIZE_CERTIFICATION_RECOVERY event>)' };
     if (st.risk && LC.RISKS.indexOf(pre.risk) < LC.RISKS.indexOf(st.risk)) return { ok: false, code: 2, result: 'INVALID', message: 'risk can only rise: ' + st.risk + ' -> ' + pre.risk + ' refused' };
     res = LC.appendEvent(L.AI_DIR, arg, events, 'planned', session, pre, key);

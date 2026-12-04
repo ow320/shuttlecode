@@ -11,8 +11,29 @@ const os = require('os');
 const path = require('path');
 const { execFileSync, spawnSync, spawn } = require('child_process');
 
-const WO_BIN = path.join(__dirname, 'workorder');
 const L = require('./_lib.cjs');
+const crypto = require('crypto');
+const OA = require('./owner-approve-lib.cjs');
+// WO-0737: the suite runs a COPY of the lifecycle tools whose pinned Owner key is a throwaway test key generated here
+// (never the Owner's key or keychain); a second copy has no pinned key at all.
+const TEST_KEY = crypto.generateKeyPairSync('ed25519');
+const AGENT_KEY = crypto.generateKeyPairSync('ed25519'); // a key an agent could make for itself: never trusted
+const TEST_PUB = TEST_KEY.publicKey.export({ type: 'spki', format: 'pem' });
+const BIN_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-wotest-bin-'));
+function binCopy(name, pub) {
+  const d = path.join(BIN_ROOT, name);
+  fs.mkdirSync(d);
+  for (const f of ['workorder', '_lib.cjs', '_lifecycle.cjs', 'owner-approve-lib.cjs', 'package.json']) fs.copyFileSync(path.join(__dirname, f), path.join(d, f));
+  if (pub) fs.writeFileSync(path.join(d, 'owner-approve.pub'), pub);
+  return path.join(d, 'workorder');
+}
+const WO_BIN = binCopy('pinned', TEST_PUB);
+const WO_BIN_NOKEY = binCopy('nokey', null);
+process.on('exit', () => fs.rmSync(BIN_ROOT, { recursive: true, force: true }));
+/** A token as `owner-approve` would sign it (test key unless another is given). */
+const token = (fields, key = TEST_KEY.privateKey) => OA.signToken(OA.buildPayload({ hours: 24, ...fields }), key);
+const prodToken = (id, sha, extra = {}) => token({ kind: 'APPROVE_PRODUCTION', workOrder: id, sha, project: 'p', environment: 'production', quote: 'ship it', ...extra });
+const signedDecision = (w, id, tok, sid = C) => wo(w, ['event', id, '--type', 'owner-decision', '--approval-token', tok, '--session', sid]);
 const tokenOf = (sid) => 'tok-' + sid;
 const A = 's-20261204-0001-auth';   // author / engineer
 const B = 's-20261204-0002-veri';   // independent verifier / QA
@@ -43,7 +64,7 @@ function wo(w, args, input) {
   const full = dd === -1 ? [...args, '--json'] : [...args.slice(0, dd), '--json', ...args.slice(dd)];
   const si = args.indexOf('--session');
   const as = w.actAs !== undefined ? w.actAs : (si === -1 ? null : args[si + 1]);
-  const r = spawnSync(process.execPath, [WO_BIN, ...full], { encoding: 'utf8', input,
+  const r = spawnSync(process.execPath, [w.bin || WO_BIN, ...full], { encoding: 'utf8', input,
     env: { ...process.env, AI_DIR: w.ai, AI_WORKSPACE_ROOT: w.ws, AI_SESSION_TOKEN: as ? tokenOf(as) : '' } });
   let json = null; try { json = JSON.parse(r.stdout); } catch { /* */ }
   return { status: r.status, json, stdout: r.stdout, stderr: r.stderr };
@@ -200,7 +221,7 @@ c('production path: approval bound to sha/project/env, single use, then deployed
   const r1 = tr(w, id, 'DEPLOYING', C, ['--approval', String(bad), '--project', 'p', '--environment', 'production']);
   const expired = ev(w, id, 'owner-decision', { decision: 'APPROVE_PRODUCTION', sha: h, project: 'p', environment: 'production', quote: 'ship it', expiresAt: '2020-01-01T00:00:00Z' }, C).json.event.seq;
   const r2 = tr(w, id, 'DEPLOYING', C, ['--approval', String(expired), '--project', 'p', '--environment', 'production']);
-  const good = ev(w, id, 'owner-decision', { decision: 'APPROVE_PRODUCTION', sha: h, project: 'p', environment: 'production', quote: 'ship it' }, C).json.event.seq;
+  const good = signedDecision(w, id, prodToken(id, h)).json.event.seq;
   const PE = ['--project', 'p', '--environment', 'production'];
   const r3 = tr(w, id, 'DEPLOYING', C, ['--approval', String(good), '--project', 'p', '--environment', 'staging']);
   const r3b = tr(w, id, 'DEPLOYING', C, ['--approval', String(good)]);
@@ -226,8 +247,9 @@ c('a used approval cannot be reused after rework', (w) => {
   tr(w, id, 'CERTIFIED', B, ['--certificate', String(certify(w, id, B, [passCheck(w, id)]))]);
   tr(w, id, 'AWAITING_PRODUCTION_APPROVAL', C, ['--reason', 'no staging env']);
   const h = w.head();
-  const a = ev(w, id, 'owner-decision', { decision: 'APPROVE_PRODUCTION', sha: h, project: 'p', environment: 'production', quote: 'go' }, C).json.event.seq;
-  tr(w, id, 'DEPLOYING', C, ['--approval', String(a), '--project', 'p', '--environment', 'production']);
+  const a = signedDecision(w, id, prodToken(id, h)).json.event.seq;
+  const first = tr(w, id, 'DEPLOYING', C, ['--approval', String(a), '--project', 'p', '--environment', 'production']);
+  if (first.status !== 0) throw new Error('setup: ' + first.stdout);
   tr(w, id, 'ROLLED_BACK', C, ['--reason', 'health failed']); tr(w, id, 'EXECUTING', A);
   tr(w, id, 'VERIFYING', A, ['--head', h]);
   tr(w, id, 'CERTIFIED', B, ['--certificate', String(certify(w, id, B, [passCheck(w, id)]))]);
@@ -521,8 +543,10 @@ const planned = (w, risk = 'standard') => {
 };
 const replan = (w, id, approval, sid = C, acFile = 'ac.md') => wo(w, ['plan', id, '--ac-file', path.join(w.ws, acFile), '--risk', 'standard', '--session', sid,
   ...(approval === undefined ? [] : ['--recovery-approval', String(approval)])]);
-const ownerDecision = (w, id, extra = {}) => ev(w, id, 'owner-decision', { decision: 'AUTHORIZE_CERTIFICATION_RECOVERY', scope: id, quote: 'authorized',
-  sha: 'a'.repeat(40), project: 'engine', environment: 'none', ...extra }, C).json.event.seq;
+// WO-0737: the valid recovery approval is signed; the R2 refusals stay unsigned session records.
+const ownerDecision = (w, id, extra = {}) => (Object.keys(extra).length
+  ? ev(w, id, 'owner-decision', { decision: 'AUTHORIZE_CERTIFICATION_RECOVERY', scope: id, quote: 'authorized', sha: 'a'.repeat(40), project: 'engine', environment: 'none', ...extra }, C)
+  : signedDecision(w, id, token({ kind: 'AUTHORIZE_CERTIFICATION_RECOVERY', workOrder: id, quote: 'authorized' }))).json.event.seq;
 c('L001 the planner cannot start executing standard work (refused, cites L-001)', (w) => {
   const id = planned(w);
   const r = tr(w, id, 'EXECUTING', C);
@@ -606,6 +630,119 @@ c('S4 routine work: the same assignment violations are accepted with a warning',
   const id = toVerifying(w, 'routine');
   const r = assign(w, id, C);
   return r.status === 0 && /routine/.test(r.json.event.data.warning);
+});
+
+// ---- WO-0737: an Owner approval must be the Owner's (signed), not a session's assertion ----
+function awaiting(w) {
+  const id = toVerifying(w);
+  tr(w, id, 'CERTIFIED', B, ['--certificate', String(certify(w, id, B, [passCheck(w, id)]))]);
+  const r = tr(w, id, 'AWAITING_PRODUCTION_APPROVAL', C, ['--reason', 'no staging env']);
+  if (r.status !== 0) throw new Error('setup: ' + r.stdout);
+  return { id, h: w.head() };
+}
+const PEP = ['--project', 'p', '--environment', 'production'];
+const deploying = (w, id, seq) => tr(w, id, 'DEPLOYING', C, ['--approval', String(seq), ...PEP]);
+c('OA1 a session-written APPROVE_PRODUCTION decision is recorded but refused as authorization, naming the Owner command', (w) => {
+  const { id, h } = awaiting(w);
+  const rec = ev(w, id, 'owner-decision', { decision: 'APPROVE_PRODUCTION', sha: h, project: 'p', environment: 'production', quote: 'Owner said ship it' }, C);
+  const r = deploying(w, id, rec.json.event.seq);
+  return rec.status === 0 && refused(r, /carries no Owner approval signature/) && /owner-approve production --work-order/.test(r.stdout) && /owner-approve setup/.test(r.stdout) && state(w, id).state === 'AWAITING_PRODUCTION_APPROVAL';
+});
+c('OA2 a valid signed approval (test key) authorizes DEPLOYING; decision fields come from the signature', (w) => {
+  const { id, h } = awaiting(w);
+  const rec = signedDecision(w, id, prodToken(id, h, { quote: 'Release it' }));
+  const d = rec.json.event.data;
+  return rec.status === 0 && d.decision === 'APPROVE_PRODUCTION' && d.sha === h && d.project === 'p' && d.quote === 'Release it' && deploying(w, id, rec.json.event.seq).status === 0 && state(w, id).state === 'DEPLOYING';
+});
+c('OA3 a token signed by any other key is refused when recorded and when smuggled in through --data-json', (w) => {
+  const { id, h } = awaiting(w);
+  const forged = prodToken(id, h);
+  const agentTok = token({ kind: 'APPROVE_PRODUCTION', workOrder: id, sha: h, project: 'p', environment: 'production' }, AGENT_KEY.privateKey);
+  const r1 = signedDecision(w, id, agentTok);
+  const smuggled = ev(w, id, 'owner-decision', { decision: 'APPROVE_PRODUCTION', sha: h, project: 'p', environment: 'production', quote: 'x', approvalToken: agentTok }, C);
+  const altered = forged.split('.'); const p = JSON.parse(Buffer.from(altered[1], 'base64url')); p.sha = 'b'.repeat(40);
+  const tampered = [altered[0], Buffer.from(JSON.stringify(p)).toString('base64url'), altered[2]].join('.');
+  const smuggled2 = ev(w, id, 'owner-decision', { decision: 'APPROVE_PRODUCTION', sha: h, project: 'p', environment: 'production', quote: 'x', approvalToken: tampered }, C);
+  return r1.status === 2 && /does not verify under the pinned Owner key/.test(r1.stdout) &&
+    refused(deploying(w, id, smuggled.json.event.seq), /does not verify/) && refused(deploying(w, id, smuggled2.json.event.seq), /does not verify/);
+});
+c('OA4 replay refused: another sha, another work order, another action kind, another project', (w) => {
+  const { id, h } = awaiting(w);
+  const other = newWo(w);
+  const inj = (tok) => ev(w, id, 'owner-decision', { decision: 'APPROVE_PRODUCTION', sha: h, project: 'p', environment: 'production', quote: 'x', approvalToken: tok }, C).json.event.seq;
+  const otherSha = signedDecision(w, id, prodToken(id, 'c'.repeat(40)));
+  const otherWoRec = signedDecision(w, id, prodToken(other, h));
+  const rSha = deploying(w, id, otherSha.json.event.seq);
+  const rWo = deploying(w, id, inj(prodToken(other, h)));
+  const rKind = deploying(w, id, inj(token({ kind: 'AUTHORIZE_CERTIFICATION_RECOVERY', workOrder: id })));
+  const rProj = deploying(w, id, inj(prodToken(id, h, { project: 'q' })));
+  return otherWoRec.status === 2 && /is for WO-/.test(otherWoRec.stdout) && refused(rSha, /approval is for c{40}/) && refused(rWo, /is for WO-\d+, not/) &&
+    refused(rKind, /is for AUTHORIZE_CERTIFICATION_RECOVERY, not APPROVE_PRODUCTION|is AUTHORIZE_CERTIFICATION_RECOVERY/) && refused(rProj, /project/) && state(w, id).state === 'AWAITING_PRODUCTION_APPROVAL';
+});
+c('OA5 an expired signed approval is refused (when recorded, and at use), as is a lifetime over 7 days', (w) => {
+  const { id, h } = awaiting(w);
+  const old = prodToken(id, h, { now: new Date(Date.now() - 3 * 3600e3), hours: 1 });
+  const r1 = signedDecision(w, id, old);
+  const seq = ev(w, id, 'owner-decision', { decision: 'APPROVE_PRODUCTION', sha: h, project: 'p', environment: 'production', quote: 'x', approvalToken: old }, C).json.event.seq;
+  const long = OA.buildPayload({ kind: 'APPROVE_PRODUCTION', workOrder: id, sha: h, project: 'p', environment: 'production', hours: 1 });
+  long.expiresAt = new Date(Date.now() + 30 * 24 * 3600e3).toISOString();
+  const r3 = signedDecision(w, id, OA.signToken(long, TEST_KEY.privateKey));
+  return r1.status === 2 && /expired/.test(r1.stdout) && refused(deploying(w, id, seq), /expired/) && r3.status === 2 && /lifetime/.test(r3.stdout);
+});
+c('OA6 the same signed approval copied into a second event cannot authorize a second deployment', (w) => {
+  const { id, h } = awaiting(w);
+  const tok = prodToken(id, h);
+  const a = signedDecision(w, id, tok).json.event.seq;
+  if (deploying(w, id, a).status !== 0) throw new Error('first use refused');
+  tr(w, id, 'ROLLED_BACK', C, ['--reason', 'health failed']); tr(w, id, 'EXECUTING', A); tr(w, id, 'VERIFYING', A, ['--head', h]);
+  tr(w, id, 'CERTIFIED', B, ['--certificate', String(certify(w, id, B, [passCheck(w, id)]))]);
+  tr(w, id, 'AWAITING_PRODUCTION_APPROVAL', C, ['--reason', 'no staging env']);
+  const copy = signedDecision(w, id, tok).json.event.seq;
+  return refused(deploying(w, id, copy), /already used by an earlier deployment/);
+});
+c('OA7 recovery re-plan: a session-written decision is refused; another work order\'s signed one is refused; its own signed one works', (w) => {
+  const id = toVerifying(w);
+  const other = newWo(w);
+  const unsigned = ev(w, id, 'owner-decision', { decision: 'AUTHORIZE_CERTIFICATION_RECOVERY', scope: id, quote: 'Owner said so', sha: 'a'.repeat(40), project: 'engine', environment: 'none' }, C).json.event.seq;
+  const r1 = replan(w, id, unsigned);
+  const inj = ev(w, id, 'owner-decision', { decision: 'AUTHORIZE_CERTIFICATION_RECOVERY', scope: id, quote: 'x', sha: 'a'.repeat(40), project: 'engine', environment: 'none',
+    approvalToken: token({ kind: 'AUTHORIZE_CERTIFICATION_RECOVERY', workOrder: other }) }, C).json.event.seq;
+  const r2 = replan(w, id, inj);
+  const good = signedDecision(w, id, token({ kind: 'AUTHORIZE_CERTIFICATION_RECOVERY', workOrder: id }));
+  const r3 = replan(w, id, good.json.event.seq);
+  return r1.status === 2 && /carries no Owner approval signature/.test(r1.stdout) && /owner-approve recovery/.test(r1.stdout) &&
+    r2.status === 2 && /is for WO-\d+, not/.test(r2.stdout) && good.status === 0 && good.json.event.data.scope === id && r3.status === 0;
+});
+c('OA8 with no pinned Owner key every approval is refused, and the refusal states the one-time setup', (w) => {
+  const { id, h } = awaiting(w);
+  const seq = ev(w, id, 'owner-decision', { decision: 'APPROVE_PRODUCTION', sha: h, project: 'p', environment: 'production', quote: 'x', approvalToken: prodToken(id, h) }, C).json.event.seq;
+  w.bin = WO_BIN_NOKEY;
+  const r = deploying(w, id, seq);
+  const rec = signedDecision(w, id, prodToken(id, h));
+  return refused(r, /no trusted Owner approval key is pinned/) && /owner-approve setup/.test(r.stdout) && rec.status === 2;
+});
+c('OA9 replay of a transition recorded before the safeguard is historical (warning), after it is refused', () => {
+  const LC = require('./_lifecycle.cjs');
+  const e = { seq: 3, wo: 'WO-0001', type: 'owner-decision', data: { decision: 'APPROVE_PRODUCTION', sha: 'a'.repeat(40), project: 'p', environment: 'production', quote: 'x' } };
+  const before = LC.ownerAuthCheck(e, { kind: 'APPROVE_PRODUCTION', workOrder: 'WO-0001' }, { at: new Date(LC.OWNER_AUTH_EPOCH - 1000).toISOString() });
+  const after = LC.ownerAuthCheck(e, { kind: 'APPROVE_PRODUCTION', workOrder: 'WO-0001' }, { at: new Date(LC.OWNER_AUTH_EPOCH + 1000).toISOString(), trustedKeyText: TEST_PUB });
+  return /historical/.test(before.warning || '') && !before.error && /no Owner approval signature/.test(after.error || '');
+});
+c('OA10 owner-approve refuses without a terminal; its key file needs the passphrase; verify reads tokens', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-wotest-oa-'));
+  const enc = OA.encryptPrivateKey(TEST_KEY.privateKey, 'correct horse battery');
+  fs.writeFileSync(path.join(home, 'key.enc'), enc); fs.writeFileSync(path.join(home, 'key.pub'), TEST_PUB);
+  const bin = path.join(__dirname, 'owner-approve');
+  // detached: a new session with no controlling terminal, exactly what an agent's shell is.
+  const r = spawnSync(process.execPath, [bin, 'production', '--work-order', 'WO-0001', '--sha', 'a'.repeat(40)], { encoding: 'utf8', input: 'correct horse battery\n', detached: true, env: { ...process.env, FORGED_OWNER_APPROVAL_HOME: home } });
+  let wrong = null; try { OA.decryptPrivateKey(enc, 'wrong passphrase!!'); } catch (e) { wrong = e.message; }
+  const back = OA.decryptPrivateKey(enc, 'correct horse battery');
+  const tok = OA.signToken(OA.buildPayload({ kind: 'AUTHORIZE_CERTIFICATION_RECOVERY', workOrder: 'WO-0001' }), back);
+  const pubFile = path.join(home, 'key.pub');
+  const v = spawnSync(process.execPath, [bin, 'verify', tok, '--key', pubFile], { encoding: 'utf8' });
+  const outbox = fs.existsSync(path.join(home, 'outbox'));
+  fs.rmSync(home, { recursive: true, force: true });
+  return r.status === 1 && /no terminal/.test(r.stderr) && !outbox && /wrong passphrase/.test(wrong || '') && v.status === 0 && /"ok": true/.test(v.stdout);
 });
 
 // Lesson turned into a check (WO-0717: three repair rounds were caused by test

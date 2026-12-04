@@ -1,0 +1,138 @@
+#!/usr/bin/env node
+'use strict';
+// The Owner's approval command (WO-0737). Run by the Owner, in the Owner's own terminal, at the workspace root.
+// An agent session has no terminal to type the passphrase into, so it cannot produce an approval by itself.
+//
+//   owner-approve setup                     one time: create the Owner key (passphrase twice), pin the public key
+//   owner-approve production --work-order WO-NNNN --sha <40-hex> [--project forged-sports] [--environment production]
+//                            [--hours 24] [--quote "the Owner's words"]
+//   owner-approve recovery   --work-order WO-NNNN [--hours 24] [--quote "..."]
+//   owner-approve check                     which key is pinned where (no passphrase)
+//   owner-approve verify <token|file> [--key <pub file>]   decode and verify a token (anyone)
+//
+// The private key lives only encrypted (scrypt + AES-256-GCM) in $FORGED_OWNER_APPROVAL_HOME
+// (default ~/.config/forged-owner-approval/key.enc) and is decrypted in memory for one signature. Each approval is
+// printed and saved to <home>/outbox/<WO>-<kind>-<nonce>.token for the session to record with
+//   .ai/bin/workorder event WO-NNNN --type owner-decision --approval-token <token|file> --session <id>
+// Exit: 0 ok · 1 refused/failed · 2 usage. Limits: forged/docs/engineering-engine/owner-approval-authenticity.md.
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const crypto = require('crypto');
+const { spawnSync } = require('child_process');
+const OA = require('./owner-approve-lib.cjs');
+
+const argv = process.argv.slice(2);
+const cmd = argv[0];
+const opt = (n, d = null) => { const i = argv.indexOf('--' + n); return i === -1 ? d : argv[i + 1]; };
+const has = (n) => argv.includes('--' + n);
+const die = (code, m) => { console.error('owner-approve: ' + m); process.exit(code); };
+const HOME = process.env.FORGED_OWNER_APPROVAL_HOME || path.join(os.homedir(), '.config', 'forged-owner-approval');
+const KEY_ENC = path.join(HOME, 'key.enc');
+const KEY_PUB = path.join(HOME, 'key.pub');
+const WORKSPACE = path.resolve(__dirname, '..', '..');
+const FORGED_PIN = path.join(WORKSPACE, 'forged', 'scripts', 'deploy', 'owner-approval.pub');
+
+/** Open the controlling terminal, or refuse: the passphrase is never read from stdin, a file or the environment. */
+function openTty() {
+  try { return fs.openSync('/dev/tty', 'r+'); }
+  catch { return die(1, 'no terminal: run this yourself in your own terminal (Terminal/iTerm) at the workspace root. An agent session cannot complete an Owner approval.'); }
+}
+function ask(fd, prompt, hidden) {
+  fs.writeSync(fd, prompt);
+  if (hidden) spawnSync('stty', ['-echo'], { stdio: [fd, 'ignore', 'ignore'] });
+  const buf = Buffer.alloc(1); let s = '';
+  try {
+    for (;;) {
+      const n = fs.readSync(fd, buf, 0, 1, null);
+      if (n === 0 || buf[0] === 10 || buf[0] === 13) break;
+      s += buf.toString('utf8');
+    }
+  } finally { if (hidden) { spawnSync('stty', ['echo'], { stdio: [fd, 'ignore', 'ignore'] }); fs.writeSync(fd, '\n'); } }
+  return s;
+}
+function writeAtomic(file, text, mode) {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const tmp = file + '.tmp-' + process.pid;
+  fs.writeFileSync(tmp, text, { mode });
+  fs.renameSync(tmp, file);
+}
+const readOr = (f) => { try { return fs.readFileSync(f, 'utf8'); } catch { return null; } };
+
+switch (cmd) {
+  case 'setup': {
+    if (fs.existsSync(KEY_ENC) && !has('rotate')) die(1, 'an Owner key already exists at ' + KEY_ENC + ' (key ' + OA.keyIdOf(readOr(KEY_PUB) || '') + '). To replace it: owner-approve setup --rotate (every pinned copy must then be updated through a work order, and a release verifies against the key of the last release).');
+    const fd = openTty();
+    fs.writeSync(fd, 'Forged Owner approval key setup.\nChoose a passphrase (at least 12 characters). It is never stored; you type it for each approval.\n');
+    const p1 = ask(fd, 'Passphrase: ', true);
+    if (p1.length < 12) die(1, 'the passphrase must be at least 12 characters');
+    if (ask(fd, 'Again: ', true) !== p1) die(1, 'the passphrases differ');
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+    const pub = publicKey.export({ type: 'spki', format: 'pem' });
+    writeAtomic(KEY_ENC, OA.encryptPrivateKey(privateKey, p1), 0o600);
+    writeAtomic(KEY_PUB, pub, 0o644);
+    const pins = argv.reduce((a, x, i) => (x === '--pin' && argv[i + 1] ? [...a, argv[i + 1]] : a), []);
+    for (const f of pins.length ? pins : [OA.PINNED_KEY_FILE]) writeAtomic(f, pub, 0o644);
+    const id = OA.keyIdOf(pub);
+    console.log('Owner key ' + id + ' created.\n  private (encrypted): ' + KEY_ENC + '\n  public:              ' + KEY_PUB +
+      '\n  pinned for the work-order lifecycle: ' + (pins.length ? pins.join(', ') : OA.PINNED_KEY_FILE) +
+      '\nTell the CTO: "pin Owner key ' + id + '". The CTO commits it as .ai/bin/owner-approve.pub (workspace) and forged scripts/deploy/owner-approval.pub' +
+      ' through a work order; confirm afterwards with: .ai/bin/owner-approve check');
+    break;
+  }
+
+  case 'production': case 'recovery': {
+    const kind = cmd === 'production' ? 'APPROVE_PRODUCTION' : 'AUTHORIZE_CERTIFICATION_RECOVERY';
+    let payload;
+    const pubText = readOr(KEY_PUB);
+    if (!fs.existsSync(KEY_ENC) || !pubText) die(1, 'no Owner key yet. One-time setup, in your own terminal at the workspace root: .ai/bin/owner-approve setup');
+    try {
+      payload = OA.buildPayload({ kind, workOrder: opt('work-order'), sha: opt('sha'), project: opt('project', kind === 'APPROVE_PRODUCTION' ? 'forged-sports' : undefined),
+        environment: opt('environment', kind === 'APPROVE_PRODUCTION' ? 'production' : undefined), quote: opt('quote'), hours: opt('hours', 24), keyId: OA.keyIdOf(pubText) });
+    } catch (e) { die(2, e.message); }
+    const fd = openTty();
+    fs.writeSync(fd, '\nYou are approving:\n  ' + kind + '  ' + payload.workOrder +
+      (payload.sha ? '\n  commit       ' + payload.sha + '\n  project/env  ' + payload.project + ' / ' + payload.environment : '') +
+      '\n  valid until  ' + payload.expiresAt + (payload.quote ? '\n  your words   "' + payload.quote + '"' : '') + '\n  key          ' + payload.keyId + '\n');
+    const pass = ask(fd, 'Passphrase to sign (Ctrl-C to cancel): ', true);
+    let key;
+    try { key = OA.decryptPrivateKey(fs.readFileSync(KEY_ENC, 'utf8'), pass); } catch (e) { die(1, e.message); }
+    const token = OA.signToken(payload, key);
+    const check = OA.verifyToken(token, { trustedKeyText: pubText, expect: { kind, workOrder: payload.workOrder } });
+    if (!check.ok) die(1, 'self-check failed: ' + check.problems.join('; '));
+    const pinned = OA.trustedKeyText();
+    const out = path.join(HOME, 'outbox', payload.workOrder + '-' + cmd + '-' + payload.nonce.slice(0, 8) + '.token');
+    writeAtomic(out, token + '\n', 0o644);
+    console.log(token + '\n\nSigned. Saved to ' + out + '\nThe session records it with:\n  .ai/bin/workorder event ' + payload.workOrder +
+      ' --type owner-decision --approval-token ' + out + ' --session <id>' +
+      (pinned && OA.keyIdOf(pinned) !== payload.keyId ? '\nWARNING: the key pinned in .ai/bin/owner-approve.pub is ' + (OA.keyIdOf(pinned) || 'unreadable') + ', not your key ' + payload.keyId + ' — this approval will be refused until your key is pinned.' : '') +
+      (!pinned ? '\nWARNING: no key is pinned in .ai/bin/owner-approve.pub yet — ask the CTO to pin key ' + payload.keyId + '.' : ''));
+    break;
+  }
+
+  case 'check': {
+    const rows = [['your key (' + KEY_PUB + ')', readOr(KEY_PUB)], ['workspace pin (' + OA.PINNED_KEY_FILE + ')', OA.trustedKeyText()], ['forged pin (' + FORGED_PIN + ')', readOr(FORGED_PIN)]];
+    const ids = rows.map(([, t]) => (t ? OA.keyIdOf(t) || 'UNREADABLE' : 'none'));
+    rows.forEach(([n], i) => console.log(ids[i].padEnd(18) + n));
+    const allSame = ids.every((x) => x === ids[0] && x !== 'none' && x !== 'UNREADABLE');
+    console.log(allSame ? 'OK: all three name the same key.' : 'MISMATCH or missing: approvals verify only against the pinned key(s).');
+    process.exitCode = allSame ? 0 : 1;
+    break;
+  }
+
+  case 'verify': {
+    const src = argv[1];
+    if (!src) die(2, 'verify <token|file> [--key <pub file>]');
+    const token = fs.existsSync(src) ? fs.readFileSync(src, 'utf8').trim() : src;
+    const keyText = opt('key') ? readOr(opt('key')) : OA.trustedKeyText();
+    const v = OA.verifyToken(token, { trustedKeyText: keyText });
+    console.log(JSON.stringify({ ok: v.ok, problems: v.problems, payload: v.payload, verifiedWith: keyText ? OA.keyIdOf(keyText) : null }, null, 2));
+    process.exitCode = v.ok ? 0 : 1;
+    break;
+  }
+
+  default:
+    console.error(fs.readFileSync(__filename, 'utf8').split('\n').slice(2).filter((l) => l.startsWith('//')).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
+    process.exit(2);
+}
