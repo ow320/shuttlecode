@@ -5,26 +5,6 @@
   ],
   "ownerDecisions": [
     {
-      "id": 1,
-      "text": "Recovery re-plan of WO-0727/0728 needs WO-0732's plan --recovery-approval (plan refused outside REQUESTED/PLANNED/FAILED today): planner records revalidation notes now, re-plans after WO-0732 lands.",
-      "since": "2026-12-04T15:30:58.669Z"
-    },
-    {
-      "id": 2,
-      "text": "Implementations delegated to forged-engineer agents acting as engineer session c732 to keep CTO context lean; POLICY_VERSION unchanged unless certificate rules change; enginecert reports pre-safeguard planner=author EXECUTING as historical.",
-      "since": "2026-12-04T15:30:58.669Z"
-    },
-    {
-      "id": 3,
-      "text": "Certification recovery done (Owner decision 24): fresh planner b727 revalidated (notes 25), recovery re-plans 26 with unchanged acHash, QA ae01 certified reusing evidence; original planner=author events kept and flagged historical by enginecert.",
-      "since": "2026-12-04T15:55:23.453Z"
-    },
-    {
-      "id": 4,
-      "text": "Owner one-time setup: run '.ai/bin/owner-approve setup' in own terminal; CTO then commits .ai/bin/owner-approve.pub + forged scripts/deploy/owner-approval.pub via a WO. Until then production releases and recovery re-plans are refused (fail closed).",
-      "since": "2026-12-04T22:21:15.952Z"
-    },
-    {
       "id": 5,
       "text": "Optional Owner decision: apply prepared Claude Code deny/ask rules (owner-approval-authenticity.md section 6), not applied by CTO.",
       "since": "2026-12-04T22:21:15.952Z"
@@ -50,10 +30,15 @@
       "id": 4,
       "text": "WO-0745 signal harness no-signal case + eslint",
       "since": "2026-12-04T22:21:15.952Z"
+    },
+    {
+      "id": 5,
+      "text": "At the next authorized GC Boxing production release (none planned, Owner 2026-12-06): Owner runs '.ai/bin/owner-approve setup' in own terminal, CTO pins the two .pub keys via a WO. Until then production releases and recovery re-plans fail closed by design.",
+      "since": "2026-12-06T17:52:35.628Z"
     }
   ],
   "next": [
     "Reap s-20261204-1535-a727 when pid 57467 exits and heartbeat >= 14d (from 2026-12-18)"
   ],
-  "updatedAt": "2026-12-04T22:21:15.952Z"
+  "updatedAt": "2026-12-06T17:52:35.628Z"
 }
