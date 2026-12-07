@@ -33,6 +33,12 @@
       "guard": null },
     { "id": "L-011", "paths": [".:.ai/bin/**", "forged*:scripts/**"], "source": "WO-0728 QA item 6",
       "text": "Rewriting a script via temp file + rename drops the executable bit. chmod +x after the rename and check git diff for mode changes.",
+      "guard": null },
+    { "id": "L-012", "always": true, "paths": [], "source": "WO-0751 scope overrun after compaction (Owner 2026-12-07, WO-0760)",
+      "text": "A delegated session's stop point and budget must live in a file (cto state / work order), not only in chat: after compaction the pilot lost 'stop after WO-0750' and started WO-0751. Record new issues as PROPOSED; never start them unless assigned.",
+      "guard": "pending: persistent scope safeguard at the next Engineering Engine change (CTO follow-up)" },
+    { "id": "L-013", "always": true, "paths": [], "source": "Owner 2026-12-07 model-efficiency requirement (WO-0760)",
+      "text": "Default agents to Sonnet for routine/standard engineering, research, coordination and QA. Use Opus only for complex reasoning, critical domain work (money, auth, deploy), security decisions or a justified escalation, and record why.",
       "guard": null }
   ]
 }

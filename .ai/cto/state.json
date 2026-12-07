@@ -35,10 +35,30 @@
       "id": 5,
       "text": "At the next authorized GC Boxing production release (none planned, Owner 2026-12-06): Owner runs '.ai/bin/owner-approve setup' in own terminal, CTO pins the two .pub keys via a WO. Until then production releases and recovery re-plans fail closed by design.",
       "since": "2026-12-06T17:52:35.628Z"
+    },
+    {
+      "id": 9,
+      "text": "Persistent scope safeguard (Owner 2026-12-07, L-012): at the next Engineering Engine change, delegated sessions/agents get their stop point + budget from a file and cannot start unassigned follow-up WOs; they may only record PROPOSED issues.",
+      "since": "2026-12-07T20:18:20.660Z"
+    },
+    {
+      "id": 10,
+      "text": "ICON verification adapter: automated browser verification must default to an isolated non-production target (today ICON browser tests point at production unless an env var overrides) BEFORE any ICON coverage expands.",
+      "since": "2026-12-07T20:18:20.660Z"
+    },
+    {
+      "id": 11,
+      "text": "Verification follow-ups, fix inside relevant ordinary WOs by risk only: eslint runId unused (qa/verify/adapters/gcboxing.mjs:71); normal cleanup() may leave the Firestore emulator Java process if firebase needs SIGKILL; evidence runs need Node 24 on PATH (shell default v26).",
+      "since": "2026-12-07T20:18:20.660Z"
+    },
+    {
+      "id": 12,
+      "text": "Standing (Owner 2026-12-07): extend qa/verify via product WOs, prioritising workflows that used to end in Owner staging acceptance; measure owner-testing reduction, agent calls and context per WO.",
+      "since": "2026-12-07T20:18:20.660Z"
     }
   ],
   "next": [
     "Reap s-20261204-1535-a727 when pid 57467 exits and heartbeat >= 14d (from 2026-12-18)"
   ],
-  "updatedAt": "2026-12-06T17:52:35.628Z"
+  "updatedAt": "2026-12-07T20:18:20.660Z"
 }
