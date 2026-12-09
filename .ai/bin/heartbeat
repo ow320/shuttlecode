@@ -33,9 +33,10 @@
 // Anything beyond a bare refresh -- --status, --notes, the waiting flags,
 // --release -- needs the session's ownership (see README "Session ownership":
 // the recorded pid is the caller or its direct parent, the owner token via
-// --owner-token / AI_SESSION_TOKEN, or, for sessions created before
-// ownershipRule 2, any ancestor): exit 13 otherwise, nothing written. A COMPLETE/ABANDONED session is
-// never moved back to a working status: exit 14.
+// --owner-token / AI_SESSION_TOKEN, the session's live Claude Code anchor
+// (ownershipRule 3, WO-0775), or, for sessions created before ownershipRule 2,
+// any ancestor): exit 13 otherwise, nothing written. A COMPLETE/ABANDONED
+// session is never moved back to a working status: exit 14.
 
 const fs = require('fs');
 const path = require('path');
@@ -132,6 +133,12 @@ try {
     let t = null;
     const own = L.sessionOwnership(s, { ownerToken: opt('owner-token') }, { table: () => t || (t = L.processTable()) }, { allowTerminal: true });
     if (!own.ok) refusal = { code: own.exitCode, result: own.result, error: own.error };
+    // WO-0775: a proven owner (token, self, parent) of a rule >= 2 session that
+    // has no live anchor records the Claude Code process it runs under.
+    else if (!(status && L.TERMINAL_SESSION_STATUS.has(status))) {
+      const anchor = L.anchorToRecord(s, own, () => t || (t = L.processTable()));
+      if (anchor) { s.anchor = anchor; s.ownershipRule = Math.max(Number(s.ownershipRule) || 0, L.ANCHOR_RULE); }
+    }
   }
   if (refusal) throw Object.assign(new Error(refusal.error), { refusal });
   s.heartbeatAt = now;

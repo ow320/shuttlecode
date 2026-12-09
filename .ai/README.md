@@ -28,7 +28,9 @@ you write.
    atomic transaction. **Exit 0 is the only thing that permits you to write.**
    A new session is given an **owner token**, printed once; keep it if a process
    other than you or your descendants will ever claim under that session
-   (see *Session ownership* below).
+   (see *Session ownership* below). Under Claude Code the session is also
+   **anchored** to your Claude Code process, so your later shells prove
+   ownership without the token (*Session anchor*, below).
 4. Check the target repo's own `git status` and HEAD before editing.
 5. Edit. Heartbeat while you work.
 6. Release at completion or handoff.
@@ -493,10 +495,13 @@ under an **existing** session must come from its owner, recognised in order by:
    after a restart works exactly as before;
 2. the recorded pid is the calling process itself, or its **direct parent** — a
    dispatcher that spawns `claim` itself;
-3. the **owner token**: `--owner-token <t>` or env `AI_SESSION_TOKEN`.
+3. the **owner token**: `--owner-token <t>` or env `AI_SESSION_TOKEN`;
+4. (`ownershipRule: 3`) the session's live **anchor** is an ancestor of the
+   caller — see *Session anchor* below.
 
 The rule a session lives under is **stamped on it when it is created**:
-sessions created now carry `ownershipRule: 2`. A session without that field —
+sessions created now carry `ownershipRule: 3` (rule 2 plus the anchor; with no
+anchor recorded the two are identical). A session without that field —
 created before it existed, with or without an owner token — also accepts, as
 it always did, `--pid` equal to the recorded pid and the recorded pid being
 **any ancestor** of the caller. It is never upgraded in place: tightening the
@@ -510,10 +515,10 @@ that means your own later `claim`, `handoff write`, nested `guarded` and
 `heartbeat --release` run from a shell must carry the token
 (`AI_SESSION_TOKEN=<t> .ai/bin/...` or `--owner-token <t>`).
 
-**Protection needs `--pid`.** A session registered without `--pid` records the
-pid of the short-lived `claim` process, which is gone a millisecond later, so
-rule 1 always applies and the session has no ownership protection at all —
-exactly the behaviour before WO-0022. `--pid 1` (or less) is refused: launchd is
+**Protection needs `--pid` or an anchor.** A session registered without `--pid`
+records the pid of the short-lived `claim` process, which is gone a millisecond
+later, so — unless it has a live anchor — rule 1 always applies and the session
+has no ownership protection at all, exactly the behaviour before WO-0022. `--pid 1` (or less) is refused: launchd is
 alive forever and an ancestor of everything.
 
 Anything else is `SESSION_NOT_OWNED` (exit `13`), and nothing is written. The
@@ -524,6 +529,38 @@ only — it never becomes a new session's token. Only the token's sha256 is
 stored, as `ownerTokenHash`. A live recorded pid is never replaced by a later
 claim. This guards against accidental reuse — a copied command line, a stale
 environment variable — and is **not** a security boundary.
+
+#### Session anchor (WO-0775, `ownershipRule: 3`)
+
+Claude Code runs every Bash tool call in a fresh, short-lived shell, so the pid
+`claim` records dies at once and, before WO-0775, only the one-time token could
+prove ownership afterwards — lost on context compaction, which left a CTO unable
+to record work-order events, statuses or closures. `claim` (new session) now
+also records `anchor: { pid, startedAt, fingerprint, runtime }`: the **nearest
+ancestor that is a Claude Code runtime** (an executable named exactly `claude`
+inside a `claude-code*` install, `…/bin/claude`, or a native
+`~/.local/share/claude/versions/<v>`; never the `Claude` desktop app). None
+found (another agent runtime, `AI_SESSION_ANCHOR=off`): no anchor, behaviour as
+rule 2.
+
+- **Proof `anchor`**: the anchor pid is alive, is the same process (start time
+  within 5 s, same command fingerprint — a recycled pid fails), and is an
+  ancestor of the caller. `workorder` accepts it as strong proof.
+- **Delegates.** Every shell, tool call and **subagent** of one Claude Code
+  session descends from that one process and therefore passes as the session.
+  Subagents are that session's delegates; the anchor cannot tell them apart. A
+  different Claude Code session runs under a different process and is refused.
+- **While the anchor lives**, a dead recorded pid no longer opens the session
+  (rule 1 is suspended): a caller outside the anchor gets `SESSION_NOT_OWNED`.
+- **Anchor dies** (app or CLI restart): anchor proof fails closed. The token
+  still works, and a token-proven `claim` or `heartbeat` re-anchors the session
+  to the caller's runtime.
+- **Upgrade, never adoption.** Only a call that proved ownership by token, self
+  or parent may add an anchor to an existing rule-2 session (stamping it
+  rule 3), and never replaces an anchor that is still alive. A dead recorded
+  pid proves nothing, so it never anchors anything. A session that has lost its
+  token and has no live anchor stays as it is: **start a new session** and
+  record the work under it. Pre-rule-2 sessions are never anchored.
 
 The same ownership is required to **give** the session's ownership back, end
 it, or say anything about it: `claim --release`/`--release-all`, and any
@@ -677,8 +714,9 @@ No open findings. For standard and critical work, the certifying session and eve
 
 Every write names `--session`, a registered, non-terminal session, and must
 **prove** it is that session: its owner token (`AI_SESSION_TOKEN` or
-`--owner-token`), or being its live process or that process's child. A session
-whose process has died cannot be written as without its token. Risk can only
+`--owner-token`), being its live process or that process's child, or running
+under its live Claude Code anchor (*Session anchor*). A session whose process
+and anchor have died cannot be written as without its token. Risk can only
 rise on a replan. `--key` makes a write
 idempotent: a retry finds the event it already made. After every append, the
 record stores an anchor: the sequence number and hash of the last line. A log

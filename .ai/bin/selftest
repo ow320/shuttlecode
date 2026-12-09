@@ -2275,9 +2275,16 @@ for (const line of (woRun.stdout || '').split('\n').filter((l) => l.trim()).slic
 const woFailed = woRun.status ? 1 : 0;
 const woSummary = ((woRun.stdout || '').trim().split('\n').pop() || 'did not run').trim();
 const reapSummary = ((reapRun.stdout || '').trim().split('\n').pop() || 'did not run').trim();
+console.log('');
+console.log('7. SESSION ANCHOR (WO-0775)');
+console.log('');
+const anchorRun = require('child_process').spawnSync(process.execPath, [path.join(__dirname, 'anchortest')], { encoding: 'utf8' });
+for (const line of (anchorRun.stdout || '').split('\n').filter((l) => l.trim()).slice(1)) console.log(line);
+const anchorFailed = anchorRun.status ? 1 : 0;
+const anchorSummary = ((anchorRun.stdout || '').trim().split('\n').pop() || 'did not run').trim();
 
 const totalCases = rows.length + claimCases.length + guardCases.length;
-const totalFailed = failed + claimFailed + guardFailed + raceFailed + reapFailed + woFailed;
+const totalFailed = failed + claimFailed + guardFailed + raceFailed + reapFailed + woFailed + anchorFailed;
 console.log('');
 console.log('SUMMARY');
 console.log('  conflict engine     ' + (rows.length - failed) + '/' + rows.length);
@@ -2286,6 +2293,7 @@ console.log('  guarded suites      ' + (guardCases.length - guardFailed) + '/' +
 console.log('  multi-process races ' + raceSummary);
 console.log('  evidenced reaping   ' + reapSummary);
 console.log('  work-order lifecycle ' + woSummary);
+console.log('  session anchor      ' + anchorSummary);
 console.log('  ' + (totalCases - failed - claimFailed - guardFailed) + '/' + totalCases + ' cases passed' +
   (totalFailed ? '   -- FAILURES PRESENT' : ''));
 process.exit(totalFailed ? 1 : 0);

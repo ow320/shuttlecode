@@ -170,9 +170,10 @@ function allocate(external, title) {
 
 // A lifecycle write is an act OF a session, so the caller must prove it is
 // that session: its owner token (AI_SESSION_TOKEN / --owner-token), or being
-// its live recorded process or that process's child. "The recorded pid is
-// gone" -- enough for claim to adopt an orphan -- proves nothing here.
-const STRONG_PROOF = new Set(['self', 'token', 'parent', 'pid', 'ancestry']);
+// its live recorded process or that process's child, or (WO-0775) running under
+// its live Claude Code anchor. "The recorded pid is gone" -- enough for claim
+// to adopt an orphan -- proves nothing here.
+const STRONG_PROOF = new Set(['self', 'token', 'parent', 'pid', 'ancestry', 'anchor']);
 function sessionOk(sid) {
   if (!sid || !/^s-\d{8}-\d{4}-[A-Za-z0-9-]+$/.test(sid)) return 'needs --session <your session id>';
   let s;
