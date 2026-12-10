@@ -449,6 +449,13 @@ function checkConditional(st, events, bySeq, req, data, appr, cert) {
   const qa = reviews.find((r) => r.role === 'QA' && r.verdict === 'PASS' && !st.authors.has(r.session));
   if (st.authors.has(cert.session)) return renew('independent-qa-pass not met: certificate ' + cert.seq + ' for ' + S.slice(0, 7) + ' was written by ' + cert.session + ', an author of this work');
   if (!qa) return renew('independent-qa-pass not met: certificate ' + cert.seq + ' for ' + S.slice(0, 7) + ' records no QA PASS review by a non-author');
+  // QA774-F3: independence is ASSIGNED, whatever the risk tier: the certifier and the QA reviewer must each be named in an
+  // `assigned` (QA/REVIEWER) event written before the certificate by the planner, who is neither them nor an author.
+  const planEv = events.filter((e) => e.type === 'planned').pop();
+  const planner = planEv && planEv.session;
+  if (!planner || st.authors.has(planner)) return renew('independent-qa-pass not met: the planner ' + (planner || '(none)') + ' is an author of this work, so nobody independent assigned QA');
+  const assignedOk = (sid) => events.some((e) => e.type === 'assigned' && e.seq < cert.seq && e.data.session === sid && ['QA', 'REVIEWER'].includes(e.data.role) && e.session === planner && e.session !== sid);
+  for (const sid of new Set([cert.session, qa.session])) if (!assignedOk(sid)) return renew('independent-qa-pass not met: ' + sid + ' was not assigned QA/REVIEWER by the planner (' + planner + ') before certificate ' + cert.seq);
   // staging-certified: the move to AWAITING_PRODUCTION_APPROVAL after this certificate cites staging evidence for S.
   const aw = [...events].reverse().find((e) => e.type === 'transition' && e.data.to === 'AWAITING_PRODUCTION_APPROVAL');
   const stg = aw && aw.seq > cert.seq && aw.data.stagingEvidence ? bySeq.get(aw.data.stagingEvidence) : null;

@@ -48,6 +48,18 @@ const SCOPE_FILE = path.join(__dirname, 'owner-approve-scope.json');
 
 const b64u = (buf) => Buffer.from(buf).toString('base64url');
 const unb64u = (s) => Buffer.from(String(s), 'base64url');
+// QA774-F7: ECDSA signatures are malleable (s and n-s both verify); only the low-S form is accepted.
+const P256_N = BigInt('0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551');
+const toBig = (buf) => BigInt('0x' + (Buffer.from(buf).toString('hex') || '0'));
+const isLowS = (sig) => sig.length === 64 && toBig(sig.subarray(32)) <= P256_N / 2n;
+/** Normalize a raw r||s P-256 signature to low-S. */
+function lowS(sig) {
+  const s = toBig(sig.subarray(32));
+  if (s <= P256_N / 2n) return Buffer.from(sig);
+  return Buffer.concat([sig.subarray(0, 32), Buffer.from((P256_N - s).toString(16).padStart(64, '0'), 'hex')]);
+}
+// QA774-F4: an allowPath made only of wildcards and separators would allow everything.
+const MATCH_ALL = /^[*?/]+$/;
 
 function anyKeyOf(text) {
   try { return crypto.createPublicKey(String(text)); } catch { return null; }
@@ -86,12 +98,17 @@ function buildPayload({ kind, workOrder, sha, baseSha, project, environment, quo
     const scope = {};
     if (allowPaths && allowPaths.length) {
       if (allowPaths.length > 20 || !allowPaths.every((g) => /^[A-Za-z0-9._*?/[\]-]{1,120}$/.test(g))) throw new Error('--allow-path takes 1..20 plain globs');
+      if (allowPaths.some((g) => MATCH_ALL.test(g))) throw new Error('--allow-path must name something: a glob of only wildcards would allow every path');
       scope.allowPaths = [...allowPaths];
     }
     scope.denyClasses = [...DENY_CLASSES];
     Object.assign(p, { baseSha, project, environment, scope, conditions: [...CONDITIONS], maxReleases: n });
   }
-  if (quote) p.quote = String(quote);
+  if (quote) {
+    // QA774-F1: the one-touch signer accepts only the canonical form with no escapes, so v2 quotes stay plain text.
+    if (v === 2 && /["\\\u0000-\u001f\u007f-\uffff]/.test(String(quote))) throw new Error('--quote for a one-touch approval is plain ASCII without quotes or backslashes');
+    p.quote = String(quote);
+  }
   p.issuedAt = now.toISOString();
   p.expiresAt = new Date(now.getTime() + h * 3600 * 1000).toISOString();
   p.nonce = nonce || crypto.randomBytes(16).toString('hex');
@@ -111,7 +128,7 @@ const foa2Token = (body, sigB64u) => PREFIX2 + '.' + body + '.' + sigB64u;
 /** foa2 with a SOFTWARE P-256 key: tests only (the Owner's key lives in the Secure Enclave and signs via owner-confirm). */
 function signToken2(payload, privateKey) {
   const body = foa2Body(payload);
-  return foa2Token(body, b64u(crypto.sign('sha256', Buffer.from(CONTEXT2 + body), { key: privateKey, dsaEncoding: 'ieee-p1363' })));
+  return foa2Token(body, b64u(lowS(crypto.sign('sha256', Buffer.from(CONTEXT2 + body), { key: privateKey, dsaEncoding: 'ieee-p1363' }))));
 }
 
 function decodeToken(token) {
@@ -119,7 +136,10 @@ function decodeToken(token) {
   if (parts.length !== 3 || (parts[0] !== PREFIX && parts[0] !== PREFIX2)) return { error: 'not an Owner approval token (expected foa1.<payload>.<signature> or foa2.<payload>.<signature>)' };
   let payload;
   try { payload = JSON.parse(unb64u(parts[1]).toString('utf8')); } catch { return { error: 'the token payload is unreadable' }; }
-  if (!payload || typeof payload !== 'object') return { error: 'the token payload is unreadable' };
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return { error: 'the token payload is unreadable' };
+  // QA774-F1: only the canonical serialization is accepted. JSON with a duplicate key (or any other non-canonical form)
+  // can be read differently by the signer that showed it and by a verifier; it never authorizes.
+  if (b64u(JSON.stringify(payload)) !== parts[1]) return { error: 'the token payload is not in canonical form (duplicate keys, whitespace or escapes); refused' };
   return { version: parts[0] === PREFIX2 ? 2 : 1, payload, body: parts[1], sig: unb64u(parts[2]) };
 }
 
@@ -132,6 +152,7 @@ function conditionalShapeProblems(p) {
   else {
     if (!Array.isArray(s.denyClasses) || !DENY_CLASSES.every((c) => s.denyClasses.includes(c))) out.push('the conditional approval does not deny every class (' + DENY_CLASSES.join(', ') + ')');
     if (s.allowPaths !== undefined && !(Array.isArray(s.allowPaths) && s.allowPaths.length && s.allowPaths.every((g) => typeof g === 'string'))) out.push('the conditional approval has a malformed allowPaths');
+    else if (s.allowPaths && s.allowPaths.some((g) => MATCH_ALL.test(g))) out.push('the conditional approval has an allowPath that matches every path');
   }
   if (!Array.isArray(p.conditions) || !CONDITIONS.every((c) => p.conditions.includes(c))) out.push('the conditional approval does not require ' + CONDITIONS.join(' and '));
   if (!Number.isInteger(p.maxReleases) || p.maxReleases < 1 || p.maxReleases > MAX_RELEASES) out.push('the conditional approval has no valid maxReleases');
@@ -159,7 +180,7 @@ function verifyToken(token, { trustedKeyText, trustedP256KeyText, expect = {}, n
   } else {
     key = p256KeyOf(trustedP256KeyText);
     if (!key) return { ok: false, problems: ['no trusted Owner touch key is pinned for foa2 approvals (' + (trustedP256KeyText ? 'the pinned key is not a P-256 public key' : 'missing') + '; one-time: owner-approve setup-touch, then the pin ships through a work order)'], payload: null };
-    try { good = d.sig.length === 64 && crypto.verify('sha256', Buffer.from(CONTEXT2 + d.body), { key, dsaEncoding: 'ieee-p1363' }, d.sig); } catch { good = false; }
+    try { good = isLowS(d.sig) && crypto.verify('sha256', Buffer.from(CONTEXT2 + d.body), { key, dsaEncoding: 'ieee-p1363' }, d.sig); } catch { good = false; }
   }
   if (!good) return { ok: false, problems: ['the approval signature does not verify under the pinned Owner ' + (d.version === 2 ? 'touch ' : '') + 'key ' + keyIdOf(key) + ' (forged, altered, or signed by another key)'], payload: d.payload };
   const p = d.payload;
@@ -262,7 +283,8 @@ function revocationOf(events, payload) {
     if (!e || e.type !== 'owner-revocation') continue;
     const d = e.data || {};
     if (d.nonce && d.nonce === payload.nonce) return e;
-    if (!d.nonce && d.workOrder === payload.workOrder && Date.parse(payload.issuedAt) < Date.parse(e.at)) return e;
+    // QA774-F8: a token may be issued up to CLOCK_SKEW_MS ahead of the verifier's clock; a work-order revocation covers it too.
+    if (!d.nonce && d.workOrder === payload.workOrder && Date.parse(payload.issuedAt) < Date.parse(e.at) + CLOCK_SKEW_MS) return e;
   }
   return null;
 }
@@ -327,7 +349,7 @@ function decryptPrivateKey(text, passphrase) {
   return crypto.createPrivateKey({ key: der, format: 'der', type: 'pkcs8' });
 }
 
-module.exports = { PREFIX, CONTEXT, PREFIX2, CONTEXT2, KINDS, DENY_CLASSES, CONDITIONS, MAX_RELEASES, DENY_FLOOR, MAX_LIFETIME_MS,
+module.exports = { lowS, isLowS, PREFIX, CONTEXT, PREFIX2, CONTEXT2, KINDS, DENY_CLASSES, CONDITIONS, MAX_RELEASES, DENY_FLOOR, MAX_LIFETIME_MS,
   PINNED_KEY_FILE, PINNED_P256_KEY_FILE, SCOPE_FILE, publicKeyOf, p256KeyOf, keyIdOf, buildPayload, signToken, signToken2, foa2Body,
   foa2Token, decodeToken, verifyToken, trustedKeyText, trustedP256KeyText, pinStatus, p256PinStatus, scopeConfigStatus, globRe,
   denyGlobs, scopeProblems, revocationOf, ownerAuthorization, ownerAuthorizationDetail, nonceOf, howTo, encryptPrivateKey,

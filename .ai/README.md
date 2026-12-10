@@ -744,7 +744,14 @@ until the Owner switches.
   planned with `--repo`. The DEPLOYING transition records `authorization` (kind, key, nonce, scope, the evidence of each
   condition) and DEPLOYED is checked against its `releaseSha`.
 - `owner-revocation` events (`workorder event WO --type owner-revocation`, or `owner-approve revoke`) may be written by any
-  session: with a `nonce` they revoke that approval, without one every approval of the work order issued before the event.
+  session: with a `nonce` they revoke that approval, without one every approval of the work order issued before the event
+  (or up to the 5-minute clock skew after it).
+- QA774 hardening:
+  - Every token's payload must be in canonical form (`JSON.stringify` of itself: no duplicate keys, whitespace or escapes).
+  - foa2 signatures must be low-S.
+  - A conditional release needs its certifier and QA reviewer assigned by the planner before the certificate, at any
+    risk tier.
+  - A session's quote recorded next to a token without signed words becomes `sessionNote`.
 
 **Protected paths (WO-0721).** The gate is opt-in per work order: without `--repo` on the plan, it does not apply. Plan with `--repo <path>` and the lifecycle records
 the repository HEAD as `base` when work first moves to EXECUTING. At CERTIFIED it

@@ -47,13 +47,114 @@ func keyId(_ pub: P256.Signing.PublicKey) -> String {
 }
 
 let DENY_CLASSES: Set<String> = ["security", "financial", "rules", "migrations", "deploy-tooling"]
+let MAX_REASON = 300
+
+/// QA774-F1: accept only the canonical form the verifiers accept (JS JSON.stringify of the parsed object): compact (no
+/// whitespace outside strings), no escapes, printable ASCII only, and no duplicate key in any object. Foundation keeps the
+/// FIRST of two duplicate keys and JavaScript the LAST, so a duplicate could make the sheet show one value and a verifier
+/// accept another.
+struct CanonicalScan {
+  let b: [UInt8]
+  var i = 0
+  init(_ d: Data) { b = [UInt8](d) }
+  func fail(_ m: String) -> Refusal { Refusal(message: "the payload is not canonical JSON: \(m)") }
+  func peek() throws -> UInt8 { guard i < b.count else { throw fail("truncated") }; return b[i] }
+  mutating func expect(_ c: UInt8) throws { guard try peek() == c else { throw fail("unexpected character at \(i)") }; i += 1 }
+  mutating func string() throws -> String {
+    try expect(0x22)
+    let start = i
+    while true {
+      let c = try peek()
+      if c == 0x22 { break }
+      if c == 0x5C { throw fail("escapes are not allowed") }
+      if c < 0x20 || c > 0x7E { throw fail("only printable ASCII is allowed in strings") }
+      i += 1
+    }
+    let s = String(decoding: b[start..<i], as: UTF8.self)
+    i += 1
+    return s
+  }
+  mutating func value() throws {
+    let c = try peek()
+    switch c {
+    case 0x7B:
+      i += 1
+      var keys = Set<String>()
+      if try peek() == 0x7D { i += 1; return }
+      while true {
+        let k = try string()
+        if !keys.insert(k).inserted { throw fail("duplicate key \(k)") }
+        try expect(0x3A)
+        try value()
+        if try peek() == 0x2C { i += 1; continue }
+        try expect(0x7D); return
+      }
+    case 0x5B:
+      i += 1
+      if try peek() == 0x5D { i += 1; return }
+      while true {
+        try value()
+        if try peek() == 0x2C { i += 1; continue }
+        try expect(0x5D); return
+      }
+    case 0x22: _ = try string()
+    case 0x2D, 0x30...0x39:
+      if c == 0x2D { i += 1 }
+      let first = try peek()
+      guard (0x30...0x39).contains(first) else { throw fail("bad number") }
+      i += 1
+      if first != 0x30 { while i < b.count, (0x30...0x39).contains(b[i]) { i += 1 } }
+      if i < b.count, [0x2E, 0x65, 0x45].contains(b[i]) { throw fail("only integers are allowed") }
+    case 0x74: try literal("true")
+    case 0x66: try literal("false")
+    case 0x6E: try literal("null")
+    default: throw fail("unexpected character at \(i)")
+    }
+  }
+  mutating func literal(_ w: String) throws { for ch in w.utf8 { try expect(ch) } }
+  static func check(_ d: Data) throws {
+    var s = CanonicalScan(d)
+    guard s.b.first == 0x7B else { throw s.fail("not an object") }
+    try s.value()
+    if s.i != s.b.count { throw s.fail("trailing data") }
+  }
+}
+
+/// QA774-F7: the low-S form of a raw r||s P-256 signature (s and n-s both verify; verifiers accept only low-S).
+func lowS(_ raw: Data) -> Data {
+  let n: [UInt8] = [0xff,0xff,0xff,0xff,0x00,0x00,0x00,0x00,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xbc,0xe6,0xfa,0xad,0xa7,0x17,0x9e,0x84,0xf3,0xb9,0xca,0xc2,0xfc,0x63,0x25,0x51]
+  var half = [UInt8](repeating: 0, count: 32)
+  var carry: UInt8 = 0
+  for k in 0..<32 { half[k] = (n[k] >> 1) | (carry << 7); carry = n[k] & 1 }
+  let r = [UInt8](raw.prefix(32)), sv = [UInt8](raw.suffix(32))
+  if half.lexicographicallyPrecedes(sv) {
+    var out = [UInt8](repeating: 0, count: 32)
+    var borrow = 0
+    for k in stride(from: 31, through: 0, by: -1) {
+      var d = Int(n[k]) - Int(sv[k]) - borrow
+      borrow = d < 0 ? 1 : 0
+      if d < 0 { d += 256 }
+      out[k] = UInt8(d)
+    }
+    return Data(r + out)
+  }
+  return raw
+}
 
 /// The reason the Touch ID sheet shows, built only from validated payload fields. Anything that could make the text
 /// say something other than what is signed (free text, control characters, unknown kinds or fields) is refused.
 func describe(body: String) throws -> String {
-  guard let raw = unb64url(body), let obj = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any] else {
+  guard let raw = unb64url(body) else { throw Refusal(message: "the payload is not base64url") }
+  try CanonicalScan.check(raw)
+  guard let obj = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any] else {
     throw Refusal(message: "the payload is not base64url JSON")
   }
+  let text = try describeObject(obj)
+  guard text.count <= MAX_REASON else { throw Refusal(message: "the description would be \(text.count) characters; the sheet shows at most \(MAX_REASON), so it refuses rather than truncate") }
+  return text
+}
+
+func describeObject(_ obj: [String: Any]) throws -> String {
   func str(_ k: String, _ re: String) throws -> String {
     guard let v = obj[k] as? String, matches(v, re) else { throw Refusal(message: "payload field \(k) is missing or malformed") }
     return v
@@ -90,16 +191,16 @@ func describe(body: String) throws -> String {
     guard let deny = scope["denyClasses"] as? [String], DENY_CLASSES.isSubset(of: Set(deny)), Set(deny).isSubset(of: DENY_CLASSES) else {
       throw Refusal(message: "scope.denyClasses must name every class: \(DENY_CLASSES.sorted().joined(separator: ", "))")
     }
-    var paths = "any path outside the denied classes"
+    var paths = "any not denied"
     if scope["allowPaths"] != nil {
       guard let allow = scope["allowPaths"] as? [String], !allow.isEmpty, allow.count <= 20, allow.allSatisfy({ matches($0, "^[A-Za-z0-9._*?/\\[\\]-]{1,120}$") }) else {
         throw Refusal(message: "scope.allowPaths must be 1..20 plain globs")
       }
-      paths = "only " + allow.joined(separator: ", ")
+      if allow.contains(where: { matches($0, "^[*?/]+$") }) { throw Refusal(message: "an allowPath of only wildcards would allow every path") }
+      paths = allow.joined(separator: ", ")
     }
-    return "CONDITIONALLY approve production for \(wo) (\(p) / \(e)): up to \(n) release(s) of commits descending from \(base.prefix(12)), " +
-      "each only after hosted staging AND independent QA pass for that exact commit; changes limited to \(paths); " +
-      "never security, financial, rules, migrations or deploy tooling. Valid until \(until)."
+    return "CONDITIONAL production approval of \(wo), \(p)/\(e): up to \(n) release(s) descending from \(base.prefix(12)), each after staging + independent QA of that exact commit. " +
+      "Paths: \(paths). Never security, financial, rules, migrations, deploy. Until \(until)."
   case "AUTHORIZE_CERTIFICATION_RECOVERY":
     try onlyFields([])
     return "authorize certification recovery (re-plan) of \(wo). Valid until \(until)."
@@ -142,9 +243,11 @@ func selftest() throws {
     payload.replacingOccurrences(of: "\"v\":2", with: "\"v\":1"),
     payload.replacingOccurrences(of: "\"keyId\"", with: "\"note\":\"x\",\"keyId\""),
     payload.replacingOccurrences(of: "APPROVE_PRODUCTION", with: "DEPLOY_EVERYTHING"),
+    payload.replacingOccurrences(of: "\"keyId\"", with: "\"sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"keyId\""),
+    payload.replacingOccurrences(of: ",\"project\"", with: ", \"project\""),
   ]
   for b in bad { if (try? describe(body: b64url(Data(b.utf8)))) != nil { throw Refusal(message: "selftest: an undescribable payload was accepted") } }
-  let out: [String: String] = ["pub": sk.publicKey.pemRepresentation, "token": "foa2.\(body).\(b64url(sig.rawRepresentation))", "reason": reason, "keyId": kid]
+  let out: [String: String] = ["pub": sk.publicKey.pemRepresentation, "token": "foa2.\(body).\(b64url(lowS(sig.rawRepresentation)))", "reason": reason, "keyId": kid]
   let json = try JSONSerialization.data(withJSONObject: out, options: [.sortedKeys])
   print(String(decoding: json, as: UTF8.self))
 }
@@ -180,7 +283,7 @@ func main() -> Int32 {
       FileHandle.standardError.write(Data(("Touch ID requested: " + reason + "\n").utf8))
       let key = try loadKey(ctx)
       let sig = try key.signature(for: Data((CONTEXT + body).utf8))
-      print(b64url(sig.rawRepresentation))
+      print(b64url(lowS(sig.rawRepresentation)))
     default:
       throw Refusal(message: "unknown command \(a[1])")
     }

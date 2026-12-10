@@ -250,8 +250,10 @@ function lifecycleWrite(kind) {
         ...(p.kind === 'APPROVE_PRODUCTION_CONDITIONAL' ? { conditionalScope: p.scope, conditions: p.conditions, maxReleases: p.maxReleases } : {}),
         ...(p.quote ? { quote: p.quote } : {}), expiresAt: p.expiresAt, approvalToken: token, approvalKeyId: v.keyId, approvalNonce: p.nonce };
       for (const [k, val] of Object.entries(fromToken)) if (k !== 'approvalKeyId' && data[k] !== undefined && JSON.stringify(data[k]) !== JSON.stringify(val)) die(2, 'INVALID', '--data-json says ' + k + ' ' + JSON.stringify(data[k]) + ' but the signed approval says ' + JSON.stringify(val));
+      // QA774-F6: only words inside the signature are the Owner's. A session-supplied quote is kept, labelled as the session's.
+      if (!p.quote && data.quote !== undefined) { data.sessionNote = 'recorded by session ' + opt('session') + ': ' + data.quote; delete data.quote; }
       Object.assign(data, fromToken);
-      if (!data.quote) data.quote = p.quote || '(signed Owner approval ' + p.nonce.slice(0, 8) + ')';
+      if (!data.quote) data.quote = '(no words signed; signed Owner approval ' + p.nonce.slice(0, 8) + ')';
     }
     if (type === 'finding' && !(data.criterion && data.location)) die(2, 'INVALID', 'a finding cites a criterion (AC number or Owner words) and a location (path:line)');
     if (type === 'owner-decision' && !(data.decision && data.quote)) die(2, 'INVALID', "an owner-decision records the decision and the Owner's own words (quote)");

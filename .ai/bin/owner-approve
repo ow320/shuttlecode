@@ -168,6 +168,8 @@ switch (cmd) {
     const sub = argv[1];
     const kind = KIND_OF[sub];
     if (!kind) die(2, 'request production|conditional|recovery --work-order WO-NNNN ...');
+    // QA774-F5: an overridden home could point at any program posing as the signer; only tests may do that, explicitly.
+    if (process.env.FORGED_OWNER_APPROVAL_HOME && process.env.FORGED_OWNER_APPROVAL_TEST_SIGNER !== '1') die(1, 'request refuses to run a signer from an overridden FORGED_OWNER_APPROVAL_HOME (' + HOME + '); unset it. Tests set FORGED_OWNER_APPROVAL_TEST_SIGNER=1.');
     const pubText = readOr(TOUCH_PUB);
     const passCmd = '.ai/bin/owner-approve ' + argv.slice(1).map((x) => (/^[A-Za-z0-9._\/:=*-]+$/.test(x) ? x : "'" + x.replace(/'/g, "'\\''") + "'")).join(' ');
     if (!fs.existsSync(SIGNER) || !fs.existsSync(TOUCH_BLOB) || !pubText) {
