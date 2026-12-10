@@ -547,7 +547,13 @@ rule 2.
   within 5 s, same command fingerprint — a recycled pid fails), and is the
   caller's **nearest** runtime ancestor. A runtime in between — a nested Claude
   Code (`claude -p` dispatched from a Bash call, `company/dispatch.mjs`) or
-  anything merely named like one — is another session and is refused.
+  anything merely named like one — is another session and is refused. The
+  barrier is deliberately looser than what may be recorded: any ancestor whose
+  command basename is `claude`/`claude.exe` (bare or any path), or whose path
+  contains `/claude-code` or `/.local/share/claude/versions/`, is a boundary.
+  **Limit:** macOS `ps` reports argv[0], so a launcher that spawns a nested
+  runtime with argv0 renamed is invisible to the barrier. Dispatchers
+  (`company/dispatch.mjs`, launchers) must never rename the child's argv0.
 - **Per process, not per conversation.** The anchor is the Claude Code
   *process*, which can outlive a conversation: `/clear` (or any new
   conversation in the same process) keeps the process, so the new conversation
@@ -565,7 +571,8 @@ rule 2.
   staging evidence); transitions to `BLOCKED`, `PAUSED`, `FAILED`,
   `ROLLED_BACK`, `AWAITING_PRODUCTION_APPROVAL`, `DEPLOYED`,
   `PRODUCTION_VERIFIED`; `CLOSED` only from `PRODUCTION_VERIFIED`; `CANCELLED`
-  only with no open findings and not from `REPAIR_REQUIRED`.
+  only with no open findings and not from `REPAIR_REQUIRED` (so it is allowed,
+  e.g., during `VERIFYING` before any finding is recorded).
   Everything else — `plan`; events `finding`, `disposition`, `assigned`,
   `certificate`, `owner-decision`, `verified`; transitions to `PLANNED`,
   `EXECUTING`, `VERIFYING`, `REPAIR_REQUIRED`, `CERTIFIED`, `DEPLOYING`, and

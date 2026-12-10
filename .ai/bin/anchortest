@@ -142,8 +142,15 @@ c('U13 a nested runtime (claude -p from a Bash call) or a spoofed runtime in bet
   t.set(570, { ppid: 510, etimeSec: 4, command: '/usr/local/bin/node' }); // an ordinary dispatcher in between
   t.set(571, { ppid: 570, etimeSec: 0, command: 'node' });
   const nested = own(s, t, 552); const spoof = own(s, t, 562); const plain = own(s, t, 571);
+  // argv0 forms (macOS ps comm= is argv[0]): bare `claude` via PATH, `claude.exe`, the npm native binary path
+  const argv0 = ['claude', 'claude.exe', '/Users/o/.nvm/versions/node/v24/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe'].map((cmd, i) => {
+    const p = 580 + i * 3;
+    t.set(p, { ppid: 570, etimeSec: 4, command: cmd }); t.set(p + 1, { ppid: p, etimeSec: 1, command: '/bin/zsh' }); t.set(p + 2, { ppid: p + 1, etimeSec: 0, command: 'node' });
+    const r = own(s, t, p + 2); return !r.ok && r.exitCode === 13;
+  });
   return !nested.ok && nested.exitCode === 13 && !spoof.ok && spoof.exitCode === 13 && plain.ok && plain.proof === 'anchor' &&
-    L.anchorStatus(s.anchor, 552, t) === 'foreign' && L.anchorStatus(s.anchor, 562, t) === 'foreign';
+    argv0.every(Boolean) && L.anchorStatus(s.anchor, 552, t) === 'foreign' && L.anchorStatus(s.anchor, 562, t) === 'foreign' &&
+    L.anchorStatus(s.anchor, 512, t) === 'ok';
 });
 c('U12 a session with an explicit --pid or a live recorded pid keeps pid ownership (no anchor)', () => {
   const t = fakeTable();
