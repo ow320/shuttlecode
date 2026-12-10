@@ -816,7 +816,7 @@ const DUP_VECTORS = [
 const rawToken2 = (json, key = TEST_P256.privateKey) => { const b = Buffer.from(json).toString('base64url'); return 'foa2.' + b + '.' + OA.lowS(crypto.sign('sha256', Buffer.from(OA.CONTEXT2 + b), { key, dsaEncoding: 'ieee-p1363' })).toString('base64url'); };
 const rawToken1 = (json, key = TEST_KEY.privateKey) => { const b = Buffer.from(json.replace('"v":2', '"v":1')).toString('base64url'); return 'foa1.' + b + '.' + crypto.sign(null, Buffer.from(OA.CONTEXT + b), key).toString('base64url'); };
 // QA774-F2: the scope config is identical in both repositories; forged's tests pin the same digest.
-const SCOPE_SHA256 = 'b4bc40fc24dec73e8ad873cf51710543d51e88400aaa517483761142a642d691';
+const SCOPE_SHA256 = '35287762b245dd439f29bb766baa7b0bf59d19471949c69019c45871035123fa';
 const token2 = (fields, key = TEST_P256.privateKey) => OA.signToken2(OA.buildPayload({ hours: 24, v: 2, ...fields }), key);
 const prodToken2 = (id, sha, extra = {}) => token2({ kind: 'APPROVE_PRODUCTION', workOrder: id, sha, project: 'p', environment: 'production', ...extra });
 const condToken = (id, baseSha, extra = {}, key) => (extra.v === 1 ? token : token2)({ kind: 'APPROVE_PRODUCTION_CONDITIONAL', workOrder: id, baseSha, project: 'p', environment: 'production', ...extra }, key);
@@ -1029,6 +1029,7 @@ c('OT17 the scope config shipped with the tools parses, names every class, and t
   if (sha !== SCOPE_SHA256) console.log('        scope config sha256 ' + sha + ' (pinned ' + SCOPE_SHA256 + '; update both repos together)');
   return sha === SCOPE_SHA256 && denied(['packages/domain/src/pricing.ts', 'src/lib/principals.ts', 'packages/x/tenancy.ts', 'apps/web/receipts/r.tsx', 'packages/domain/src/cancellation.ts',
     'packages/domain/src/benefits.ts', 'packages/domain/src/passes.ts', 'apps/web/next.config.ts'], g) &&
+    denied(['packages/domain/src/registration.ts', 'packages/domain/src/programs/occurrenceCancellation.ts', 'packages/domain/src/bookingState.ts', 'packages/domain/src/people/guardianship.ts', 'packages/domain/src/bookingRecord.ts', 'packages/domain/src/booking.ts', 'packages/domain/src/offering.ts', 'packages/domain/src/service.ts', 'packages/domain/src/schemas.ts', 'packages/domain/src/scheduleSafety.ts', 'packages/domain/src/promotions.ts', 'packages/domain/src/customerProfile.ts', 'packages/domain/src/checkin/admission.ts', 'apps/web/components/coach/ClientActions.tsx'], g) &&
     denied(['functions/src/index.ts', 'src/lib/constants.ts', 'src/lib/square.ts', 'firestore.rules', 'firestore.indexes.json', 'scripts/ship.sh'], icon) &&
     OA.DENY_CLASSES.every((k) => g[k].length > 0) && OA.scopeProblems(p, ['.ai/bin/workorder'], none).length === 1 &&
     OA.scopeProblems(p, ['scripts/deploy/deploy.mjs'], none).length === 1 && OA.scopeProblems(p, ['functions/src/index.ts'], g).length === 1 &&
@@ -1108,7 +1109,9 @@ c('OT20 QA774-F1 a validly signed payload with a duplicate key (sha, workOrder, 
   const smuggled = inject(w, id, { decision: 'APPROVE_PRODUCTION', sha: h, approvalToken: rawToken2(DUP_VECTORS[0].json.split('WO-0774').join(id).split('aaaa').join(h.slice(0, 4))) });
   // A canonical re-signing of the same payload verifies: the refusal is about the form, not the key.
   const canon = rawToken2(JSON.stringify(JSON.parse(DUP_VECTORS[0].json)));
-  return lib.every((v) => !v.ok && /canonical/.test(v.problems.join())) && rec.status === 2 && /canonical/.test(rec.stdout) && refused(deploying(w, id, smuggled), /canonical/) &&
+  // The form is reported even when no key is pinned at all (it is the reason the token can never authorize).
+  const noPins = OA.verifyToken(rawToken2(DUP_VECTORS[0].json), { trustedKeyText: null, trustedP256KeyText: null });
+  return lib.every((v) => !v.ok && /canonical/.test(v.problems.join())) && /canonical/.test(noPins.problems.join()) && rec.status === 2 && /canonical/.test(rec.stdout) && refused(deploying(w, id, smuggled), /canonical/) &&
     OA.verifyToken(canon, { trustedP256KeyText: TEST_P256_PUB, now: new Date('2026-12-09T12:00:00Z') }).ok;
 });
 c('OT21 QA774-F7 the high-S twin of a valid foa2 signature (which raw ECDSA accepts) is refused', (w) => {

@@ -107,7 +107,21 @@
         "packages/domain/src/membership*",
         "packages/domain/src/memberships/**",
         "functions-facility/**",
-        "packages/facility-server/**"
+        "packages/facility-server/**",
+        "packages/domain/src/registration.ts",
+        "packages/domain/src/programs/occurrenceCancellation.ts",
+        "packages/domain/src/bookingState.ts",
+        "packages/domain/src/people/guardianship.ts",
+        "packages/domain/src/bookingRecord.ts",
+        "packages/domain/src/booking.ts",
+        "packages/domain/src/offering.ts",
+        "packages/domain/src/service.ts",
+        "packages/domain/src/schemas.ts",
+        "packages/domain/src/scheduleSafety.ts",
+        "packages/domain/src/promotions.ts",
+        "packages/domain/src/customerProfile.ts",
+        "packages/domain/src/checkin/admission.ts",
+        "apps/web/components/coach/ClientActions.tsx"
       ]
     },
     "icon-badminton": {

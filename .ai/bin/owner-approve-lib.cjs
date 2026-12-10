@@ -169,7 +169,9 @@ function verifyToken(token, { trustedKeyText, trustedP256KeyText, expect = {}, n
   const problems = [];
   const d = decodeToken(token);
   if (d.error) {
-    if (!publicKeyOf(trustedKeyText)) return { ok: false, problems: ['no trusted Owner approval key is pinned (' + (trustedKeyText ? 'the pinned key is not an ed25519 public key' : 'missing') + ')'], payload: null };
+    // A recognizable token that fails on its form reports that (QA774 note 4); only an unrecognizable string with no pin
+    // reports the missing pin, as before.
+    if (!/^foa[12]\./.test(String(token || '').trim()) && !publicKeyOf(trustedKeyText)) return { ok: false, problems: ['no trusted Owner approval key is pinned (' + (trustedKeyText ? 'the pinned key is not an ed25519 public key' : 'missing') + ')'], payload: null };
     return { ok: false, problems: [d.error], payload: null };
   }
   let key; let good = false;
