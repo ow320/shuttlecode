@@ -555,6 +555,9 @@ rule 2.
 - **Anchor dies** (app or CLI restart): anchor proof fails closed. The token
   still works, and a token-proven `claim` or `heartbeat` re-anchors the session
   to the caller's runtime.
+- **`--pid` keeps pid ownership.** A session created with `--pid` (a
+  dispatcher), or one whose recorded pid is still alive, gets no anchor: it
+  would open the session to every process under the caller's runtime.
 - **Upgrade, never adoption.** Only a call that proved ownership by token, self
   or parent may add an anchor to an existing rule-2 session (stamping it
   rule 3), and never replaces an anchor that is still alive. A dead recorded

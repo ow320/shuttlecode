@@ -1071,9 +1071,13 @@ function newOwnerToken() { return crypto.randomBytes(18).toString('base64url'); 
  * or null to leave it as it is. A new session gets the caller's anchor; an
  * existing rule >= 2 session gets one only on a strong proof and only when it
  * has none or its anchor is dead/recycled. Legacy (< 2) sessions are never touched.
+ * A session that names its owner process (`--pid`, a dispatcher) or whose
+ * recorded pid is still alive keeps pid-based ownership: it gets no anchor,
+ * which would open it to every process under the caller's runtime.
  */
-function anchorToRecord(session, own, table, callerPid = process.pid) {
+function anchorToRecord(session, own, table, callerPid = process.pid, opts = {}) {
   if (!own || !own.ok || !ANCHOR_UPGRADE_PROOFS.has(own.proof)) return null;
+  if (opts.explicitPid || own.recordedLive) return null;
   if (session) {
     if (!(Number(session.ownershipRule) >= 2) || TERMINAL_SESSION_STATUS.has(session.status)) return null;
     if (session.anchor && Number(session.ownershipRule) >= ANCHOR_RULE) {
@@ -1334,7 +1338,7 @@ function acquireClaim(request) {
     // live session (see sessionOwnership).
     let ownershipRule = session ? session.ownershipRule : OWNERSHIP_RULE;
     // WO-0775: the one sanctioned upgrade -- the proven owner records its anchor.
-    const anchor = anchorToRecord(session, own, table);
+    const anchor = anchorToRecord(session, own, table, process.pid, { explicitPid: request.pid != null });
     if (anchor) {
       merged.anchor = anchor;
       ownershipRule = Math.max(Number(ownershipRule) || 0, ANCHOR_RULE);

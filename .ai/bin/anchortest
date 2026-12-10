@@ -132,6 +132,14 @@ c('U11 the token upgrades its own session; a live anchor is never replaced; lega
   const leg = L.anchorToRecord(legacy, own(legacy, t, 512, 'tok-l'), () => t, 512);
   return up && up.pid === 500 && keep === null && re && re.pid === 600 && leg === null;
 });
+c('U12 a session with an explicit --pid or a live recorded pid keeps pid ownership (no anchor)', () => {
+  const t = fakeTable();
+  const fresh = L.anchorToRecord(null, { ok: true, proof: 'new-session', recordedLive: false }, () => t, 512);
+  const withPid = L.anchorToRecord(null, { ok: true, proof: 'new-session', recordedLive: false }, () => t, 512, { explicitPid: true });
+  const s = { sessionId: 's-20261209-0006-disp', status: 'ACTIVE', pid: 501, ownershipRule: 3, ownerTokenHash: L.tokenHash('tok-d') };
+  const liveTok = L.anchorToRecord(s, { ok: true, proof: 'token', recordedLive: true }, () => t, 512);
+  return fresh && fresh.pid === 500 && withPid === null && liveTok === null;
+});
 
 // ---- E: end to end with fake runtimes --------------------------------------
 const BIN = __dirname;
