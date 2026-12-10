@@ -851,10 +851,11 @@ function parseEtime(s) {
 function processTable() {
   const table = new Map();
   try {
-    const raw = execFileSync('ps', ['-eo', 'pid=,ppid=,etime='], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    // comm= last: on macOS it is the executable's full path, which may contain spaces.
+    const raw = execFileSync('ps', ['-eo', 'pid=,ppid=,etime=,comm='], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
     for (const line of raw.split('\n')) {
-      const m = line.trim().match(/^(\d+)\s+(\d+)\s+(\S+)$/);
-      if (m) table.set(Number(m[1]), { ppid: Number(m[2]), etimeSec: parseEtime(m[3]) });
+      const m = line.trim().match(/^(\d+)\s+(\d+)\s+(\S+)(?:\s+(.*))?$/);
+      if (m) table.set(Number(m[1]), { ppid: Number(m[2]), etimeSec: parseEtime(m[3]), command: m[4] || '' });
     }
   } catch { /* no ps: ancestry unknown, which only ever makes the check stricter */ }
   return table;
@@ -870,6 +871,93 @@ function ancestryOf(pid, table) {
     cur = row.ppid;
   }
   return out;
+}
+
+// ---- session anchor (WO-0775) --------------------------------------------
+// Claude Code runs every Bash tool call in a fresh, short-lived shell, so the
+// pid `claim` records is gone a moment later and only the one-time owner token
+// could prove ownership afterwards. The ANCHOR is the long-lived agent runtime
+// above the caller: the nearest ancestor that is a Claude Code process. One
+// Claude Code session = one such process; every shell, tool call and subagent
+// of that session descends from it, and a different Claude Code session has a
+// different one. Matched conservatively (an executable named exactly `claude`
+// in a claude-code install, or the `claude` CLI); the desktop app (`Claude`)
+// is never an anchor. AI_SESSION_ANCHOR=off records none (tests, opt-out).
+function isAgentRuntime(command) {
+  const cmd = String(command || '');
+  if (cmd.split('/').pop() === 'claude') return /\/claude-code[^/]*\//.test(cmd) || /\/bin\/claude$/.test(cmd);
+  return /\/\.local\/share\/claude\/versions\/[^/]+$/.test(cmd);
+}
+const anchorFingerprint = (command) => crypto.createHash('sha256').update(String(command)).digest('hex').slice(0, 16);
+/** The nearest Claude Code ancestor of `pid`, as an anchor record, or null. */
+function findAnchor(pid, table, nowMs = Date.now()) {
+  if (String(process.env.AI_SESSION_ANCHOR || '').toLowerCase() === 'off') return null;
+  // Record only the caller's NEAREST boundary, and only if it is recordable. A
+  // nested runtime seen as bare `claude`/`claude.exe` is a boundary but not
+  // recordable: then record nothing (token fallback) -- never the OUTER runtime,
+  // which would let the outer session act as this one and lock this one out.
+  const b = nearestBoundary(pid, table);
+  const r = nearestRuntime(pid, table, nowMs);
+  return r && r.pid === b ? r : null;
+}
+// The barrier, deliberately LOOSER than isAgentRuntime (which decides what may be
+// RECORDED as an anchor). macOS `ps comm=` is argv[0], so a nested runtime started
+// via PATH shows as bare `claude` or `claude.exe` (npm native binary). Any such
+// process between the caller and the anchor is another session: fail closed.
+function isRuntimeBoundary(command) {
+  const cmd = String(command || '');
+  return /^claude(\.exe)?$/i.test(cmd.split('/').pop()) || cmd.includes('/claude-code') || cmd.includes('/.local/share/claude/versions/');
+}
+/** The nearest ancestor of `pid` that is a runtime boundary (loose predicate), or null. */
+function nearestBoundary(pid, table) {
+  const seen = new Set();
+  let cur = table.has(pid) ? table.get(pid).ppid : null;
+  for (let i = 0; i < 256 && cur && cur > 1 && !seen.has(cur); i++) {
+    seen.add(cur);
+    const row = table.get(cur);
+    if (!row) return null;
+    if (isRuntimeBoundary(row.command)) return cur;
+    cur = row.ppid;
+  }
+  return null;
+}
+/** Env-independent: the nearest ancestor of `pid` that is a recordable agent runtime (strict). */
+function nearestRuntime(pid, table, nowMs = Date.now()) {
+  const seen = new Set();
+  let cur = table.has(pid) ? table.get(pid).ppid : null;
+  for (let i = 0; i < 256 && cur && cur > 1 && !seen.has(cur); i++) {
+    seen.add(cur);
+    const row = table.get(cur);
+    if (!row) return null;
+    if (isAgentRuntime(row.command) && row.etimeSec != null) {
+      return { pid: cur, startedAt: new Date(nowMs - row.etimeSec * 1000).toISOString(), fingerprint: anchorFingerprint(row.command), runtime: 'claude-code' };
+    }
+    cur = row.ppid;
+  }
+  return null;
+}
+/**
+ * State of a recorded anchor for a caller: 'ok' (alive, same process, and the
+ * caller's NEAREST runtime ancestor), 'foreign' (alive, same process, but not
+ * the caller's nearest runtime -- an unrelated caller, or one under a nested or
+ * spoofed runtime in between, e.g. `claude -p` dispatched from a Bash call:
+ * that is another Claude Code session), 'dead', or 'recycled' (the pid now
+ * belongs to another process).
+ */
+function anchorStatus(anchor, callerPid, table, nowMs = Date.now()) {
+  const apid = Number(anchor && anchor.pid) || 0;
+  if (apid <= 1) return 'dead';
+  const row = table.get(apid);
+  // Not in the table: if it still answers kill(0) the table is incomplete, so
+  // treat it as alive but unproven (never as proof).
+  if (!row) return processAlive(apid) ? 'foreign' : 'dead';
+  const recordedStart = Date.parse(anchor.startedAt || '');
+  if (row.etimeSec == null || !Number.isFinite(recordedStart)) return 'recycled';
+  if (Math.abs(nowMs - row.etimeSec * 1000 - recordedStart) > PID_RECYCLE_SLACK_MS) return 'recycled';
+  if (anchor.fingerprint && row.command != null && anchorFingerprint(row.command) !== anchor.fingerprint) return 'recycled';
+  // ok only if the anchor is the caller's nearest runtime boundary (loose), and
+  // is itself still a recordable runtime with the recorded fingerprint.
+  return nearestBoundary(callerPid, table) === apid && isAgentRuntime(row.command) ? 'ok' : 'foreign';
 }
 
 function mutexDir() { return path.join(AI_DIR, 'runtime', 'claim-mutex'); }
@@ -980,6 +1068,23 @@ function sameClaim(a, b) {
 // --pid, which any caller can type. The rule is stamped on the session at
 // creation, so live sessions are never moved to a stricter rule mid-work.
 //
+// Rule 3 (WO-0775) adds the ANCHOR (see findAnchor): a session created under
+// it -- or a rule-2 session whose owner proved itself with its token, self or
+// parent -- records the Claude Code process it runs under. Afterwards:
+//
+//   4. the recorded anchor is alive, is the same process (start time within
+//      PID_RECYCLE_SLACK_MS and command fingerprint), and is an ancestor of
+//      this process: proof 'anchor'. Every shell, tool call and subagent of
+//      that Claude Code session is its delegate and passes; another Claude
+//      Code session has another anchor and does not.
+//   5. while the anchor is alive, rule 1 no longer applies: a dead recorded
+//      pid does not open the session to a caller outside the anchor.
+//
+// A dead or recycled anchor proves nothing (the token still does). Only an
+// ownership-proven call (token, self, parent) may add or replace an anchor,
+// and never one that is still alive: a session that lost its token and its
+// anchor is not adopted -- start a new session.
+//
 // Anything else is refused with SESSION_NOT_OWNED (exit 13). This is a guard
 // against accidental reuse -- a copied command, a stale env var -- not a
 // security boundary: the token's hash sits in a world-readable file and any
@@ -987,11 +1092,37 @@ function sameClaim(a, b) {
 const SESSION_STATUSES_WAITING = new Set(['WAITING', 'BLOCKED']);
 // 2 = the strict rule below: caller or direct parent, or the token. Sessions
 // without it (created before it existed, token or not) keep ancestry.
-const OWNERSHIP_RULE = 2;
+// 3 = rule 2 plus the anchor (identical to 2 while no anchor is recorded).
+const OWNERSHIP_RULE = 3;
+const ANCHOR_RULE = 3;
+// Proofs strong enough to record or replace an anchor. Never 'recorded-pid-gone'.
+const ANCHOR_UPGRADE_PROOFS = new Set(['new-session', 'token', 'self', 'parent']);
 const PID_RECYCLE_SLACK_MS = 5000;
 const tokenHash = (t) => crypto.createHash('sha256').update(String(t)).digest('hex');
 
 function newOwnerToken() { return crypto.randomBytes(18).toString('base64url'); }
+
+/**
+ * The anchor to record on `session` after an ownership check `own` succeeded,
+ * or null to leave it as it is. A new session gets the caller's anchor; an
+ * existing rule >= 2 session gets one only on a strong proof and only when it
+ * has none or its anchor is dead/recycled. Legacy (< 2) sessions are never touched.
+ * A session that names its owner process (`--pid`, a dispatcher) or whose
+ * recorded pid is still alive keeps pid-based ownership: it gets no anchor,
+ * which would open it to every process under the caller's runtime.
+ */
+function anchorToRecord(session, own, table, callerPid = process.pid, opts = {}) {
+  if (!own || !own.ok || !ANCHOR_UPGRADE_PROOFS.has(own.proof)) return null;
+  if (opts.explicitPid || own.recordedLive) return null;
+  if (session) {
+    if (!(Number(session.ownershipRule) >= 2) || TERMINAL_SESSION_STATUS.has(session.status)) return null;
+    if (session.anchor && Number(session.ownershipRule) >= ANCHOR_RULE) {
+      const st = anchorStatus(session.anchor, callerPid, table());
+      if (st === 'ok' || st === 'foreign') return null;
+    }
+  }
+  return findAnchor(callerPid, table());
+}
 
 /**
  * Decide whether `request` ({ pid, ownerToken }) may act as `session`.
@@ -1013,6 +1144,8 @@ function sessionOwnership(session, request, ctx, opts) {
   // created. Changing the rule underneath a live session would lock it out of
   // its own record mid-work, so only sessions created under rule 2 get it.
   const strict = Number(session.ownershipRule) >= 2;
+  const callerPid = (ctx && ctx.callerPid) || process.pid;
+  const callerPpid = (ctx && ctx.callerPpid) || process.ppid;
   let recordedLive = false;
   if (recorded && recorded > 1 && processAlive(recorded)) {
     recordedLive = true;
@@ -1028,13 +1161,27 @@ function sessionOwnership(session, request, ctx, opts) {
   // The environment token counts as proof for an existing session only.
   const token = request.ownerToken || process.env.AI_SESSION_TOKEN || null;
   const tokenOk = !!(token && session.ownerTokenHash && tokenHash(token) === session.ownerTokenHash);
-  if (!recordedLive) return { ok: true, proof: tokenOk ? 'token' : 'recorded-pid-gone', recordedLive };
-  if (tokenOk) return { ok: true, proof: 'token', recordedLive };
-  if (recorded > 1 && recorded === process.ppid) return { ok: true, proof: 'parent', recordedLive };
+  const anchor = Number(session.ownershipRule) >= ANCHOR_RULE && session.anchor
+    ? anchorStatus(session.anchor, callerPid, ctx.table()) : null;
+  const anchorLive = anchor === 'ok' || anchor === 'foreign';
+  if (tokenOk) return { ok: true, proof: 'token', recordedLive, anchor };
+  // parent before anchor: a stronger proof is never reported as the weaker one.
+  if (recordedLive && recorded > 1 && recorded === callerPpid) return { ok: true, proof: 'parent', recordedLive, anchor };
+  if (anchor === 'ok') return { ok: true, proof: 'anchor', recordedLive, anchor };
+  if (!recordedLive && !anchorLive) return { ok: true, proof: 'recorded-pid-gone', recordedLive, anchor };
   const legacy = !strict;
-  if (legacy && recorded > 1) {
+  if (legacy && recordedLive && recorded > 1) {
     if (request.pid != null && Number(request.pid) === recorded) return { ok: true, proof: 'pid', recordedLive };
-    if (ancestryOf(process.pid, ctx.table()).has(recorded)) return { ok: true, proof: 'ancestry', recordedLive };
+    if (ancestryOf(callerPid, ctx.table()).has(recorded)) return { ok: true, proof: 'ancestry', recordedLive };
+  }
+  if (!recordedLive) {
+    return {
+      ok: false, result: 'SESSION_NOT_OWNED', exitCode: 13,
+      error: 'session ' + session.sessionId + ' belongs to the live Claude Code process ' + session.anchor.pid +
+        ', which is not an ancestor of this process' +
+        (token ? ', and the owner token presented does not match' : ', and no owner token was presented') +
+        '. Use your own session (omit --session to mint one), or pass --owner-token / AI_SESSION_TOKEN if this really is that session.',
+    };
   }
   return {
     ok: false, result: 'SESSION_NOT_OWNED', exitCode: 13,
@@ -1102,10 +1249,11 @@ function acquireClaim(request) {
   const sessionFile = path.join(AI_DIR, 'sessions', request.sessionId + '.json');
   let _table = null;
   const table = () => _table || (_table = processTable());
-  try {
-    const pre = JSON.parse(fs.readFileSync(sessionFile, 'utf8'));
-    if (pre && pre.pid && pre.pid !== process.pid && pre.pid !== process.ppid && processAlive(pre.pid)) table();
-  } catch { /* no record yet */ }
+  let pre = null;
+  try { pre = JSON.parse(fs.readFileSync(sessionFile, 'utf8')); } catch { /* no record yet */ }
+  // Also needed to find (or check) the session's anchor (WO-0775).
+  if (!pre || pre.anchor || Number(pre.ownershipRule) >= 2 ||
+    (pre.pid && pre.pid !== process.pid && pre.pid !== process.ppid && processAlive(pre.pid))) table();
 
   // --- critical section ---------------------------------------------------
   let mutex;
@@ -1225,7 +1373,13 @@ function acquireClaim(request) {
     if (ownerTokenHash) merged.ownerTokenHash = ownerTokenHash;
     // The ownership rule is fixed at creation and never upgraded underneath a
     // live session (see sessionOwnership).
-    const ownershipRule = session ? session.ownershipRule : OWNERSHIP_RULE;
+    let ownershipRule = session ? session.ownershipRule : OWNERSHIP_RULE;
+    // WO-0775: the one sanctioned upgrade -- the proven owner records its anchor.
+    const anchor = anchorToRecord(session, own, table, process.pid, { explicitPid: request.pid != null });
+    if (anchor) {
+      merged.anchor = anchor;
+      ownershipRule = Math.max(Number(ownershipRule) || 0, ANCHOR_RULE);
+    } else if (session && session.anchor) merged.anchor = session.anchor;
     if (ownershipRule != null) merged.ownershipRule = ownershipRule;
     const pidRecordedAt = pidChanged ? ts : (session && session.pidRecordedAt) || null;
     if (pidRecordedAt) merged.pidRecordedAt = pidRecordedAt;
@@ -1241,6 +1395,7 @@ function acquireClaim(request) {
       exitCode: 0, sessionId: request.sessionId, workOrder: merged.workOrder, txId,
       locks: acquired, mutexRecovered: mutex.recovered || null,
       ownership: own.proof,
+      ...(merged.anchor ? { anchor: merged.anchor } : {}),
       ...(ownerToken ? { ownerToken } : {}),
     };
   } catch (err) {
@@ -1449,7 +1604,7 @@ module.exports = {
   get AI_DIR() { return AI_DIR; }, setAiDir, ROOT, STALE_MINUTES, MUTATING, MODES, TERMINAL_SESSION_STATUS,
   MUTEX_TIMEOUT_MS, MUTEX_STALE_SECONDS,
   atomicWriteJson, acquireMutex, releaseMutex, tryRecoverMutex, mutexDir, processAlive, sleepSync,
-  OWNERSHIP_RULE, acquireClaim, releaseClaim, lockIdFor, sameClaim, rollback, sessionOwnership, tokenHash,
+  OWNERSHIP_RULE, ANCHOR_RULE, findAnchor, nearestRuntime, nearestBoundary, isRuntimeBoundary, anchorStatus, anchorToRecord, isAgentRuntime, anchorFingerprint, acquireClaim, releaseClaim, lockIdFor, sameClaim, rollback, sessionOwnership, tokenHash,
   processTable, ancestryOf, parseEtime,
   readJsonDir, loadState, ageMinutes, liveness,
   coordinationOverreach, TOOL_MANAGED, SHARED_RECORDS,

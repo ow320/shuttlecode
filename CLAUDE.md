@@ -92,6 +92,10 @@ The full protocol (schemas, lock modes, the conflict matrix, atomicity, crash re
 - A long stable-tree check blocks writes in that repo. Do not edit underneath another session's evidence. Do not read
   a red suite as a product defect until you know it held the tree.
 - **A successful claim is never authority.** Authorization first, coordination second, execution third.
+- **Instant interaction is part of done in every Forged product and client repo** (Owner 2026-12-10, WO-0782),
+  including ICON, Technic and anything new: `forged/docs/FORGED-INSTANT-INTERACTION-STANDARD.md` (rules,
+  operation categories A–D, budgets, definition of done) and `forged/docs/performance/PORTFOLIO.md` (status, gaps,
+  shared mechanisms). Read both before planning a user-facing change.
 
 ## Authority and operating model (WO-0067, WO-0709, Owner 2026-12-02/03)
 

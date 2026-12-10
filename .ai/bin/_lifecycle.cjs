@@ -124,7 +124,7 @@ function checkAnchor(aiDir, id, events, record) {
 }
 
 /** Append one event. Caller holds the coordination mutex. Returns the event. */
-function appendEvent(aiDir, id, events, type, session, data, idempotencyKey) {
+function appendEvent(aiDir, id, events, type, session, data, idempotencyKey, meta) {
   if (idempotencyKey) {
     const dup = events.find((e) => e.key === idempotencyKey);
     if (dup && dup.type !== type) throw new Error('--key ' + idempotencyKey + ' was already used by event ' + dup.seq + ' (' + dup.type + ')');
@@ -133,7 +133,9 @@ function appendEvent(aiDir, id, events, type, session, data, idempotencyKey) {
   const file = eventsFile(aiDir, id);
   const last = events.length ? sha256(fs.readFileSync(file, 'utf8').split('\n').filter((l) => l.length).pop()) : null;
   const e = { seq: events.length + 1, at: new Date().toISOString(), wo: id, type, session, data: data || {}, prev: last,
-    ...(idempotencyKey ? { key: idempotencyKey } : {}) };
+    ...(idempotencyKey ? { key: idempotencyKey } : {}),
+    // WO-0775: how the writer proved it was `session` (token/self/parent/pid/ancestry/anchor). Additive; the chain hashes the line.
+    ...(meta && meta.proof ? { proof: meta.proof } : {}) };
   const fd = fs.openSync(file, 'a');
   try { fs.writeSync(fd, JSON.stringify(e) + '\n'); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
   events.push(e);

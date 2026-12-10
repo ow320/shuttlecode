@@ -52,7 +52,8 @@ const deploys = holding.filter((k) => k.mode === 'DEPLOY');
 
 // Unregistered activity: real work with no coordination record. Reported as
 // UNKNOWN. Never reclassified, never cleaned up automatically.
-const registeredPids = new Set(active.map((s) => s.pid).filter((p) => typeof p === 'number'));
+// WO-0775: a session's anchor is its Claude Code process, so that process is registered activity.
+const registeredPids = new Set(active.flatMap((s) => [s.pid, s.anchor && s.anchor.pid]).filter((p) => typeof p === 'number'));
 const unknownProcesses = L.claudePids().filter((p) => !registeredPids.has(p.pid));
 const lockedRepos = new Set(holding.map((k) => k.repo));
 const unknownDirty = repos.filter((r) => r.dirtyCount > 0 && !lockedRepos.has(r.repo));

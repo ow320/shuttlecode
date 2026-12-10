@@ -40,6 +40,7 @@ function world() {
 function session(w, id, o = {}) {
   fs.writeFileSync(path.join(w.ai, 'sessions', id + '.json'), JSON.stringify({
     sessionId: id, agent: 'fixture', role: 'engineer', pid: o.pid === undefined ? deadPid() : o.pid,
+    ...(o.anchorPid ? { ownershipRule: 3, anchor: { pid: o.anchorPid, startedAt: iso(40 * DAY), fingerprint: 'x', runtime: 'claude-code' } } : {}),
     workOrder: o.wo || 'WO-9001', status: o.status || 'ACTIVE', startedAt: iso(40 * DAY),
     heartbeatAt: iso(o.hbAgo === undefined ? 30 * DAY : o.hbAgo), claimedPaths: [], waitingOn: null,
   }, null, 2));
@@ -98,6 +99,12 @@ c('E2 --min-days below 14 is refused (exit 2)', (w) => reap(w, ['--min-days', '7
 c('E3 live recorded pid -> UNKNOWN', (w) => {
   session(w, S, { pid: process.pid }); lock(w, S, 'k1');
   return verdict(w, S) === 'UNKNOWN';
+});
+c('E3 dead pid but live anchor (WO-0775) -> UNKNOWN; dead anchor -> DEAD_EVIDENCED', (w) => {
+  session(w, S, { anchorPid: process.pid }); lock(w, S, 'k1');
+  const live = verdict(w, S);
+  session(w, S, { anchorPid: deadPid() });
+  return live === 'UNKNOWN' && verdict(w, S) === 'DEAD_EVIDENCED';
 });
 c('E4 DEPLOY lock -> UNKNOWN', (w) => {
   session(w, S); lock(w, S, 'k1', { mode: 'DEPLOY' });

@@ -1,0 +1,386 @@
+#!/usr/bin/env node
+'use strict';
+// Session-anchor tests (WO-0775): ownership rule 3. Two parts:
+//
+//   U  the ownership decision against a FAKE process table, in process;
+//   E  end to end: two fake Claude Code runtimes (a `claude` symlink to node in
+//      a claude-code/ directory) each run `claim` / `workorder` / `heartbeat` in
+//      fresh short-lived shells, exactly as Claude Code runs Bash tool calls.
+//
+// Disposable fixtures in os.tmpdir() only; nothing live is read or written.
+//
+//   .ai/bin/anchortest     exit 0 all passed | 1 failures
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { spawn, spawnSync, execFileSync } = require('child_process');
+const L = require('./_lib.cjs');
+
+const STRONG = new Set(['self', 'token', 'parent', 'pid', 'ancestry', 'anchor']); // mirrors workorder STRONG_PROOF
+const deadPid = () => spawnSync('/usr/bin/true').pid; // exited and reaped: not alive
+const DESKTOP = '/Applications/Claude.app/Contents/MacOS/Claude';
+const RUNTIME = '/Users/x/Library/Application Support/Claude/claude-code/2.1.335/b86f/claude.app/Contents/MacOS/claude';
+
+// A fake table: desktop app 400; Claude Code session A = 500 (shells 501, 511;
+// callers 502, 512); session B = 600 (shell 601, caller 602). Lone shell 701
+// under the desktop app only.
+function fakeTable(over = {}) {
+  const t = new Map([
+    [400, { ppid: 1, etimeSec: 90000, command: DESKTOP }],
+    [500, { ppid: 400, etimeSec: 3600, command: RUNTIME }],
+    [501, { ppid: 500, etimeSec: 1, command: '/bin/zsh' }],
+    [502, { ppid: 501, etimeSec: 0, command: '/usr/local/bin/node' }],
+    [511, { ppid: 500, etimeSec: 1, command: '/bin/zsh' }],
+    [512, { ppid: 511, etimeSec: 0, command: '/usr/local/bin/node' }],
+    [600, { ppid: 400, etimeSec: 1800, command: RUNTIME }],
+    [601, { ppid: 600, etimeSec: 1, command: '/bin/zsh' }],
+    [602, { ppid: 601, etimeSec: 0, command: '/usr/local/bin/node' }],
+    [701, { ppid: 400, etimeSec: 1, command: '/bin/zsh' }],
+    [702, { ppid: 701, etimeSec: 0, command: '/usr/local/bin/node' }],
+  ]);
+  for (const [k, v] of Object.entries(over)) { if (v === null) t.delete(Number(k)); else t.set(Number(k), { ...t.get(Number(k)), ...v }); }
+  return t;
+}
+const ctxFor = (table, callerPid) => ({ table: () => table, callerPid, callerPpid: table.get(callerPid) ? table.get(callerPid).ppid : 0 });
+function anchoredSession(table, extra = {}) {
+  const anchor = L.findAnchor(502, table);
+  return { sessionId: 's-20261209-0001-anch', status: 'ACTIVE', pid: deadPid(), pidRecordedAt: new Date().toISOString(),
+    ownershipRule: 3, ownerTokenHash: L.tokenHash('tok-a'), anchor, ...extra };
+}
+const own = (s, table, caller, token) => L.sessionOwnership(s, { ownerToken: token || null }, ctxFor(table, caller), {});
+
+const cases = [];
+const c = (name, fn) => cases.push({ name, fn });
+delete process.env.AI_SESSION_TOKEN;
+delete process.env.AI_SESSION_ANCHOR;
+
+// ---- U: decision logic ---------------------------------------------------
+c('U1 the anchor is the nearest Claude Code ancestor, never the desktop app', () => {
+  const t = fakeTable();
+  const a = L.findAnchor(502, t);
+  const startOk = Math.abs(Date.parse(a.startedAt) - (Date.now() - 3600e3)) < 2000;
+  return a.pid === 500 && startOk && a.fingerprint === L.anchorFingerprint(RUNTIME) && L.findAnchor(602, t).pid === 600 &&
+    L.findAnchor(702, t) === null && !L.isAgentRuntime(DESKTOP) && !L.isAgentRuntime('/usr/local/bin/node') &&
+    !L.isAgentRuntime('/tmp/evil/claude') && L.isAgentRuntime('/Users/x/.local/bin/claude') && L.isAgentRuntime(RUNTIME);
+});
+c('U2 AI_SESSION_ANCHOR=off records no anchor', () => {
+  process.env.AI_SESSION_ANCHOR = 'off';
+  try { return L.findAnchor(502, fakeTable()) === null; } finally { delete process.env.AI_SESSION_ANCHOR; }
+});
+c('U3 a sibling shell under the same anchor proves ownership (proof anchor)', () => {
+  const t = fakeTable(); const s = anchoredSession(t);
+  const r = own(s, t, 512);
+  return r.ok && r.proof === 'anchor' && STRONG.has(r.proof);
+});
+c('U4 a caller under a different Claude Code process is SESSION_NOT_OWNED', () => {
+  const t = fakeTable(); const s = anchoredSession(t);
+  const r = own(s, t, 602); const r2 = own(s, t, 702);
+  return !r.ok && r.exitCode === 13 && r.result === 'SESSION_NOT_OWNED' && /Claude Code process 500/.test(r.error) && !r2.ok && r2.exitCode === 13;
+});
+c('U5 a recycled anchor pid (start time or command differs) proves nothing', () => {
+  const t0 = fakeTable(); const s = anchoredSession(t0);
+  const late = own(s, fakeTable({ 500: { etimeSec: 60 } }), 512);
+  const other = own(s, fakeTable({ 500: { command: '/Users/x/claude-code/9.9.9/claude' } }), 512);
+  return [late, other].every((r) => r.proof !== 'anchor' && !STRONG.has(r.proof));
+});
+c('U6 a dead anchor fails closed; the owner token still works', () => {
+  const t0 = fakeTable(); const s = anchoredSession(t0, { anchor: { ...L.findAnchor(502, t0), pid: deadPid() } });
+  const t = fakeTable();
+  const bare = own(s, t, 512); const tok = own(s, t, 602, 'tok-a'); const wrong = own(s, t, 512, 'nope');
+  return bare.proof !== 'anchor' && !STRONG.has(bare.proof) && tok.ok && tok.proof === 'token' && !STRONG.has(wrong.proof);
+});
+c('U7 the token works from anywhere, even under a foreign live anchor', () => {
+  const t = fakeTable(); const s = anchoredSession(t);
+  const r = own(s, t, 602, 'tok-a');
+  return r.ok && r.proof === 'token';
+});
+c('U8 rule-2 sessions are unchanged: an anchor field on them is ignored', () => {
+  const t = fakeTable(); const s = anchoredSession(t, { ownershipRule: 2 });
+  const sibling = own(s, t, 512); const foreign = own(s, t, 602);
+  // as before WO-0775: recorded pid gone -> weak proof only, for any caller
+  return sibling.ok && sibling.proof === 'recorded-pid-gone' && foreign.ok && foreign.proof === 'recorded-pid-gone' && !STRONG.has(sibling.proof);
+});
+c('U9 rule-2 session with a live recorded pid still refuses an unrelated caller', () => {
+  const child = spawn('/bin/sleep', ['30']);
+  try {
+    const t = fakeTable(); t.set(child.pid, { ppid: process.pid, etimeSec: 0, command: '/bin/sleep' });
+    const s = { sessionId: 's-20261209-0002-lgcy', status: 'ACTIVE', pid: child.pid, pidRecordedAt: new Date(Date.now() + 60e3).toISOString(), ownershipRule: 2, ownerTokenHash: L.tokenHash('tok-b') };
+    const r = own(s, t, 512);
+    return !r.ok && r.exitCode === 13;
+  } finally { child.kill(); }
+});
+c('U10 no adoption without proof: weak or anchor proofs never (re)anchor a session', () => {
+  const t = fakeTable();
+  const lost = { sessionId: 's-20261209-0003-lost', status: 'ACTIVE', pid: deadPid(), ownershipRule: 2, ownerTokenHash: L.tokenHash('gone') };
+  const weak = own(lost, t, 512);
+  const deadAnch = anchoredSession(t, { anchor: { ...L.findAnchor(502, t), pid: deadPid() } });
+  const weak2 = own(deadAnch, t, 602);
+  return weak.proof === 'recorded-pid-gone' && L.anchorToRecord(lost, weak, () => t, 512) === null &&
+    weak2.proof === 'recorded-pid-gone' && L.anchorToRecord(deadAnch, weak2, () => t, 602) === null &&
+    L.anchorToRecord(lost, { ok: true, proof: 'anchor' }, () => t, 512) === null;
+});
+c('U11 the token upgrades its own session; a live anchor is never replaced; legacy (<2) untouched', () => {
+  const t = fakeTable();
+  const r2 = { sessionId: 's-20261209-0004-upgr', status: 'ACTIVE', pid: deadPid(), ownershipRule: 2, ownerTokenHash: L.tokenHash('tok-u') };
+  const up = L.anchorToRecord(r2, own(r2, t, 512, 'tok-u'), () => t, 512);
+  const live = anchoredSession(t);
+  const keep = L.anchorToRecord(live, own(live, t, 602, 'tok-a'), () => t, 602);
+  const deadAnch = anchoredSession(t, { anchor: { ...L.findAnchor(502, t), pid: deadPid() } });
+  const re = L.anchorToRecord(deadAnch, own(deadAnch, t, 602, 'tok-a'), () => t, 602);
+  const legacy = { sessionId: 's-20261209-0005-old1', status: 'ACTIVE', pid: deadPid(), ownerTokenHash: L.tokenHash('tok-l') };
+  const leg = L.anchorToRecord(legacy, own(legacy, t, 512, 'tok-l'), () => t, 512);
+  return up && up.pid === 500 && keep === null && re && re.pid === 600 && leg === null;
+});
+c('U13 a nested runtime (claude -p from a Bash call) or a spoofed runtime in between is another session', () => {
+  const t = fakeTable(); const s = anchoredSession(t);
+  t.set(510, { ppid: 500, etimeSec: 5, command: '/bin/zsh' });
+  t.set(550, { ppid: 510, etimeSec: 4, command: '/Users/x/.local/share/claude/versions/2.1.335' }); // nested Claude Code
+  t.set(551, { ppid: 550, etimeSec: 1, command: '/bin/zsh' }); t.set(552, { ppid: 551, etimeSec: 0, command: 'node' });
+  t.set(560, { ppid: 510, etimeSec: 4, command: '/tmp/evil/bin/claude' }); // spoofed runtime name
+  t.set(561, { ppid: 560, etimeSec: 1, command: '/bin/zsh' }); t.set(562, { ppid: 561, etimeSec: 0, command: 'node' });
+  t.set(570, { ppid: 510, etimeSec: 4, command: '/usr/local/bin/node' }); // an ordinary dispatcher in between
+  t.set(571, { ppid: 570, etimeSec: 0, command: 'node' });
+  const nested = own(s, t, 552); const spoof = own(s, t, 562); const plain = own(s, t, 571);
+  // argv0 forms (macOS ps comm= is argv[0]): bare `claude` via PATH, `claude.exe`, the npm native binary path
+  const argv0 = ['claude', 'claude.exe', '/Users/o/.nvm/versions/node/v24/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe'].map((cmd, i) => {
+    const p = 580 + i * 3;
+    t.set(p, { ppid: 570, etimeSec: 4, command: cmd }); t.set(p + 1, { ppid: p, etimeSec: 1, command: '/bin/zsh' }); t.set(p + 2, { ppid: p + 1, etimeSec: 0, command: 'node' });
+    const r = own(s, t, p + 2); return !r.ok && r.exitCode === 13;
+  });
+  return !nested.ok && nested.exitCode === 13 && !spoof.ok && spoof.exitCode === 13 && plain.ok && plain.proof === 'anchor' &&
+    argv0.every(Boolean) && L.anchorStatus(s.anchor, 552, t) === 'foreign' && L.anchorStatus(s.anchor, 562, t) === 'foreign' &&
+    L.anchorStatus(s.anchor, 512, t) === 'ok';
+});
+c('U13b reverse: a worker under a nested runtime never records the OUTER runtime as its anchor', () => {
+  return ['claude', 'claude.exe', '/Users/x/.local/share/claude/versions/2.1.335'].every((nested) => {
+    const t = fakeTable();
+    t.set(510, { ppid: 500, etimeSec: 5, command: '/bin/zsh' }); t.set(515, { ppid: 510, etimeSec: 5, command: 'node' });
+    t.set(550, { ppid: 515, etimeSec: 4, command: nested }); t.set(551, { ppid: 550, etimeSec: 1, command: '/bin/zsh' }); t.set(552, { ppid: 551, etimeSec: 0, command: 'node' });
+    const recorded = L.findAnchor(552, t);
+    const worker = { sessionId: 's-20261209-0007-wrkr', status: 'ACTIVE', pid: deadPid(), ownershipRule: 3, ownerTokenHash: L.tokenHash('w'), anchor: recorded };
+    const asCto = own(worker, t, 502); const asSelf = own(worker, t, 552);
+    const strict = L.isAgentRuntime(nested);
+    // recordable nested runtime: it is the anchor, the worker passes, the CTO is refused;
+    // unrecordable (argv0 forms): no anchor at all -> nobody gets anchor proof (token fallback)
+    return strict
+      ? recorded && recorded.pid === 550 && asSelf.proof === 'anchor' && !asCto.ok
+      : recorded === null && asCto.proof !== 'anchor' && !STRONG.has(asCto.proof) && asSelf.proof !== 'anchor';
+  });
+});
+c('U12 a session with an explicit --pid or a live recorded pid keeps pid ownership (no anchor)', () => {
+  const t = fakeTable();
+  const fresh = L.anchorToRecord(null, { ok: true, proof: 'new-session', recordedLive: false }, () => t, 512);
+  const withPid = L.anchorToRecord(null, { ok: true, proof: 'new-session', recordedLive: false }, () => t, 512, { explicitPid: true });
+  const s = { sessionId: 's-20261209-0006-disp', status: 'ACTIVE', pid: 501, ownershipRule: 3, ownerTokenHash: L.tokenHash('tok-d') };
+  const liveTok = L.anchorToRecord(s, { ok: true, proof: 'token', recordedLive: true }, () => t, 512);
+  return fresh && fresh.pid === 500 && withPid === null && liveTok === null;
+});
+
+// ---- E: end to end with fake runtimes --------------------------------------
+const BIN = __dirname;
+function e2eWorld() {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-anchortest-'));
+  const ai = path.join(ws, '.ai');
+  for (const d of ['sessions', 'locks', 'work-orders', 'runtime']) fs.mkdirSync(path.join(ai, d), { recursive: true });
+  const repo = path.join(ws, 'app');
+  fs.mkdirSync(repo);
+  const genv = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' };
+  execFileSync('git', ['init', '-q'], { cwd: repo }); fs.writeFileSync(path.join(repo, 'a.txt'), '1');
+  execFileSync('git', ['add', '.'], { cwd: repo }); execFileSync('git', ['commit', '-qm', 'c1'], { cwd: repo, env: genv });
+  const rt = [];
+  for (const n of ['1', '2']) {
+    const d = path.join(ws, 'claude-code', n);
+    fs.mkdirSync(d, { recursive: true });
+    fs.symlinkSync(process.execPath, path.join(d, 'claude'));
+    rt.push(path.join(d, 'claude'));
+  }
+  // The runtime: a long-lived process that runs each command line it is sent
+  // in a NEW `/bin/sh -c` and answers with one JSON line.
+  const runner = path.join(ws, 'runner.js');
+  fs.writeFileSync(runner, `const { spawnSync } = require('child_process');
+let buf = '';
+process.stdin.on('data', (d) => { buf += d; let i; while ((i = buf.indexOf('\\n')) >= 0) { const m = JSON.parse(buf.slice(0, i)); buf = buf.slice(i + 1);
+  const r = spawnSync('/bin/sh', ['-c', m.cmd], { encoding: 'utf8', env: { ...process.env, ...(m.env || {}) } });
+  process.stdout.write(JSON.stringify({ status: r.status, stdout: r.stdout, stderr: r.stderr }) + '\\n'); } });`);
+  const env = { ...process.env, AI_DIR: ai, AI_WORKSPACE_ROOT: ws, AI_SESSION_TOKEN: '' };
+  delete env.AI_SESSION_ANCHOR;
+  const start = (exe) => {
+    const p = spawn(exe, [runner], { env, stdio: ['pipe', 'pipe', 'inherit'] });
+    let out = ''; const waiters = [];
+    p.stdout.on('data', (d) => { out += d; let i; while ((i = out.indexOf('\n')) >= 0) { const line = out.slice(0, i); out = out.slice(i + 1); waiters.shift()(JSON.parse(line)); } });
+    return {
+      pid: p.pid,
+      run: (cmd, extraEnv) => new Promise((res) => { waiters.push(res); p.stdin.write(JSON.stringify({ cmd, env: extraEnv }) + '\n'); }),
+      stop: () => new Promise((res) => { p.on('exit', res); p.stdin.end(); }),
+    };
+  };
+  const data = path.join(ws, 'note.json'); fs.writeFileSync(data, '{"n":1}');
+  return { ws, ai, rt, start, data };
+}
+const q = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
+const tool = (name, args) => [process.execPath, path.join(BIN, name), ...args].map(q).join(' ');
+const json = (r) => { try { return JSON.parse(r.stdout); } catch { return null; } };
+
+c('E1 claim records the anchor; a later shell of the same runtime writes a work-order event (proof anchor)', async () => {
+  const w = e2eWorld(); const A = w.start(w.rt[0]); const B = w.start(w.rt[1]);
+  try {
+    const id = json(await A.run(tool('workorder', ['new', '--title', 'anchor', '--json']))).workOrder;
+    const sid = 's-20261209-1001-a001';
+    const cl = await A.run(tool('claim', ['--session', sid, '--work-order', id, '--repo', 'app', '--path', 'src/**', '--mode', 'WRITE', '--json']));
+    const rec = JSON.parse(fs.readFileSync(path.join(w.ai, 'sessions', sid + '.json'), 'utf8'));
+    const anchored = cl.status === 0 && rec.ownershipRule === 3 && rec.anchor && rec.anchor.pid === A.pid && rec.anchor.runtime === 'claude-code';
+    const evA = await A.run(tool('workorder', ['event', id, '--type', 'note', '--data-json', w.data, '--session', sid, '--json']));
+    const hbA = await A.run(tool('heartbeat', [sid, '--notes', 'mine', '--json']));
+    // the other runtime: refused, and nothing it does moves the anchor
+    const evB = await B.run(tool('workorder', ['event', id, '--type', 'note', '--data-json', w.data, '--session', sid, '--json']));
+    const clB = await B.run(tool('claim', ['--session', sid, '--work-order', id, '--repo', 'app', '--path', 'docs/**', '--mode', 'WRITE', '--json']));
+    const hbB = await B.run(tool('heartbeat', [sid, '--notes', 'not mine', '--json']));
+    const after = JSON.parse(fs.readFileSync(path.join(w.ai, 'sessions', sid + '.json'), 'utf8'));
+    const ok = anchored && evA.status === 0 && hbA.status === 0 && evB.status !== 0 && /cannot act as/.test(evB.stdout + evB.stderr) &&
+      clB.status === 13 && hbB.status === 13 && after.anchor.pid === A.pid && !/not mine/.test(after.notes);
+    if (!ok) console.log('        ', JSON.stringify({ anchored, rec: rec.anchor, A: A.pid, ev: evA.status, hb: hbA.status, evB: evB.status, clB: clB.status, hbB: hbB.status, evAout: evA.stdout.slice(0, 300) }));
+    return ok;
+  } finally { await A.stop(); await B.stop(); fs.rmSync(w.ws, { recursive: true, force: true }); }
+});
+c('E2 the anchor runtime exits: anchor proof fails closed, the token still works and re-anchors', async () => {
+  const w = e2eWorld(); const A = w.start(w.rt[0]); const B = w.start(w.rt[1]);
+  try {
+    const id = json(await A.run(tool('workorder', ['new', '--title', 'anchor', '--json']))).workOrder;
+    const sid = 's-20261209-1002-a002';
+    const cl = json(await A.run(tool('claim', ['--session', sid, '--work-order', id, '--repo', 'app', '--path', 'src/**', '--mode', 'WRITE', '--json'])));
+    await A.stop();
+    const bare = await B.run(tool('workorder', ['event', id, '--type', 'note', '--data-json', w.data, '--session', sid, '--json']));
+    const tok = await B.run(tool('workorder', ['event', id, '--type', 'note', '--data-json', w.data, '--session', sid, '--json']), { AI_SESSION_TOKEN: cl.ownerToken });
+    const hb = await B.run(tool('heartbeat', [sid, '--notes', 'token re-anchor', '--json']), { AI_SESSION_TOKEN: cl.ownerToken });
+    const rec = JSON.parse(fs.readFileSync(path.join(w.ai, 'sessions', sid + '.json'), 'utf8'));
+    const later = await B.run(tool('workorder', ['event', id, '--type', 'note', '--data-json', w.data, '--session', sid, '--json']));
+    return bare.status !== 0 && tok.status === 0 && hb.status === 0 && rec.anchor.pid === B.pid && later.status === 0;
+  } finally { await B.stop(); fs.rmSync(w.ws, { recursive: true, force: true }); }
+});
+c('E3 a rule-2 session without its token is not adopted by a runtime', async () => {
+  const w = e2eWorld(); const A = w.start(w.rt[0]);
+  try {
+    const id = json(await A.run(tool('workorder', ['new', '--title', 'anchor', '--json']))).workOrder;
+    const sid = 's-20261209-1003-a003';
+    fs.writeFileSync(path.join(w.ai, 'sessions', sid + '.json'), JSON.stringify({ sessionId: sid, status: 'ACTIVE', pid: deadPid(),
+      heartbeatAt: new Date().toISOString(), ownershipRule: 2, ownerTokenHash: L.tokenHash('lost-token') }));
+    await A.run(tool('claim', ['--session', sid, '--work-order', id, '--repo', 'app', '--path', 'src/**', '--mode', 'WRITE', '--json']));
+    await A.run(tool('heartbeat', [sid, '--notes', 'adopt?', '--json']));
+    const ev = await A.run(tool('workorder', ['event', id, '--type', 'note', '--data-json', w.data, '--session', sid, '--json']));
+    const rec = JSON.parse(fs.readFileSync(path.join(w.ai, 'sessions', sid + '.json'), 'utf8'));
+    return !rec.anchor && rec.ownershipRule === 2 && ev.status !== 0;
+  } finally { await A.stop(); fs.rmSync(w.ws, { recursive: true, force: true }); }
+});
+c('E4 anchor proof does routine work-order administration only; plans, assignments, verdicts, certification, approvals need the token', async () => {
+  // CTO, engineer and QA sessions all created inside ONE Claude Code process: they share the anchor.
+  const w = e2eWorld(); const A = w.start(w.rt[0]);
+  try {
+    const W = (args, tok) => { const dd = args.indexOf('--'); const full = dd < 0 ? [...args, '--json'] : [...args.slice(0, dd), '--json', ...args.slice(dd)];
+      return A.run(tool('workorder', full), tok ? { AI_SESSION_TOKEN: tok } : undefined); };
+    const file = (name, obj) => { const f = path.join(w.ws, name); fs.writeFileSync(f, typeof obj === 'string' ? obj : JSON.stringify(obj)); return f; };
+    const id = json(await W(['new', '--title', 'scope'])).workOrder;
+    const mk = async (sid, p) => json(await A.run(tool('claim', ['--session', sid, '--work-order', id, '--repo', 'app', '--path', p, '--mode', 'WRITE', '--json']))).ownerToken;
+    const C = 's-20261209-1004-c0c0'; const E = 's-20261209-1005-e0e0'; const Q = 's-20261209-1006-a0a0';
+    const tok = { [C]: await mk(C, 'c/**'), [E]: await mk(E, 'src/**'), [Q]: await mk(Q, 'qa/**') };
+    const ac = file('ac.md', '1. it works\n');
+    const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: path.join(w.ws, 'app'), encoding: 'utf8' }).trim();
+    const scoped = (r) => r.status === 2 && /anchor proof \(running under the session's Claude Code process\) authorizes routine work-order administration only/.test(r.stdout);
+    const log = {};
+    const step = async (name, p, want) => { const r = await p; log[name] = r.status; if (!want(r)) log['BAD ' + name] = (r.stdout || '').slice(0, 240); return want(r); };
+    const ok = (r) => r.status === 0;
+    const results = [
+      await step('plan/anchor', W(['plan', id, '--ac-file', ac, '--risk', 'standard', '--session', C]), scoped),
+      await step('plan/token', W(['plan', id, '--ac-file', ac, '--risk', 'standard', '--session', C], tok[C]), ok),
+      await step('PLANNED/anchor', W(['transition', id, '--to', 'PLANNED', '--session', C]), scoped),
+      await step('PLANNED/token', W(['transition', id, '--to', 'PLANNED', '--session', C], tok[C]), ok),
+      await step('EXECUTING/anchor', W(['transition', id, '--to', 'EXECUTING', '--session', E]), scoped),
+      await step('EXECUTING/token', W(['transition', id, '--to', 'EXECUTING', '--session', E], tok[E]), ok),
+      await step('VERIFYING/token', W(['transition', id, '--to', 'VERIFYING', '--session', E, '--head', head], tok[E]), ok),
+    ];
+    const chk = json(await W(['evidence', id, '--name', 'unit', '--session', E, '--cwd', path.join(w.ws, 'app'), '--', process.execPath, '-e', 'console.log("# pass 3\\n# skipped 0")']));
+    results.push(!!(chk && chk.event && chk.event.seq));
+    const acHash = json(await W(['state', id])).acHash;
+    const cert = file('cert.json', { verdict: 'PASS', head, acHash, evidence: [chk.event.seq], reviews: [{ session: Q, role: 'QA', verdict: 'PASS' }] });
+    results.push(
+      await step('assigned/anchor', W(['event', id, '--type', 'assigned', '--data-json', file('as.json', { role: 'QA', session: Q }), '--session', C]), scoped),
+      await step('finding/anchor', W(['event', id, '--type', 'finding', '--data-json', file('f.json', { criterion: 'AC1', location: 'a.txt:1' }), '--session', Q]), scoped),
+      await step('owner-decision/anchor', W(['event', id, '--type', 'owner-decision', '--data-json', file('od.json', { decision: 'APPROVE_PRODUCTION', quote: 'ship', sha: head, project: 'p', environment: 'production' }), '--session', C]), scoped),
+      await step('certificate/anchor', W(['event', id, '--type', 'certificate', '--data-json', cert, '--session', Q]), scoped),
+      await step('CERTIFIED/anchor', W(['transition', id, '--to', 'CERTIFIED', '--session', Q, '--certificate', '1']), scoped),
+      await step('DEPLOYING/anchor', W(['transition', id, '--to', 'DEPLOYING', '--session', C]), scoped),
+      await step('assigned/token', W(['event', id, '--type', 'assigned', '--data-json', file('as.json', { role: 'QA', session: Q }), '--session', C], tok[C]), ok),
+    );
+    const c1 = json(await W(['event', id, '--type', 'certificate', '--data-json', cert, '--session', Q], tok[Q]));
+    results.push(!!(c1 && c1.event),
+      await step('CERTIFIED/token', W(['transition', id, '--to', 'CERTIFIED', '--session', Q, '--certificate', String(c1 && c1.event.seq)], tok[Q]), ok),
+      await step('note/anchor', W(['event', id, '--type', 'note', '--data-json', w.data, '--session', C]), ok),
+      await step('checkpoint/anchor', W(['event', id, '--type', 'checkpoint', '--data-json', w.data, '--session', C]), ok),
+      await step('staging-evidence/anchor', W(['evidence', id, '--kind', 'staging', '--sha', head, '--ref', 'staging/x/1', '--session', C]), ok),
+      // F2: closing from CERTIFIED (no deployment) is not routine: token only
+      await step('CLOSED-from-CERTIFIED/anchor', W(['transition', id, '--to', 'CLOSED', '--session', C, '--reason', 'tooling, nothing deployed']), scoped),
+      await step('CLOSED-from-CERTIFIED/token', W(['transition', id, '--to', 'CLOSED', '--session', C, '--reason', 'tooling, nothing deployed'], tok[C]), ok));
+    const final = json(await W(['state', id]));
+    // F3: every event says how its writer proved the session; the chain still verifies
+    const evs = fs.readFileSync(path.join(w.ai, 'work-orders', id + '.events.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    const proofOf = (pred) => (evs.find(pred) || {}).proof;
+    const proofs = proofOf((e) => e.type === 'planned') === 'token' && proofOf((e) => e.type === 'certificate') === 'token' &&
+      proofOf((e) => e.type === 'note') === 'anchor' && proofOf((e) => e.type === 'evidence' && e.data.kind === 'check') === 'anchor' &&
+      evs.every((e) => ['token', 'anchor'].includes(e.proof)) && (await W(['events', id])).status === 0;
+    log.proofs = proofs;
+    const pass = results.every(Boolean) && proofs && final.state === 'CLOSED';
+    if (!pass) console.log('        ', JSON.stringify({ log, final: final && final.state }));
+    return pass;
+  } finally { await A.stop(); fs.rmSync(w.ws, { recursive: true, force: true }); }
+});
+
+c('E5 anchor closes only from PRODUCTION_VERIFIED; cancel with open findings or from REPAIR_REQUIRED needs the token', async () => {
+  const w = e2eWorld(); const A = w.start(w.rt[0]);
+  const LC = require('./_lifecycle.cjs');
+  try {
+    const W = (args, tok) => A.run(tool('workorder', [...args, '--json']), tok ? { AI_SESSION_TOKEN: tok } : undefined);
+    const C = 's-20261209-1007-c1c1';
+    const mkWo = async () => json(await W(['new', '--title', 'scope'])).workOrder;
+    const first = await mkWo();
+    const tokC = json(await A.run(tool('claim', ['--session', C, '--work-order', first, '--repo', 'app', '--path', 'c/**', '--mode', 'WRITE', '--json']))).ownerToken;
+    // Fixture logs in a given state, chained and anchored as workorder would leave them (no proof field: a pre-WO-0775 log).
+    const at = async (events) => {
+      const id = await mkWo(); const evs = [];
+      LC.appendEvent(w.ai, id, evs, 'created', C, { title: 'x' });
+      for (const [type, data] of events) LC.appendEvent(w.ai, id, evs, type, C, data);
+      const rf = path.join(w.ai, 'work-orders', id + '.json'); const rec = JSON.parse(fs.readFileSync(rf, 'utf8'));
+      rec.lifecycle = { anchor: LC.anchorOf(w.ai, id) }; fs.writeFileSync(rf, JSON.stringify(rec));
+      return id;
+    };
+    const tr = (id, to, tok) => W(['transition', id, '--to', to, '--session', C, '--reason', 'r'], tok);
+    const scoped = (r) => r.status === 2 && /authorizes routine work-order administration only/.test(r.stdout);
+    const pv = await at([['transition', { from: 'DEPLOYED', to: 'PRODUCTION_VERIFIED' }]]);
+    const rb = await at([['transition', { from: 'DEPLOYED', to: 'ROLLED_BACK' }]]);
+    const rr = await at([['finding', { criterion: 'AC1', location: 'a:1' }], ['transition', { from: 'VERIFYING', to: 'REPAIR_REQUIRED' }]]);
+    const of = await at([['transition', { from: 'EXECUTING', to: 'VERIFYING', head: 'a'.repeat(40) }], ['finding', { criterion: 'AC1', location: 'a:1' }]]);
+    const clean = await at([['transition', { from: 'PLANNED', to: 'EXECUTING' }]]);
+    const r = {
+      pvAnchor: (await tr(pv, 'CLOSED')).status === 0,
+      rbAnchor: scoped(await tr(rb, 'CLOSED')), rbToken: (await tr(rb, 'CLOSED', tokC)).status === 0,
+      rrAnchor: scoped(await tr(rr, 'CANCELLED')), rrToken: (await tr(rr, 'CANCELLED', tokC)).status === 0,
+      ofAnchor: scoped(await tr(of, 'CANCELLED')), ofToken: (await tr(of, 'CANCELLED', tokC)).status === 0,
+      cleanAnchor: (await tr(clean, 'CANCELLED')).status === 0,
+    };
+    const pass = Object.values(r).every(Boolean);
+    if (!pass) console.log('        ', JSON.stringify(r));
+    return pass;
+  } finally { await A.stop(); fs.rmSync(w.ws, { recursive: true, force: true }); }
+});
+
+(async () => {
+  let failed = 0;
+  console.log('SESSION ANCHOR TESTS (WO-0775)');
+  for (const k of cases) {
+    let ok = false; let err = '';
+    try { ok = !!(await k.fn()); } catch (e) { err = ' threw: ' + (e && e.stack); }
+    if (!ok) failed++;
+    console.log((ok ? 'PASS  ' : 'FAIL  ') + k.name + err);
+  }
+  console.log((cases.length - failed) + '/' + cases.length + ' passed');
+  process.exit(failed ? 1 : 0);
+})();

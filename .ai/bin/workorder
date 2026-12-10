@@ -182,10 +182,39 @@ function allocate(external, title) {
 
 // A lifecycle write is an act OF a session, so the caller must prove it is
 // that session: its owner token (AI_SESSION_TOKEN / --owner-token), or being
-// its live recorded process or that process's child. "The recorded pid is
-// gone" -- enough for claim to adopt an orphan -- proves nothing here.
-const STRONG_PROOF = new Set(['self', 'token', 'parent', 'pid', 'ancestry']);
-function sessionOk(sid) {
+// its live recorded process or that process's child, or (WO-0775) running under
+// its live Claude Code anchor. "The recorded pid is gone" -- enough for claim
+// to adopt an orphan -- proves nothing here.
+const STRONG_PROOF = new Set(['self', 'token', 'parent', 'pid', 'ancestry', 'anchor']);
+// WO-0775 (CTO decision): every subagent of one Claude Code process shares its
+// anchor, so anchor proof cannot tell an author from its QA. It authorizes
+// ROUTINE administration only -- recording facts that are gated elsewhere.
+// Everything that plans, assigns, judges, certifies, approves or moves work
+// into/through certification needs non-anchor proof (token, self, parent, or
+// the legacy pid/ancestry). Anything not listed here needs it too (fail closed).
+const ANCHOR_EVENTS = new Set(['note', 'checkpoint', 'usage', 'deployed']);
+const ANCHOR_TRANSITIONS = new Set(['BLOCKED', 'PAUSED', 'FAILED', 'CANCELLED', 'ROLLED_BACK',
+  'AWAITING_PRODUCTION_APPROVAL', 'DEPLOYED', 'PRODUCTION_VERIFIED', 'CLOSED']);
+/** null if anchor proof suffices for this write, else what it is (for the refusal). */
+function needsOwnerProof(kind) {
+  if (kind === 'evidence') return null; // a check is run by this tool, staging evidence is release evidence: neither judges
+  if (kind === 'event') return ANCHOR_EVENTS.has(opt('type')) ? null : 'a ' + opt('type') + ' event';
+  if (kind === 'transition') return ANCHOR_TRANSITIONS.has(opt('to')) ? null : 'a transition to ' + opt('to');
+  return kind === 'plan' ? 'a plan' : 'this write';
+}
+const anchorRefusal = (sid, what) => 'cannot act as ' + sid + ' for ' + what + ': anchor proof (running under the session\'s Claude Code process) authorizes routine ' +
+  'work-order administration only; plans, assignments, findings, dispositions, certificates, verdicts, owner decisions and ' +
+  'certification/approval transitions require the session\'s owner token (AI_SESSION_TOKEN or --owner-token)';
+/** State-dependent part of the scope (checked under the mutex): null, or what needs owner proof. */
+function anchorStateRefusal(to, st) {
+  if (to === 'CLOSED' && st.state !== 'PRODUCTION_VERIFIED') return 'closing from ' + st.state + ' (anchor proof closes only after PRODUCTION_VERIFIED)';
+  if (to === 'CANCELLED' && (st.state === 'REPAIR_REQUIRED' || st.openFindings.size)) return 'cancelling with open findings or from REPAIR_REQUIRED';
+  return null;
+}
+// The proof the current writer gave (set by sessionOk), recorded on every event it appends.
+let ACT_PROOF = null;
+const appendEv = (aiDir, id, events, type, session, data, key) => LC.appendEvent(aiDir, id, events, type, session, data, key, { proof: ACT_PROOF });
+function sessionOk(sid, kind) {
   if (!sid || !/^s-\d{8}-\d{4}-[A-Za-z0-9-]+$/.test(sid)) return 'needs --session <your session id>';
   let s;
   try { s = JSON.parse(fs.readFileSync(path.join(L.AI_DIR, 'sessions', sid + '.json'), 'utf8')); } catch { return 'session ' + sid + ' is not registered (claim first)'; }
@@ -193,6 +222,9 @@ function sessionOk(sid) {
   let t = null;
   const own = L.sessionOwnership(s, { ownerToken: opt('owner-token') }, { table: () => t || (t = L.processTable()) }, {});
   if (!own.ok || !STRONG_PROOF.has(own.proof)) return 'cannot act as ' + sid + ': present its owner token (AI_SESSION_TOKEN or --owner-token)' + (own.error ? ' -- ' + own.error : '');
+  const what = own.proof === 'anchor' && kind ? needsOwnerProof(kind) : null;
+  if (what) return anchorRefusal(sid, what);
+  ACT_PROOF = own.proof;
   return null;
 }
 function readJsonArg(src) {
@@ -206,7 +238,7 @@ function readJsonArg(src) {
 function lifecycleWrite(kind) {
   if (!arg) die(2, 'INVALID', kind + ' needs a work order id');
   const session = opt('session');
-  const sErr = sessionOk(session);
+  const sErr = sessionOk(session, kind);
   if (sErr) die(2, 'INVALID', sErr);
   if (!read(arg)) die(4, 'NOT_FOUND', 'no work order ' + arg);
   let pre = {};
@@ -359,8 +391,8 @@ function lifecycleCriticalInner(kind, session, pre, ran, ctx) {
   const key = opt('key');
   if (!events.length) {
     // First lifecycle write: legacy records start where their status maps to, marked unverified.
-    if (record.status === 'PROPOSED' && !(record.results && Object.keys(record.results).length)) LC.appendEvent(L.AI_DIR, arg, events, 'created', session, { title: record.title });
-    else LC.appendEvent(L.AI_DIR, arg, events, 'imported', session, { legacyStatus: record.status, state: LC.FROM_LEGACY[record.status] || 'BLOCKED', unverified: true });
+    if (record.status === 'PROPOSED' && !(record.results && Object.keys(record.results).length)) appendEv(L.AI_DIR, arg, events, 'created', session, { title: record.title });
+    else appendEv(L.AI_DIR, arg, events, 'imported', session, { legacyStatus: record.status, state: LC.FROM_LEGACY[record.status] || 'BLOCKED', unverified: true });
   }
   let st = LC.replay(events);
   if (LC.TERMINAL.has(st.state) && kind !== 'transition') return { ok: false, code: 2, result: 'INVALID', message: arg + ' is ' + st.state };
@@ -385,17 +417,17 @@ function lifecycleCriticalInner(kind, session, pre, ran, ctx) {
       if (nonce && events.some((x) => x.type === 'planned' && x.data.approval && OA.nonceOf(events.find((y) => y.seq === x.data.approval)) === nonce)) return bad('the signed approval in event ' + a.seq + ' was already used by an earlier plan');
     } else if (!['REQUESTED', 'PLANNED', 'FAILED'].includes(st.state)) return { ok: false, code: 2, result: 'INVALID', message: 'acceptance criteria can only be (re)planned in REQUESTED, PLANNED or FAILED, not ' + st.state + ' (after start only with --recovery-approval <owner-decision AUTHORIZE_CERTIFICATION_RECOVERY event>)' };
     if (st.risk && LC.RISKS.indexOf(pre.risk) < LC.RISKS.indexOf(st.risk)) return { ok: false, code: 2, result: 'INVALID', message: 'risk can only rise: ' + st.risk + ' -> ' + pre.risk + ' refused' };
-    res = LC.appendEvent(L.AI_DIR, arg, events, 'planned', session, pre, key);
+    res = appendEv(L.AI_DIR, arg, events, 'planned', session, pre, key);
   } else if (kind === 'event') {
     if (pre.type === 'assigned') {
       const ck = LC.checkAssignment(st, session, pre.data);
       if (ck.error) return { ok: false, code: 2, result: 'INVALID', message: ck.error };
       if (ck.warning) pre.data = { ...pre.data, warning: ck.warning };
     }
-    res = LC.appendEvent(L.AI_DIR, arg, events, pre.type, session, pre.data, key);
+    res = appendEv(L.AI_DIR, arg, events, pre.type, session, pre.data, key);
   } else if (kind === 'evidence') {
     const data = pre.evKind === 'check' ? { kind: 'check', ...ran } : { kind: 'staging', sha: opt('sha'), ref: opt('ref') };
-    res = LC.appendEvent(L.AI_DIR, arg, events, 'evidence', session, data, key);
+    res = appendEv(L.AI_DIR, arg, events, 'evidence', session, data, key);
   } else {
     if (key && events.some((e) => e.key === key)) {
       const dup = events.find((e) => e.key === key);
@@ -417,12 +449,14 @@ function lifecycleCriticalInner(kind, session, pre, ran, ctx) {
       const manifest = gitOut(['show', st.head + ':.ai-protected.json']);
       try { protectedPatterns = (manifest && JSON.parse(manifest).protectedPaths) || []; } catch { protectedPatterns = []; }
     }
+    const scope = ACT_PROOF === 'anchor' ? anchorStateRefusal(opt('to'), st) : null;
+    if (scope) return { ok: false, code: 2, result: 'INVALID', message: anchorRefusal(session, scope) };
     const chk = LC.checkTransition(st, events, opt('to'), { session, base, changed, protectedPatterns,
       head: opt('head'), certificate: opt('certificate'), approval: opt('approval'), stagingEvidence: opt('staging-evidence'),
       deployedEvent: opt('deployed-event'), verifiedEvent: opt('verified-event'), reason: opt('reason'),
       project: opt('project'), environment: opt('environment'), aiDir: L.AI_DIR });
     if (!chk.ok) return { ok: false, code: 6, result: 'TRANSITION_REFUSED', message: chk.reason };
-    res = LC.appendEvent(L.AI_DIR, arg, events, 'transition', session, chk.data, key);
+    res = appendEv(L.AI_DIR, arg, events, 'transition', session, chk.data, key);
   }
   st = persistCache(record, events);
   const e = res.event;

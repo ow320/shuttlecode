@@ -27,7 +27,10 @@
 // creating a session to choose the token yourself (AI_SESSION_TOKEN inherited
 // from a parent never becomes a new session's token). --release/--release-all
 // need the same ownership. A session registered WITHOUT --pid records this
-// short-lived process and so has no ownership protection at all.
+// short-lived process and so has no ownership protection at all -- unless it
+// was anchored (WO-0775): run under Claude Code, a new session records its
+// Claude Code process as `anchor`, and any later caller descending from that
+// live process proves ownership without the token (README "Session anchor").
 //
 // Exit codes (stable contract for a future dispatcher):
 //   0   ACQUIRED / ALREADY_OWNED   ownership held; you may write
