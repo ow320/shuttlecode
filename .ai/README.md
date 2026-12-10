@@ -779,14 +779,19 @@ mechanically.
   - it is unrevoked;
   - P is listed in the delegation and in the scope config;
   - the scope sha256 matches;
-  - an independent QA PASS for exactly the certified sha S, with the conditional-approval QA-assignment rules;
+  - an independent QA PASS for exactly the certified sha S, with the conditional-approval QA-assignment rules, and not
+    overturned: no open finding, and no FAIL certificate or FAIL review for S (conditional approvals too);
   - staging evidence for exactly S is cited by the move to AWAITING_PRODUCTION_APPROVAL;
-  - S contains the newest release tag of P (`delegation.projects.<P>.releaseTagGlob`, in the work order's `--repo`);
+  - the work order's `--repo` is P's repository: its `remote.origin.url` matches `delegation.projects.<P>.originPattern`;
+  - S contains, and is not, P's newest release: the newest tag that matches the strict `releaseTagPattern`, is annotated
+    and is confirmed on origin (rc, candidate, lightweight and local-only tags never count);
   - no path changed since that tag is in a deny class;
-  - an `owner-chat-approval` for WO-N covers S: it names no sha, names S, or names an ancestor of S. A work-order
-    `owner-revocation` voids earlier chat records.
+  - an `owner-chat-approval` for WO-N covers S: it names S or an ancestor of S, or names no sha and is newer than the
+    current certificate. A work-order `owner-revocation` voids earlier chat records; one naming the delegation's nonce
+    revokes the delegation.
 
-  The forged deploy gate re-checks all of this independently, against the release tag on origin.
+  For forged-sports, the forged deploy gate re-checks all of this independently. **For icon-badminton, this lifecycle
+  check is the only delegation check** until WO-0777 ports the gate.
 - **Fallback.** Anything else is refused, and the refusal names the per-release
   `owner-approve production --work-order WO-N --sha S`. That path is unchanged. **Non-routine releases always need it**:
   - deny-list paths (money, approval system and security controls, IAM/secrets, rules, destructive migration markers);
@@ -796,8 +801,8 @@ mechanically.
   - money movement.
 - **Revoke** (any session, unsigned, immediate):
   `.ai/bin/owner-approve revoke-delegation (--nonce N | --all) --reason "…"`. This appends to
-  `.ai/owner-delegation/revocations.jsonl`; commit that file so its removal would show. A malformed log refuses every
-  delegation. Re-enabling needs a new signed delegation.
+  `.ai/owner-delegation/revocations.jsonl`. Commit that file: once committed, a working copy that does not extend the
+  committed one (deleted or rewritten) refuses every delegation. A malformed log also refuses every delegation. Re-enabling needs a new signed delegation.
 - **Status** (read-only): `.ai/bin/owner-approve status [--json]` shows projects, expiry, days left and whether the
   delegation is revoked. **Renew** with the same `delegate` command before expiry.
 - **Residual risk** (accepted by the Owner): an agent could release a certified sha without the Owner's chat word, but

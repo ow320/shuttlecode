@@ -816,7 +816,7 @@ const DUP_VECTORS = [
 const rawToken2 = (json, key = TEST_P256.privateKey) => { const b = Buffer.from(json).toString('base64url'); return 'foa2.' + b + '.' + OA.lowS(crypto.sign('sha256', Buffer.from(OA.CONTEXT2 + b), { key, dsaEncoding: 'ieee-p1363' })).toString('base64url'); };
 const rawToken1 = (json, key = TEST_KEY.privateKey) => { const b = Buffer.from(json.replace('"v":2', '"v":1')).toString('base64url'); return 'foa1.' + b + '.' + crypto.sign(null, Buffer.from(OA.CONTEXT + b), key).toString('base64url'); };
 // QA774-F2: the scope config is identical in both repositories; forged's tests pin the same digest.
-const SCOPE_SHA256 = '4733744a50391012df0d2ea2d144f32f837e53cb2d3a1a07eba4d702832e8b68'; // WO-0774 revision: + the delegation section
+const SCOPE_SHA256 = 'bce61887ce8fef240142b2c7cecef9daef952c87c836e5a3589d486a7458dc6c'; // WO-0774 revision: + the delegation section (QA B1/FU3 patterns)
 const token2 = (fields, key = TEST_P256.privateKey) => OA.signToken2(OA.buildPayload({ hours: 24, v: 2, ...fields }), key);
 const prodToken2 = (id, sha, extra = {}) => token2({ kind: 'APPROVE_PRODUCTION', workOrder: id, sha, project: 'p', environment: 'production', ...extra });
 const condToken = (id, baseSha, extra = {}, key) => (extra.v === 1 ? token : token2)({ kind: 'APPROVE_PRODUCTION_CONDITIONAL', workOrder: id, baseSha, project: 'p', environment: 'production', ...extra }, key);
@@ -1169,7 +1169,24 @@ const oa = (w, args, extraEnv = {}) => {
   let json = null; try { json = JSON.parse(r.stdout); } catch { /* */ }
   return { status: r.status, stdout: r.stdout, stderr: r.stderr, json };
 };
-const tagRelease = (w, name = 'prod/forged-sports/20261201T000000Z', at = 'HEAD') => execFileSync('git', ['tag', name, at], { cwd: w.repo, env: gitEnv });
+// QA B1: release tags count only when annotated AND on origin. The test origin is a bare repository reached through the
+// SHIPPED project URL (git `insteadOf`), so the scope config's originPattern is exercised as committed.
+const FORGED_URL = 'https://github.com/ow320/forged.git';
+const ICON_URL = 'https://github.com/ow320/icon-badminton.git';
+function setOrigin(w, url = FORGED_URL) {
+  const bare = path.join(w.ws, 'origin.git');
+  if (!fs.existsSync(bare)) execFileSync('git', ['init', '--bare', '-q', bare]);
+  spawnSync('git', ['remote', 'remove', 'origin'], { cwd: w.repo, stdio: 'ignore' });
+  execFileSync('git', ['remote', 'add', 'origin', url], { cwd: w.repo });
+  execFileSync('git', ['config', 'url.' + bare + '.insteadOf', url], { cwd: w.repo });
+}
+const hasOrigin = (w) => spawnSync('git', ['config', '--get', 'remote.origin.url'], { cwd: w.repo }).status === 0;
+/** opts: annotated (default true), push (default true) */
+function tagRelease(w, name = 'prod/forged-sports/20261201T000000Z', at = 'HEAD', opts = {}) {
+  if (!hasOrigin(w)) setOrigin(w);
+  execFileSync('git', ['tag', ...(opts.annotated === false ? [] : ['-a', '-m', 'release ' + name]), name, at], { cwd: w.repo, env: gitEnv });
+  if (opts.push !== false) execFileSync('git', ['push', '-q', 'origin', 'refs/tags/' + name], { cwd: w.repo, env: gitEnv, stdio: 'ignore' });
+}
 /**
  * A routine release under the delegation: the last release is tagged, the fix S is made, independently certified
  * (QA PASS) and staged at exactly S, the delegation is recorded on the work order, and the Owner's chat words are recorded.
@@ -1179,6 +1196,7 @@ function delegationFlow(w, opts = {}) {
   const id = newWo(w);
   wo(w, ['plan', id, '--ac-file', path.join(w.ws, 'ac.md'), '--risk', opts.risk || 'standard', '--repo', w.repo, '--session', C]);
   tr(w, id, 'PLANNED', C); tr(w, id, 'EXECUTING', A);
+  if (opts.originUrl || !hasOrigin(w)) setOrigin(w, opts.originUrl || FORGED_URL);
   if (opts.beforeTag) commitFiles(w, opts.beforeTag);
   if (opts.tag !== false) tagRelease(w, opts.tagName);
   const S = commitFiles(w, opts.files || { 'src/app.txt': 'routine fix' });
@@ -1325,7 +1343,7 @@ c('D13 a denied path changed since the newest release tag is refused (rules, fin
   for (const x of [w2, w3, w4, w5]) fs.rmSync(x.ws, { recursive: true, force: true });
   return refused(r1, /outside the routine scope since prod\/forged-sports\/20261201T000000Z: infra\/firestore.rules is in the denied class rules/) && /owner-approve production --work-order/.test(r1.stdout) &&
     refused(r2, /payment.ts is in the denied class financial/) && refused(r3, /scripts\/deploy\/deploy.mjs is in the denied class deploy-tooling/) && r4.status === 0 &&
-    refused(r5, /no prod\/forged-sports\/\* release tag exists/);
+    refused(r5, /no annotated release tag matching .*prod\/forged-sports/);
 });
 c('D14 the chat record: none is refused; one for an unrelated commit is refused; one for an ancestor commit (a routine fix on top) is accepted; a work-order revocation voids earlier chat records', (w) => {
   const f = delegationFlow(w, { chat: false });
@@ -1381,6 +1399,102 @@ c('D18 a delegation is never an exact-sha or conditional approval, and the deleg
   const r = deployingFs(w, f.id, asProd);
   const v = OA.verifyToken(delTok(), { trustedKeyText: TEST_PUB, expect: { kind: 'APPROVE_PRODUCTION_CONDITIONAL', workOrder: f.id } });
   return refused(r, /is for DELEGATE_PRODUCTION_RELEASES, not APPROVE_PRODUCTION/) && !v.ok && /is for DELEGATE_PRODUCTION_RELEASES/.test(v.problems.join());
+});
+
+const icRelease = (w, f, extra = []) => tr(w, f.id, 'DEPLOYING', C, ['--approval', String(f.decision), '--project', 'icon-badminton', '--environment', 'production', ...extra]);
+c('D19 QA-B1 ICON: rc and candidate tags never become the diff base (an rc tag at the candidate does not hide a money change); the fallback names --project icon-badminton', (w) => {
+  const f = delegationFlow(w, { tok: delTok({ projects: ['icon-badminton'] }), originUrl: ICON_URL, tagName: 'wo0001-production-20261201', files: { 'src/lib/square.ts': 'charge twice' } });
+  const before = icRelease(w, f);
+  tagRelease(w, 'wo0002-production-20261210-rc1', f.S);
+  tagRelease(w, 'wo0136-production-candidate', f.S);
+  const after = icRelease(w, f);
+  const w2 = world(); const g = delegationFlow(w2, { tok: delTok({ projects: ['icon-badminton'] }), originUrl: ICON_URL, tagName: 'wo0001-production-20261201' });
+  const ok = icRelease(w2, g);
+  fs.rmSync(w2.ws, { recursive: true, force: true });
+  return refused(before, /since wo0001-production-20261201: src\/lib\/square.ts is in the denied class/) && refused(after, /since wo0001-production-20261201: src\/lib\/square.ts is in the denied class/) &&
+    /owner-approve production --work-order WO-\d+ --sha [0-9a-f]{40} --project icon-badminton/.test(after.stdout) && ok.status === 0 && ok.json.event.data.authorization.releaseTag === 'wo0001-production-20261201';
+});
+c('D20 QA-B1 forged: a lightweight tag on origin, an annotated local-only tag, and a nonconforming name never become the base; a real release tag at the candidate itself is refused', (w) => {
+  const f = delegationFlow(w, { files: { 'packages/payment-providers/stripe.ts': 'money change' } });
+  const dep = () => deployingFs(w, f.id, f.decision);
+  const base = dep();
+  tagRelease(w, 'prod/forged-sports/20261209T000000Z', f.S, { annotated: false });
+  const light = dep();
+  tagRelease(w, 'prod/forged-sports/20261209T000001Z', f.S, { push: false });
+  const local = dep();
+  tagRelease(w, 'prod/forged-sports/99999999-planted', f.S);
+  const odd = dep();
+  tagRelease(w, 'prod/forged-sports/20261209T000002Z', f.S);
+  const atS = dep();
+  const den = /since prod\/forged-sports\/20261201T000000Z: packages\/payment-providers\/stripe.ts is in the denied class financial/;
+  return refused(base, den) && refused(light, den) && refused(local, den) && refused(odd, den) && refused(atS, /is itself the newest release prod\/forged-sports\/20261209T000002Z/);
+});
+c('D21 QA-F1 overturned QA: an open finding or a later FAIL certificate for the sha refuses the delegation and the conditional approval alike', (w) => {
+  const f = delegationFlow(w);
+  ev(w, f.id, 'finding', { severity: 'blocker', summary: 'money bug found on staging', criterion: 'AC1', location: 'src/app.txt:1' }, B);
+  const r1 = deployingFs(w, f.id, f.decision);
+  const w2 = world(); const g = delegationFlow(w2);
+  ev(w2, g.id, 'certificate', { verdict: 'FAIL', head: g.S, acHash: acHashOf(w2, g.id), reviews: [{ session: B, role: 'QA', verdict: 'FAIL' }] }, B);
+  const r2 = deployingFs(w2, g.id, g.decision);
+  const w3 = world(); const h = conditionalFlow(w3);
+  ev(w3, h.id, 'finding', { severity: 'major', summary: 'regression', criterion: 'AC2', location: 'src/app.txt:1' }, B);
+  const r3 = deploying(w3, h.id, h.decision);
+  for (const x of [w2, w3]) fs.rmSync(x.ws, { recursive: true, force: true });
+  return refused(r1, /independent-qa-pass not met: open finding/) && refused(r2, /records a FAIL for [0-9a-f]{7} \(QA overturned\)/) && refused(r3, /independent-qa-pass not met: open finding/);
+});
+c('D22 QA-F2 a work-order owner-revocation naming the delegation nonce refuses it', (w) => {
+  const tok = delTok(); const n = OA.decodeToken(tok).payload.nonce;
+  const f = delegationFlow(w, { tok });
+  const rv = revoke(w, f.id, { nonce: n, reason: 'Owner: stop the delegation' });
+  return rv.status === 0 && refused(deployingFs(w, f.id, f.decision), /was revoked by event \d+: Owner: stop the delegation/);
+});
+c('D23 QA-FU1 deleting or rewriting the committed revocation log refuses every delegation; appending is fine', (w) => {
+  const tok = delTok(); const n = OA.decodeToken(tok).payload.nonce;
+  const f = delegationFlow(w, { tok });
+  oa(w, ['revoke-delegation', '--nonce', 'b'.repeat(32), '--reason', 'an older one']);
+  execFileSync('git', ['init', '-q'], { cwd: w.ws });
+  execFileSync('git', ['add', '.ai/owner-delegation/revocations.jsonl'], { cwd: w.ws });
+  execFileSync('git', ['commit', '-qm', 'revocations'], { cwd: w.ws, env: gitEnv });
+  const appendOk = deployingFs(w, f.id, f.decision).status === 0;
+  if (appendOk) tr(w, f.id, 'ROLLED_BACK', C, ['--reason', 'rewind for the probe']);
+  const file = path.join(w.ai, 'owner-delegation', 'revocations.jsonl');
+  const kept = fs.readFileSync(file, 'utf8');
+  fs.rmSync(file);
+  const g = delegationFlow(w, { tok, tagName: 'prod/forged-sports/20261202T000000Z', files: { 'src/app.txt': 'fix after delete' } });
+  const deleted = deployingFs(w, g.id, g.decision);
+  fs.writeFileSync(file, kept.replace('an older one', 'edited'));
+  const rewritten = deployingFs(w, g.id, g.decision);
+  return appendOk && n && refused(deleted, /does not extend the committed one/) && refused(rewritten, /does not extend the committed one/);
+});
+c('D24 QA-FU2 a chat record without a sha must be newer than the current certificate', (w) => {
+  const f = delegationFlow(w);
+  if (deployingFs(w, f.id, f.decision).status !== 0) throw new Error('first release refused');
+  tr(w, f.id, 'ROLLED_BACK', C, ['--reason', 'x']); tr(w, f.id, 'EXECUTING', A);
+  const S2 = commitFiles(w, { 'src/app.txt': 'fix 2 unrelated to what the Owner saw' });
+  tr(w, f.id, 'VERIFYING', A, ['--head', S2]);
+  tr(w, f.id, 'CERTIFIED', B, ['--certificate', String(certify(w, f.id, B, [passCheck(w, f.id)]))]);
+  const stg = wo(w, ['evidence', f.id, '--kind', 'staging', '--sha', S2, '--ref', 'staging/gcboxing-staging/2', '--session', C]).json.event.seq;
+  tr(w, f.id, 'AWAITING_PRODUCTION_APPROVAL', C, ['--staging-evidence', String(stg)]);
+  const old = deployingFs(w, f.id, f.decision);
+  chat(w, f.id, { quote: 'Approved again' });
+  const fresh = deployingFs(w, f.id, f.decision);
+  return refused(old, /no owner-chat-approval covering .*newer than the current certificate/) && fresh.status === 0;
+});
+c('D25 QA-FU3 a work order in the forged repository cannot be released as icon-badminton (and an ICON repository not as forged-sports)', (w) => {
+  const tok = delTok({ projects: [FS, 'icon-badminton'] });
+  const f = delegationFlow(w, { tok });
+  tagRelease(w, 'wo9999-production-20261201', 'prod/forged-sports/20261201T000000Z^{}');
+  const asIcon = icRelease(w, f);
+  const w2 = world(); const g = delegationFlow(w2, { tok, originUrl: ICON_URL, tagName: 'wo0001-production-20261201' });
+  const asFs = deployingFs(w2, g.id, g.decision);
+  fs.rmSync(w2.ws, { recursive: true, force: true });
+  return refused(asIcon, /is not the repository of this project/) && refused(asFs, /is not the repository of this project/);
+});
+c('D26 QA-N1 revocation entries need an ISO time in a plausible range and exactly one target', () => {
+  const bad = ['{"at":1,"all":true}', '{"at":"2026-12-10","all":true}', '{"at":"1999-01-01T00:00:00Z","all":true}', '{"at":"2099-01-01T00:00:00Z","all":true}',
+    '{"at":"2026-12-10T00:00:00Z","all":"true"}', '{"at":"2026-12-10T00:00:00Z","all":true,"nonce":"' + 'a'.repeat(32) + '"}', '{"at":"2026-12-10T00:00:00Z","nonce":"' + 'A'.repeat(32) + '"}', '[1]', 'null'];
+  const good = ['{"at":"2026-12-10T00:00:00Z","all":true}', '{"at":"2026-12-10T00:00:00.123Z","nonce":"' + 'a'.repeat(32) + '","reason":"x"}'];
+  return bad.every((t) => OA.parseDelegationRevocations(t).problem) && good.every((t) => !OA.parseDelegationRevocations(t).problem);
 });
 
 // Lesson turned into a check (WO-0717: three repair rounds were caused by test

@@ -293,10 +293,34 @@ const scopeSha256Of = (text) => crypto.createHash('sha256').update(String(text))
 // delegation authorizes anything until it is repaired.
 const delegationDir = (aiDir) => path.join(aiDir, 'owner-delegation');
 const revocationsFile = (aiDir) => path.join(delegationDir(aiDir), 'revocations.jsonl');
-/** @returns {{ revocations: object[]|null, problem: string|null }} */
+/**
+ * The revocation log as committed at HEAD of the repository holding aiDir ('' when the log is not in HEAD, or aiDir is
+ * not in a git repository), or null when git cannot answer.
+ */
+function committedRevocations(aiDir) {
+  const { spawnSync } = require('child_process');
+  const file = revocationsFile(aiDir);
+  const dir = fs.existsSync(path.dirname(file)) ? path.dirname(file) : aiDir;
+  const top = spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd: dir, encoding: 'utf8' });
+  if (top.error || top.status !== 0) return '';
+  let rel;
+  try { rel = path.relative(fs.realpathSync(top.stdout.trim()), path.join(fs.realpathSync(dir), path.basename(file))).split(path.sep).join('/'); } catch { return null; }
+  if (rel.startsWith('..')) return '';
+  const show = spawnSync('git', ['show', 'HEAD:' + rel], { cwd: top.stdout.trim(), encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+  if (show.error) return null;
+  return show.status === 0 ? show.stdout : '';
+}
+/**
+ * QA follow-up FU1: the working log must EXTEND the committed one (append-only, as committed pins): a deleted or
+ * truncated log would resurrect revoked delegations, so it fails closed.
+ * @returns {{ revocations: object[]|null, problem: string|null }}
+ */
 function readDelegationRevocations(aiDir) {
   let text;
-  try { text = fs.readFileSync(revocationsFile(aiDir), 'utf8'); } catch (e) { if (e.code === 'ENOENT') return { revocations: [], problem: null }; return { revocations: null, problem: 'the delegation revocation log ' + revocationsFile(aiDir) + ' is unreadable (' + e.code + '); refusing every delegation' }; }
+  try { text = fs.readFileSync(revocationsFile(aiDir), 'utf8'); } catch (e) { if (e.code !== 'ENOENT') return { revocations: null, problem: 'the delegation revocation log ' + revocationsFile(aiDir) + ' is unreadable (' + e.code + '); refusing every delegation' }; text = ''; }
+  const committed = committedRevocations(aiDir);
+  if (committed === null) return { revocations: null, problem: 'cannot read the committed delegation revocation log; refusing every delegation' };
+  if (!text.startsWith(committed)) return { revocations: null, problem: 'the delegation revocation log ' + revocationsFile(aiDir) + ' does not extend the committed one (deleted or rewritten: revocations are append-only); refusing every delegation until it is restored' };
   return parseDelegationRevocations(text);
 }
 function parseDelegationRevocations(text) {
@@ -305,7 +329,10 @@ function parseDelegationRevocations(text) {
   for (let i = 0; i < lines.length; i++) {
     if (!lines[i].trim()) continue;
     let r; try { r = JSON.parse(lines[i]); } catch { r = null; }
-    if (!r || typeof r !== 'object' || Number.isNaN(Date.parse(r.at)) || !(r.all === true || /^[0-9a-f]{32}$/.test(r.nonce || ''))) return { revocations: null, problem: 'line ' + (i + 1) + ' of the delegation revocation log is malformed; refusing every delegation until it is repaired' };
+    // QA N1: `at` is an ISO-8601 UTC string in a plausible range; exactly one of all:true or a 32-hex nonce.
+    const atOk = r && typeof r.at === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/.test(r.at) && Date.parse(r.at) >= Date.parse('2026-01-01T00:00:00Z') && Date.parse(r.at) <= Date.now() + 24 * 3600 * 1000;
+    const target = r && ((r.all === true && r.nonce === undefined) || (r.all === undefined && /^[0-9a-f]{32}$/.test(r.nonce || '')));
+    if (!r || typeof r !== 'object' || Array.isArray(r) || !atOk || !target) return { revocations: null, problem: 'line ' + (i + 1) + ' of the delegation revocation log is malformed; refusing every delegation until it is repaired' };
     out.push(r);
   }
   return { revocations: out, problem: null };

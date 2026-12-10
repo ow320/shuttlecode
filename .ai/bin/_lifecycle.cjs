@@ -430,6 +430,10 @@ function qaAndStaging(st, events, bySeq, cert) {
   const qa = reviews.find((r) => r.role === 'QA' && r.verdict === 'PASS' && !st.authors.has(r.session));
   if (st.authors.has(cert.session)) return { why: 'independent-qa-pass not met: certificate ' + cert.seq + ' for ' + S.slice(0, 7) + ' was written by ' + cert.session + ', an author of this work' };
   if (!qa) return { why: 'independent-qa-pass not met: certificate ' + cert.seq + ' for ' + S.slice(0, 7) + ' records no QA PASS review by a non-author' };
+  // QA F1: a PASS that was later overturned does not count: open findings, or any FAIL certificate / FAIL QA review for S.
+  if (st.openFindings.size) return { why: 'independent-qa-pass not met: open finding(s) ' + [...st.openFindings.keys()].join(', ') + ' on this work order (QA is not settled; dispose them first)' };
+  const overturn = events.find((e) => e.type === 'certificate' && e.seq >= cert.seq && (e.data || {}).head === S && ((e.seq > cert.seq && e.data.verdict !== 'PASS') || (e.data.reviews || []).some((r) => r && r.verdict === 'FAIL')));
+  if (overturn) return { why: 'independent-qa-pass not met: certificate event ' + overturn.seq + ' records a FAIL for ' + S.slice(0, 7) + ' (QA overturned)' };
   const planEv = events.filter((e) => e.type === 'planned').pop();
   const planner = planEv && planEv.session;
   if (!planner || st.authors.has(planner)) return { why: 'independent-qa-pass not met: the planner ' + (planner || '(none)') + ' is an author of this work, so nobody independent assigned QA' };
@@ -449,11 +453,11 @@ function qaAndStaging(st, events, bySeq, cert) {
  * and staging evidence for exactly the certified commit S (qaAndStaging); the newest release tag of the project is an
  * ancestor of S and nothing changed since it is in a denied class; and an owner-chat-approval for this work order
  * (for S, an ancestor of S, or any commit) is recorded and not revoked. Anything else: fall back to a per-release
- * APPROVE_PRODUCTION token. req.aiDir: the coordination root (revocation log); req.delegationGit / req.scopeConfigs /
- * req.scopeText / req.delegationRevocations: injected by tests only.
+ * APPROVE_PRODUCTION token. req.aiDir: the coordination root (revocation log); req.scopeConfigs / req.scopeText /
+ * req.delegationRevocations: injected by tests only.
  */
 function checkDelegation(st, events, bySeq, req, data, appr, cert) {
-  const fallback = (why) => why + ' — this release is not routine under the standing delegation; it needs a per-release Owner approval: `.ai/bin/owner-approve production --work-order ' + appr.wo + ' --sha ' + (cert ? cert.data.head : '<sha>') + '`';
+  const fallback = (why) => why + ' — this release is not routine under the standing delegation; it needs a per-release Owner approval: `.ai/bin/owner-approve production --work-order ' + appr.wo + ' --sha ' + (cert ? cert.data.head : '<sha>') + ' --project ' + (req.project || '<project>') + ' --environment production`';
   if (!cert) return 'no certificate is current';
   const S = cert.data.head;
   if (!req.project || !req.environment) return 'DEPLOYING names --project and --environment';
@@ -477,29 +481,21 @@ function checkDelegation(st, events, bySeq, req, data, appr, cert) {
     configs = [sc.config]; text = sc.text;
   }
   if (OA.scopeSha256Of(text) !== p.scopeSha256) return fallback('the scope config changed since the delegation was signed (signed ' + p.scopeSha256.slice(0, 12) + ', committed ' + OA.scopeSha256Of(text).slice(0, 12) + '); the Owner re-signs the delegation');
-  const proj = ((configs[0] || {}).delegation || {}).projects || {};
-  if (!proj[req.project] || typeof proj[req.project].releaseTagGlob !== 'string') return fallback('project ' + req.project + ' is not a delegable project in the scope config');
+  const pc = ((((configs[0] || {}).delegation || {}).projects) || {})[req.project];
+  if (!pc || typeof pc.releaseTagPattern !== 'string' || typeof pc.originPattern !== 'string') return fallback('project ' + req.project + ' is not a delegable project in the scope config');
+  // QA F2: a work-order owner-revocation naming the delegation's nonce revokes it too.
+  const woRev = OA.revocationOf(events, p);
+  if (woRev) return fallback('the release delegation ' + p.nonce.slice(0, 8) + ' was revoked by event ' + woRev.seq + (woRev.data.reason ? ': ' + woRev.data.reason : ''));
   const qs = qaAndStaging(st, events, bySeq, cert);
   if (qs.why) return fallback(qs.why);
-  // The routine scope: nothing changed since the newest release of this project is in a denied class.
   if (!st.repo) return 'a delegated release needs a work order planned with --repo (to list the paths changed since the last release)';
-  const g = req.delegationGit || (() => {
-    const tags = gitOk(st.repo, ['tag', '--list', proj[req.project].releaseTagGlob, '--sort=-refname', '--sort=-creatordate']);
-    const tag = tags.status === 0 ? (tags.stdout.split('\n').map((t) => t.trim()).filter(Boolean)[0] || null) : undefined;
-    if (!tag) return { tag };
-    const anc = gitOk(st.repo, ['merge-base', '--is-ancestor', 'refs/tags/' + tag, S]);
-    const diff = gitOk(st.repo, ['-c', 'core.quotepath=off', 'diff', '--name-only', '--no-renames', '-z', 'refs/tags/' + tag, S]);
-    return { tag, isAncestor: anc.status === 0 ? true : anc.status === 1 ? false : null, changed: diff.status === 0 ? diff.stdout.split('\0').filter(Boolean) : null };
-  })();
-  if (g.tag === undefined) return 'cannot list the release tags of ' + req.project + ' in ' + st.repo + ' (refusing rather than guessing)';
-  if (!g.tag) return fallback('no ' + proj[req.project].releaseTagGlob + ' release tag exists in ' + st.repo + ', so the change since the last release cannot be bounded');
-  if (g.isAncestor !== true) return fallback(g.isAncestor === false ? S.slice(0, 7) + ' does not contain the newest release ' + g.tag : 'cannot tell whether ' + S.slice(0, 7) + ' contains the newest release ' + g.tag);
-  if (!Array.isArray(g.changed)) return 'cannot list the paths changed ' + g.tag + '..' + S.slice(0, 7) + ' (refusing rather than guessing)';
+  const g = releaseBase(st.repo, pc, S);
+  if (g.why) return fallback(g.why);
   const outOfScope = OA.scopeProblems({ scope: {} }, g.changed, OA.denyGlobs(configs, req.project));
   if (outOfScope.length) return fallback('outside the routine scope since ' + g.tag + ': ' + outOfScope.join('; '));
   // The Owner's chat approval (evidence, not authority) must be on record for this work order.
-  const chat = chatApprovalFor(events, S, (base) => (req.delegationGit ? req.delegationGit.chatAncestor(base) : gitOk(st.repo, ['merge-base', '--is-ancestor', base, S]).status === 0));
-  if (!chat) return fallback('no owner-chat-approval covering ' + S.slice(0, 7) + ' is recorded for ' + appr.wo + ' (record the Owner\'s words: `.ai/bin/owner-approve record-chat --work-order ' + appr.wo + ' --quote "<exact words>" --session <id>`)');
+  const chat = chatApprovalFor(events, S, cert.seq, (base) => gitOk(st.repo, ['merge-base', '--is-ancestor', base, S]).status === 0);
+  if (!chat) return fallback('no owner-chat-approval covering ' + S.slice(0, 7) + ' is recorded for ' + appr.wo + ' (a record without --sha must be newer than the current certificate ' + cert.seq + '; record the Owner\'s words: `.ai/bin/owner-approve record-chat --work-order ' + appr.wo + ' --quote "<exact words>" --session <id>`)');
   data.approvalSeq = appr.seq;
   data.authorization = { kind: p.kind, keyId: auth.keyId, nonce: p.nonce, releaseSha: S, project: req.project, environment: req.environment, projects: p.projects,
     expiresAt: p.expiresAt, scopeSha256: p.scopeSha256, releaseTag: g.tag, changed: g.changed.length,
@@ -513,10 +509,44 @@ function checkDelegation(st, events, bySeq, req, data, appr, cert) {
  * or with a sha S descends from (a routine fix on top of what the Owner approved). A work-order revocation
  * (owner-revocation without a nonce) voids every chat record before it.
  */
-function chatApprovalFor(events, S, isAncestor) {
+function chatApprovalFor(events, S, certSeq, isAncestor) {
   const lastWoRevocation = events.filter((e) => e.type === 'owner-revocation' && !(e.data || {}).nonce).reduce((m, e) => Math.max(m, e.seq), 0);
   const chats = events.filter((e) => e.type === 'owner-chat-approval' && e.seq > lastWoRevocation && typeof (e.data || {}).quote === 'string').reverse();
-  return chats.find((e) => !e.data.sha || e.data.sha === S || isAncestor(e.data.sha) === true) || null;
+  // QA FU2: a record naming no commit speaks for what was certified when it was said: it must be newer than the certificate.
+  return chats.find((e) => (!e.data.sha && e.seq > certSeq) || (e.data.sha && (e.data.sha === S || isAncestor(e.data.sha) === true))) || null;
+}
+
+/**
+ * QA B1/FU3: the base a delegated release is diffed against, in the work order's repository. The repository must be
+ * the project's (raw remote.origin.url matches pc.originPattern). The base is the newest tag that matches the strict
+ * pc.releaseTagPattern (group 1 sorts chronologically), is ANNOTATED and is CONFIRMED ON ORIGIN (`git ls-remote`;
+ * its peeled commit must exist locally). rc/candidate, lightweight and local-only tags never qualify. The base must be
+ * an ancestor of S and not S itself. Anything unclear: refused.
+ * @returns {{ why: string } | { why: null, tag: string, commit: string, changed: string[] }}
+ */
+function releaseBase(repo, pc, S) {
+  let originRe; let tagRe;
+  try { originRe = new RegExp(pc.originPattern); tagRe = new RegExp(pc.releaseTagPattern); } catch { return { why: 'the scope config has an invalid originPattern/releaseTagPattern' }; }
+  const url = gitOk(repo, ['config', '--get', 'remote.origin.url']);
+  const origin = url.status === 0 ? url.stdout.trim() : '';
+  if (!originRe.test(origin)) return { why: 'the work order repository ' + repo + ' (origin ' + (origin || 'none') + ') is not the repository of this project (' + pc.originPattern + ')' };
+  const ls = gitOk(repo, ['ls-remote', '--tags', 'origin']);
+  if (ls.status !== 0) return { why: 'origin could not be reached to confirm the release tags (a local tag is not trusted); retry when it is' };
+  const peeled = new Map();
+  for (const line of ls.stdout.split('\n')) {
+    const m = /^([0-9a-f]{40})\s+refs\/tags\/(.+)\^\{\}$/.exec(line.trim());
+    if (m) peeled.set(m[2], m[1]);
+  }
+  const cands = [...peeled.keys()].map((t) => ({ t, m: tagRe.exec(t) })).filter((x) => x.m).sort((a, b) => ((b.m[1] || '') + b.t).localeCompare((a.m[1] || '') + a.t));
+  if (!cands.length) return { why: 'no annotated release tag matching ' + pc.releaseTagPattern + ' is on origin, so the change since the last release cannot be bounded' };
+  const tag = cands[0].t; const commit = peeled.get(tag);
+  if (gitOk(repo, ['cat-file', '-e', commit + '^{commit}']).status !== 0) return { why: 'the newest release ' + tag + ' (' + commit.slice(0, 7) + ', on origin) is not in ' + repo + '; git fetch origin --tags and retry' };
+  if (commit === S) return { why: S.slice(0, 7) + ' is itself the newest release ' + tag + '; nothing to bound the change against' };
+  const anc = gitOk(repo, ['merge-base', '--is-ancestor', commit, S]);
+  if (anc.status !== 0) return { why: anc.status === 1 ? S.slice(0, 7) + ' does not contain the newest release ' + tag : 'cannot tell whether ' + S.slice(0, 7) + ' contains the newest release ' + tag };
+  const diff = gitOk(repo, ['-c', 'core.quotepath=off', 'diff', '--name-only', '--no-renames', '-z', commit, S]);
+  if (diff.status !== 0) return { why: 'cannot list the paths changed ' + tag + '..' + S.slice(0, 7) + ' (refusing rather than guessing)' };
+  return { why: null, tag, commit, changed: diff.stdout.split('\0').filter(Boolean) };
 }
 
 function gitOk(repo, args) {
