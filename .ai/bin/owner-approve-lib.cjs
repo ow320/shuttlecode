@@ -15,7 +15,10 @@
 //
 // Kinds: APPROVE_PRODUCTION (exact sha), APPROVE_PRODUCTION_CONDITIONAL (WO-0774: descendants of baseSha within a
 // scope, each release only after staging + independent QA for that exact sha; conditionalProblems below),
-// AUTHORIZE_CERTIFICATION_RECOVERY.
+// AUTHORIZE_CERTIFICATION_RECOVERY, and DELEGATE_PRODUCTION_RELEASES (WO-0774 revision, Owner 2026-12-10: a standing
+// delegation of ROUTINE production releases, signed once with the passphrase key (foa1 only) for at most 90 days:
+// { v: 1, kind, projects: [...], environment: 'production', scopeSha256, issuedAt, expiresAt, nonce, keyId } — no
+// workOrder; every release under it is checked by the lifecycle (checkDelegation) and the forged deploy gate).
 //
 // Pure functions except pinStatus()/trustedKeyText()/scopeConfigStatus(). forged/scripts/deploy/owner-approval.mjs
 // verifies the same formats independently (the forged repository does not load workspace code); keep them in step.
@@ -29,11 +32,17 @@ const CONTEXT = 'forged-owner-approval/v1.';
 const PREFIX2 = 'foa2';
 const CONTEXT2 = 'forged-owner-approval/v2.';
 const MAX_LIFETIME_MS = 7 * 24 * 3600 * 1000;
+// WO-0774 revision: a standing release delegation lives at most 90 days (refused at issue and at verification).
+const DELEGATE = 'DELEGATE_PRODUCTION_RELEASES';
+const MAX_DELEGATION_DAYS = 90;
+const MAX_DELEGATION_MS = MAX_DELEGATION_DAYS * 24 * 3600 * 1000;
+const lifetimeOf = (kind) => (kind === DELEGATE ? MAX_DELEGATION_MS : MAX_LIFETIME_MS);
 const CLOCK_SKEW_MS = 5 * 60 * 1000;
 const KINDS = {
   APPROVE_PRODUCTION: ['sha', 'project', 'environment'],
   APPROVE_PRODUCTION_CONDITIONAL: ['baseSha', 'project', 'environment'],
   AUTHORIZE_CERTIFICATION_RECOVERY: [],
+  DELEGATE_PRODUCTION_RELEASES: [],
 };
 // WO-0774: a conditional approval always denies every class; it cannot be narrowed (a change in one of these needs a
 // renewed, exact-sha approval). The globs of each class are data: owner-approve-scope.json (+ the floor below).
@@ -75,8 +84,9 @@ function keyIdOf(key) {
   return k ? crypto.createHash('sha256').update(k.export({ type: 'spki', format: 'der' })).digest('hex').slice(0, 16) : null;
 }
 
-function buildPayload({ kind, workOrder, sha, baseSha, project, environment, quote, hours = 24, now = new Date(), nonce, keyId, v = 1, allowPaths, maxReleases }) {
+function buildPayload({ kind, workOrder, sha, baseSha, project, environment, quote, hours = 24, now = new Date(), nonce, keyId, v = 1, allowPaths, maxReleases, projects, days, scopeSha256 }) {
   if (!KINDS[kind]) throw new Error('kind must be one of ' + Object.keys(KINDS).join(', '));
+  if (kind === DELEGATE) return buildDelegation({ projects, days, scopeSha256, environment, now, nonce, keyId, v });
   if (!/^WO-\d{4,}$/.test(workOrder || '')) throw new Error('--work-order must look like WO-NNNN');
   const h = Number(hours);
   if (!(h > 0) || h * 3600 * 1000 > MAX_LIFETIME_MS) throw new Error('--hours must be > 0 and at most ' + MAX_LIFETIME_MS / 3600000);
@@ -114,6 +124,33 @@ function buildPayload({ kind, workOrder, sha, baseSha, project, environment, quo
   p.nonce = nonce || crypto.randomBytes(16).toString('hex');
   if (keyId) p.keyId = keyId;
   return p;
+}
+
+/**
+ * WO-0774 revision: the standing release delegation payload. Projects are an explicit list (the CLI expands
+ * 'forged-all' from the scope config); scopeSha256 is the sha256 of the committed scope config it was signed against.
+ */
+function buildDelegation({ projects, days, scopeSha256, environment = 'production', now = new Date(), nonce, keyId, v = 1 }) {
+  if (v !== 1) throw new Error('a release delegation is signed with the passphrase key (foa1, payload v 1) only');
+  const d = Number(days);
+  if (!(d > 0) || d > MAX_DELEGATION_DAYS) throw new Error('--days must be > 0 and at most ' + MAX_DELEGATION_DAYS + ' (a delegation is renewed, never extended)');
+  if (!Array.isArray(projects) || !projects.length || projects.length > 20 || !projects.every((p) => /^[a-z0-9][a-z0-9-]{0,62}$/.test(p)) || new Set(projects).size !== projects.length) throw new Error('--projects is a comma-separated list of distinct lower-case project names');
+  if (environment !== 'production') throw new Error('a release delegation is for environment production');
+  if (!/^[0-9a-f]{64}$/.test(scopeSha256 || '')) throw new Error('a release delegation names the sha256 of the committed scope config');
+  const p = { v: 1, kind: DELEGATE, projects: [...projects], environment, scopeSha256, issuedAt: now.toISOString(), expiresAt: new Date(now.getTime() + d * 24 * 3600 * 1000).toISOString(),
+    nonce: nonce || crypto.randomBytes(16).toString('hex') };
+  if (keyId) p.keyId = keyId;
+  return p;
+}
+/** WO-0774 revision: structural rules of a delegation payload (signed or not, a malformed one never authorizes). */
+function delegationShapeProblems(p, version) {
+  const out = [];
+  if (version !== 1 || p.v !== 1) out.push('a release delegation must be signed with the Owner passphrase key (foa1); a ' + (version === 2 ? 'touch-key (foa2)' : 'v' + p.v) + ' delegation is refused');
+  if (p.workOrder !== undefined) out.push('a release delegation names no work order');
+  if (!Array.isArray(p.projects) || !p.projects.length || !p.projects.every((x) => typeof x === 'string' && /^[a-z0-9][a-z0-9-]{0,62}$/.test(x))) out.push('the delegation has no valid projects list');
+  if (p.environment !== 'production') out.push('the delegation is not for environment production');
+  if (!/^[0-9a-f]{64}$/.test(p.scopeSha256 || '')) out.push('the delegation names no scope config sha256');
+  return out;
 }
 
 /** foa1: sign with an ed25519 private KeyObject (the Owner's, decrypted for this one call; or a test key). */
@@ -189,14 +226,20 @@ function verifyToken(token, { trustedKeyText, trustedP256KeyText, expect = {}, n
   if (p.v !== d.version) problems.push('unknown token version ' + p.v);
   if (!KINDS[p.kind]) problems.push('unknown approval kind ' + p.kind);
   if (expect.kind && p.kind !== expect.kind) problems.push('the approval is for ' + p.kind + ', not ' + expect.kind);
-  if (expect.workOrder && p.workOrder !== expect.workOrder) problems.push('the approval is for ' + p.workOrder + ', not ' + expect.workOrder);
+  // A delegation names no work order (it is checked against each release instead); every other kind is bound to one.
+  if (expect.workOrder && p.kind !== DELEGATE && p.workOrder !== expect.workOrder) problems.push('the approval is for ' + p.workOrder + ', not ' + expect.workOrder);
   for (const f of KINDS[expect.kind || p.kind] || []) if (expect[f] !== undefined && p[f] !== expect[f]) problems.push('the approval is for ' + f + ' ' + (p[f] || '(none)') + ', not ' + expect[f]);
   if (p.kind === 'APPROVE_PRODUCTION_CONDITIONAL') problems.push(...conditionalShapeProblems(p));
+  if (p.kind === DELEGATE) {
+    problems.push(...delegationShapeProblems(p, d.version));
+    if (expect.project !== undefined && !(Array.isArray(p.projects) && p.projects.includes(expect.project))) problems.push('the delegation does not list project ' + expect.project + ' (it lists ' + (Array.isArray(p.projects) ? p.projects.join(', ') : 'none') + ')');
+    if (expect.environment !== undefined && p.environment !== expect.environment) problems.push('the delegation is for environment ' + p.environment + ', not ' + expect.environment);
+  }
   const iss = Date.parse(p.issuedAt); const exp = Date.parse(p.expiresAt);
   if (Number.isNaN(iss) || Number.isNaN(exp)) problems.push('the approval has no readable issuedAt/expiresAt');
   else {
     if (iss > now.getTime() + CLOCK_SKEW_MS) problems.push('the approval is issued in the future (' + p.issuedAt + ')');
-    if (exp - iss > MAX_LIFETIME_MS) problems.push('the approval lifetime exceeds ' + MAX_LIFETIME_MS / 3600000 + ' hours');
+    if (exp - iss > lifetimeOf(p.kind)) problems.push(p.kind === DELEGATE ? 'the delegation lifetime exceeds ' + MAX_DELEGATION_DAYS + ' days' : 'the approval lifetime exceeds ' + MAX_LIFETIME_MS / 3600000 + ' hours');
     if (exp <= now.getTime()) problems.push('the approval expired at ' + p.expiresAt);
   }
   if (!/^[0-9a-f]{32}$/.test(p.nonce || '')) problems.push('the approval has no nonce');
@@ -236,7 +279,46 @@ function trustedP256KeyText() { return p256PinStatus().text; }
 function scopeConfigStatus() {
   const s = committedStatus(SCOPE_FILE, 'owner approval scope config');
   if (s.problem) return { config: null, problem: s.problem };
-  try { return { config: JSON.parse(s.text), problem: null }; } catch { return { config: null, problem: path.basename(SCOPE_FILE) + ' is not valid JSON' }; }
+  try { return { config: JSON.parse(s.text), text: s.text, sha256: scopeSha256Of(s.text), problem: null }; } catch { return { config: null, problem: path.basename(SCOPE_FILE) + ' is not valid JSON' }; }
+}
+/** WO-0774 revision: the scope reference a delegation signs: sha256 (hex) of the exact committed scope config bytes. */
+const scopeSha256Of = (text) => crypto.createHash('sha256').update(String(text)).digest('hex');
+
+// ---- WO-0774 revision: the standing release delegation's machine-local records ----
+// <AI_DIR>/owner-delegation/delegations/<nonce>.token   the signed delegations (`owner-approve delegate` installs them)
+// <AI_DIR>/owner-delegation/revocations.jsonl           append-only; one JSON object per line:
+//                                                       { at, nonce } (one delegation) or { at, all: true } (every
+//                                                       delegation issued before at), plus reason and by.
+// Revocations are accepted unsigned (they only remove authority). An unreadable or malformed log fails CLOSED: no
+// delegation authorizes anything until it is repaired.
+const delegationDir = (aiDir) => path.join(aiDir, 'owner-delegation');
+const revocationsFile = (aiDir) => path.join(delegationDir(aiDir), 'revocations.jsonl');
+/** @returns {{ revocations: object[]|null, problem: string|null }} */
+function readDelegationRevocations(aiDir) {
+  let text;
+  try { text = fs.readFileSync(revocationsFile(aiDir), 'utf8'); } catch (e) { if (e.code === 'ENOENT') return { revocations: [], problem: null }; return { revocations: null, problem: 'the delegation revocation log ' + revocationsFile(aiDir) + ' is unreadable (' + e.code + '); refusing every delegation' }; }
+  return parseDelegationRevocations(text);
+}
+function parseDelegationRevocations(text) {
+  const out = [];
+  const lines = String(text).split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    if (!lines[i].trim()) continue;
+    let r; try { r = JSON.parse(lines[i]); } catch { r = null; }
+    if (!r || typeof r !== 'object' || Number.isNaN(Date.parse(r.at)) || !(r.all === true || /^[0-9a-f]{32}$/.test(r.nonce || ''))) return { revocations: null, problem: 'line ' + (i + 1) + ' of the delegation revocation log is malformed; refusing every delegation until it is repaired' };
+    out.push(r);
+  }
+  return { revocations: out, problem: null };
+}
+/** The revocation that revokes this delegation payload, or null. */
+function delegationRevocationOf(revocations, payload) {
+  if (!payload) return null;
+  for (const r of revocations || []) {
+    if (r.nonce && r.nonce === payload.nonce) return r;
+    // As QA774-F8: a delegation issued up to CLOCK_SKEW_MS ahead of the revoking clock is covered by --all too.
+    if (r.all === true && Date.parse(payload.issuedAt) < Date.parse(r.at) + CLOCK_SKEW_MS) return r;
+  }
+  return null;
 }
 
 /** Glob → RegExp, the same rules as _lifecycle.cjs globRe (** crosses directories; case-insensitive). */
@@ -292,6 +374,8 @@ function revocationOf(events, payload) {
 }
 
 function howTo(kind, wo, sha) {
+  if (kind === DELEGATE) return 'The Owner signs a standing release delegation once, in their own terminal at the workspace root: `.ai/bin/owner-approve delegate --projects forged-all --days 90` (one passphrase prompt); ' +
+    'the session records it: `.ai/bin/workorder event ' + (wo || 'WO-NNNN') + ' --type owner-decision --approval-token .ai/owner-delegation/delegations/<nonce>.token --session <id>`';
   const approve = kind === 'AUTHORIZE_CERTIFICATION_RECOVERY'
     ? '.ai/bin/owner-approve recovery --work-order ' + (wo || 'WO-NNNN')
     : '.ai/bin/owner-approve production --work-order ' + (wo || 'WO-NNNN') + ' --sha ' + (sha || '<40-hex sha>');
@@ -351,7 +435,8 @@ function decryptPrivateKey(text, passphrase) {
   return crypto.createPrivateKey({ key: der, format: 'der', type: 'pkcs8' });
 }
 
-module.exports = { lowS, isLowS, PREFIX, CONTEXT, PREFIX2, CONTEXT2, KINDS, DENY_CLASSES, CONDITIONS, MAX_RELEASES, DENY_FLOOR, MAX_LIFETIME_MS,
+module.exports = { DELEGATE, MAX_DELEGATION_DAYS, MAX_DELEGATION_MS, buildDelegation, delegationShapeProblems, scopeSha256Of, delegationDir, revocationsFile,
+  readDelegationRevocations, parseDelegationRevocations, delegationRevocationOf, CLOCK_SKEW_MS, lowS, isLowS, PREFIX, CONTEXT, PREFIX2, CONTEXT2, KINDS, DENY_CLASSES, CONDITIONS, MAX_RELEASES, DENY_FLOOR, MAX_LIFETIME_MS,
   PINNED_KEY_FILE, PINNED_P256_KEY_FILE, SCOPE_FILE, publicKeyOf, p256KeyOf, keyIdOf, buildPayload, signToken, signToken2, foa2Body,
   foa2Token, decodeToken, verifyToken, trustedKeyText, trustedP256KeyText, pinStatus, p256PinStatus, scopeConfigStatus, globRe,
   denyGlobs, scopeProblems, revocationOf, ownerAuthorization, ownerAuthorizationDetail, nonceOf, howTo, encryptPrivateKey,

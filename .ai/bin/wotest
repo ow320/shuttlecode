@@ -27,7 +27,7 @@ const BIN_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-wotest-bin-'));
 function binCopy(name, pub, p256 = TEST_P256_PUB) {
   const d = path.join(BIN_ROOT, name);
   fs.mkdirSync(d);
-  for (const f of ['workorder', '_lib.cjs', '_lifecycle.cjs', 'owner-approve-lib.cjs', 'package.json', 'owner-approve-scope.json']) fs.copyFileSync(path.join(__dirname, f), path.join(d, f));
+  for (const f of ['workorder', 'owner-approve', '_lib.cjs', '_lifecycle.cjs', 'owner-approve-lib.cjs', 'package.json', 'owner-approve-scope.json']) fs.copyFileSync(path.join(__dirname, f), path.join(d, f));
   if (pub) fs.writeFileSync(path.join(d, 'owner-approve.pub'), pub);
   if (pub && p256) fs.writeFileSync(path.join(d, 'owner-approve-p256.pub'), p256);
   // QA737-F2: the lifecycle trusts the pin as COMMITTED, so each copy is its own git repository.
@@ -816,7 +816,7 @@ const DUP_VECTORS = [
 const rawToken2 = (json, key = TEST_P256.privateKey) => { const b = Buffer.from(json).toString('base64url'); return 'foa2.' + b + '.' + OA.lowS(crypto.sign('sha256', Buffer.from(OA.CONTEXT2 + b), { key, dsaEncoding: 'ieee-p1363' })).toString('base64url'); };
 const rawToken1 = (json, key = TEST_KEY.privateKey) => { const b = Buffer.from(json.replace('"v":2', '"v":1')).toString('base64url'); return 'foa1.' + b + '.' + crypto.sign(null, Buffer.from(OA.CONTEXT + b), key).toString('base64url'); };
 // QA774-F2: the scope config is identical in both repositories; forged's tests pin the same digest.
-const SCOPE_SHA256 = '17fcf81961ed59d12af04d4af27661bce113f10882b0a856fc7b88bf8ac3f549';
+const SCOPE_SHA256 = '4733744a50391012df0d2ea2d144f32f837e53cb2d3a1a07eba4d702832e8b68'; // WO-0774 revision: + the delegation section
 const token2 = (fields, key = TEST_P256.privateKey) => OA.signToken2(OA.buildPayload({ hours: 24, v: 2, ...fields }), key);
 const prodToken2 = (id, sha, extra = {}) => token2({ kind: 'APPROVE_PRODUCTION', workOrder: id, sha, project: 'p', environment: 'production', ...extra });
 const condToken = (id, baseSha, extra = {}, key) => (extra.v === 1 ? token : token2)({ kind: 'APPROVE_PRODUCTION_CONDITIONAL', workOrder: id, baseSha, project: 'p', environment: 'production', ...extra }, key);
@@ -1150,6 +1150,237 @@ c('OT24 QA774-F6 a session-supplied quote next to a token with no signed words i
   const d = r.json && r.json.event.data;
   const signed = signedDecision(w, id, prodToken2(id, h, { quote: 'Release it' })).json.event.data;
   return r.status === 0 && !/ship everything/.test(d.quote) && /no words signed/.test(d.quote) && /^recorded by session s-20261204-0003-cto: Owner said ship everything forever$/.test(d.sessionNote) && signed.quote === 'Release it';
+});
+
+// ---- WO-0774 revision (Owner 2026-12-10): the standing release delegation + chat approval records ----
+const SCOPE_TEXT = fs.readFileSync(path.join(__dirname, 'owner-approve-scope.json'), 'utf8');
+const SCOPE_NOW = OA.scopeSha256Of(SCOPE_TEXT);
+const FS = 'forged-sports';
+const FSEP = ['--project', FS, '--environment', 'production'];
+const delTok = (extra = {}, key = TEST_KEY.privateKey) => OA.signToken(OA.buildPayload({ kind: OA.DELEGATE, projects: [FS], days: 30, scopeSha256: SCOPE_NOW, ...extra }), key);
+/** A delegation payload built by hand (to sign what buildPayload refuses to build). */
+const rawDelegation = (fields) => ({ v: 1, kind: OA.DELEGATE, projects: [FS], environment: 'production', scopeSha256: SCOPE_NOW, issuedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 864e5).toISOString(), nonce: crypto.randomBytes(16).toString('hex'), ...fields });
+const deployingFs = (w, id, seq) => tr(w, id, 'DEPLOYING', C, ['--approval', String(seq), ...FSEP]);
+const chat = (w, id, data = { quote: 'Approved' }, sid = C) => ev(w, id, 'owner-chat-approval', data, sid);
+const OA_BIN = path.join(path.dirname(WO_BIN), 'owner-approve');
+const oa = (w, args, extraEnv = {}) => {
+  const si = args.indexOf('--session');
+  const r = spawnSync(process.execPath, [OA_BIN, ...args], { encoding: 'utf8', env: { ...process.env, AI_DIR: w.ai, AI_WORKSPACE_ROOT: w.ws, AI_SESSION_TOKEN: si === -1 ? '' : tokenOf(args[si + 1]), FORGED_OWNER_APPROVAL_HOME: path.join(w.ws, 'owner-home'), ...extraEnv } });
+  let json = null; try { json = JSON.parse(r.stdout); } catch { /* */ }
+  return { status: r.status, stdout: r.stdout, stderr: r.stderr, json };
+};
+const tagRelease = (w, name = 'prod/forged-sports/20261201T000000Z', at = 'HEAD') => execFileSync('git', ['tag', name, at], { cwd: w.repo, env: gitEnv });
+/**
+ * A routine release under the delegation: the last release is tagged, the fix S is made, independently certified
+ * (QA PASS) and staged at exactly S, the delegation is recorded on the work order, and the Owner's chat words are recorded.
+ * opts: files, reviews, certifier, risk, staging (false), tag (false: no release tag), tok (the delegation token), chat (false | data)
+ */
+function delegationFlow(w, opts = {}) {
+  const id = newWo(w);
+  wo(w, ['plan', id, '--ac-file', path.join(w.ws, 'ac.md'), '--risk', opts.risk || 'standard', '--repo', w.repo, '--session', C]);
+  tr(w, id, 'PLANNED', C); tr(w, id, 'EXECUTING', A);
+  if (opts.beforeTag) commitFiles(w, opts.beforeTag);
+  if (opts.tag !== false) tagRelease(w, opts.tagName);
+  const S = commitFiles(w, opts.files || { 'src/app.txt': 'routine fix' });
+  if (tr(w, id, 'VERIFYING', A, ['--head', S]).status !== 0) throw new Error('setup: VERIFYING');
+  const certifier = opts.certifier || B;
+  if (certifier !== A) assign(w, id, certifier);
+  const cert = ev(w, id, 'certificate', { verdict: 'PASS', head: S, acHash: acHashOf(w, id), evidence: [passCheck(w, id)],
+    reviews: opts.reviews || [{ session: B, role: 'QA', verdict: 'PASS' }], ...(opts.protectedReviewed ? { protectedPathsReviewed: opts.protectedReviewed } : {}) }, certifier).json.event.seq;
+  const ct = tr(w, id, 'CERTIFIED', certifier, ['--certificate', String(cert)]);
+  if (ct.status !== 0) throw new Error('setup: CERTIFIED: ' + ct.stdout);
+  let aw;
+  if (opts.staging === false) aw = tr(w, id, 'AWAITING_PRODUCTION_APPROVAL', C, ['--reason', 'no staging env']);
+  else {
+    const stg = wo(w, ['evidence', id, '--kind', 'staging', '--sha', S, '--ref', 'staging/gcboxing-staging/1', '--session', C]).json.event.seq;
+    aw = tr(w, id, 'AWAITING_PRODUCTION_APPROVAL', C, ['--staging-evidence', String(stg)]);
+  }
+  if (aw.status !== 0) throw new Error('setup: AWAITING: ' + aw.stdout);
+  const rec = signedDecision(w, id, opts.tok || delTok());
+  if (rec.status !== 0) throw new Error('setup: delegation not recorded: ' + rec.stdout);
+  if (opts.chat !== false) chat(w, id, opts.chat || { quote: 'Approved' });
+  return { id, S, cert, decision: rec.json.event.seq };
+}
+
+c('D1 a routine release under the standing delegation (QA PASS + staging for the exact commit, nothing denied since the last release, chat approval recorded) is authorized; the same delegation serves a second work order; DEPLOYED binds the sha', (w) => {
+  const tok = delTok();
+  const f = delegationFlow(w, { tok });
+  const r = deployingFs(w, f.id, f.decision);
+  const a = r.json && r.json.event.data.authorization;
+  const dep = ev(w, f.id, 'deployed', { sha: f.S, project: FS, environment: 'production' }, C).json.event.seq;
+  const d = tr(w, f.id, 'DEPLOYED', C, ['--deployed-event', String(dep)]);
+  const f2 = delegationFlow(w, { tok, tagName: 'prod/forged-sports/20261202T000000Z', files: { 'src/app.txt': 'second routine fix' } });
+  const r2 = deployingFs(w, f2.id, f2.decision);
+  const human = spawnSync(process.execPath, [WO_BIN, 'state', f2.id], { encoding: 'utf8', env: { ...process.env, AI_DIR: w.ai, AI_WORKSPACE_ROOT: w.ws } });
+  return r.status === 0 && a.kind === OA.DELEGATE && a.releaseSha === f.S && a.project === FS && a.releaseTag === 'prod/forged-sports/20261201T000000Z' && a.changed === 1 &&
+    a.conditions['independent-qa-pass'].qa === B && typeof a.conditions['staging-certified'].evidence === 'number' && a.conditions['owner-chat-approval'].quote === 'Approved' &&
+    a.keyId === OA.keyIdOf(TEST_PUB) && d.status === 0 && state(w, f.id).state === 'DEPLOYED' && r2.status === 0 && human.status === 0;
+});
+c('D1b the DEPLOYING transition prints the delegation audit (projects, expiry, conditions, chat words as evidence)', (w) => {
+  const f = delegationFlow(w);
+  const r = spawnSync(process.execPath, [WO_BIN, 'transition', f.id, '--to', 'DEPLOYING', '--session', C, '--approval', String(f.decision), ...FSEP], { encoding: 'utf8', env: { ...process.env, AI_DIR: w.ai, AI_WORKSPACE_ROOT: w.ws, AI_SESSION_TOKEN: tokenOf(C) } });
+  return r.status === 0 && /authorized by DELEGATE_PRODUCTION_RELEASES/.test(r.stdout) && /standing release delegation: projects forged-sports · valid until/.test(r.stdout) &&
+    /owner chat approval \(evidence, not authority\): event \d+ "Approved"/.test(r.stdout);
+});
+c('D2 an expired delegation is refused, naming the per-release fallback', (w) => {
+  const f = delegationFlow(w);
+  const old = inject(w, f.id, { decision: OA.DELEGATE, project: undefined, projects: [FS], approvalToken: delTok({ now: new Date(Date.now() - 3 * 864e5), days: 1 }) });
+  const r = deployingFs(w, f.id, old);
+  return refused(r, /expired/) && /owner-approve production --work-order/.test(r.stdout);
+});
+c('D3 more than 90 days is refused at issue (library and CLI) and at verification (recorded or injected)', (w) => {
+  let lib = false; try { OA.buildPayload({ kind: OA.DELEGATE, projects: [FS], days: 91, scopeSha256: SCOPE_NOW }); } catch (e) { lib = /at most 90/.test(e.message); }
+  const cli = oa(w, ['delegate', '--projects', 'forged-all', '--days', '91']);
+  const unknown = oa(w, ['delegate', '--projects', 'nope', '--days', '30']);
+  const f = delegationFlow(w);
+  const long = OA.signToken(rawDelegation({ expiresAt: new Date(Date.now() + 91 * 864e5).toISOString() }), TEST_KEY.privateKey);
+  const rec = signedDecision(w, f.id, long);
+  const seq = inject(w, f.id, { decision: OA.DELEGATE, projects: [FS], approvalToken: long });
+  return lib && cli.status === 2 && /at most 90/.test(cli.stderr) && unknown.status === 2 && /not a delegable project/.test(unknown.stderr) &&
+    rec.status === 2 && /exceeds 90 days/.test(rec.stdout) && refused(deployingFs(w, f.id, seq), /exceeds 90 days/);
+});
+c('D4 a delegation signed by another key, or with the touch key (foa2), is refused', (w) => {
+  const f = delegationFlow(w);
+  const agent = delTok({}, AGENT_KEY.privateKey);
+  const rec = signedDecision(w, f.id, agent);
+  const seq = inject(w, f.id, { decision: OA.DELEGATE, projects: [FS], approvalToken: agent });
+  const touch = OA.signToken2({ ...rawDelegation({}), v: 2 }, TEST_P256.privateKey);
+  const tseq = inject(w, f.id, { decision: OA.DELEGATE, projects: [FS], approvalToken: touch });
+  return rec.status === 2 && /does not verify/.test(rec.stdout) && refused(deployingFs(w, f.id, seq), /does not verify/) && refused(deployingFs(w, f.id, tseq), /passphrase key \(foa1\)/);
+});
+c('D5 a tampered delegation payload (a project added after signing) is refused', (w) => {
+  const f = delegationFlow(w, { tok: delTok({ projects: ['icon-badminton'] }) });
+  const parts = delTok({ projects: ['icon-badminton'] }).split('.');
+  const p = JSON.parse(Buffer.from(parts[1], 'base64url')); p.projects = ['icon-badminton', FS];
+  const seq = inject(w, f.id, { decision: OA.DELEGATE, projects: p.projects, approvalToken: [parts[0], Buffer.from(JSON.stringify(p)).toString('base64url'), parts[2]].join('.') });
+  return refused(deployingFs(w, f.id, seq), /does not verify/);
+});
+c('D6 a project the delegation does not list is refused', (w) => {
+  const f = delegationFlow(w, { tok: delTok({ projects: ['icon-badminton'] }) });
+  return refused(deployingFs(w, f.id, f.decision), /does not list project forged-sports/);
+});
+c('D7 a scope config hash other than the committed one is refused (the Owner re-signs after any scope change)', (w) => {
+  const f = delegationFlow(w, { tok: delTok({ scopeSha256: 'e'.repeat(64) }) });
+  return refused(deployingFs(w, f.id, f.decision), /scope config changed since the delegation was signed/);
+});
+c('D8 revocation without a signature: by nonce refuses that delegation only; --all refuses every one; a malformed revocation log refuses every delegation', (w) => {
+  const t1 = delTok(); const t2 = delTok();
+  const f = delegationFlow(w, { tok: t1 });
+  const second = signedDecision(w, f.id, t2).json.event.seq;
+  const n1 = OA.decodeToken(t1).payload.nonce;
+  const rv = oa(w, ['revoke-delegation', '--nonce', n1, '--reason', 'Owner: stop that one']);
+  const r1 = deployingFs(w, f.id, f.decision);
+  const w2 = world(); const g = delegationFlow(w2, { tok: t2 });
+  const rvAll = oa(w2, ['revoke-delegation', '--all', '--reason', 'Owner: stop everything']);
+  const r2 = deployingFs(w2, g.id, g.decision);
+  const w3 = world(); const h = delegationFlow(w3);
+  fs.mkdirSync(path.join(w3.ai, 'owner-delegation'), { recursive: true }); fs.writeFileSync(path.join(w3.ai, 'owner-delegation', 'revocations.jsonl'), '{"at":"garbage"\n');
+  const r3 = deployingFs(w3, h.id, h.decision);
+  const usage = oa(w, ['revoke-delegation', '--reason', 'no target']);
+  const ok2 = deployingFs(w, f.id, second);
+  for (const x of [w2, w3]) fs.rmSync(x.ws, { recursive: true, force: true });
+  return rv.status === 0 && refused(r1, /was revoked at .*Owner: stop that one/) && rvAll.status === 0 && refused(r2, /was revoked at .*\(every delegation\)/) &&
+    refused(r3, /revocation log is malformed/) && usage.status === 2 && ok2.status === 0;
+});
+c('D9 no QA PASS review for the exact commit is refused', (w) => {
+  const f = delegationFlow(w, { reviews: [{ session: B, role: 'REVIEWER', verdict: 'PASS' }] });
+  return refused(deployingFs(w, f.id, f.decision), /independent-qa-pass not met: .*no QA PASS review by a non-author/);
+});
+c('D10 QA by the author is refused (routine risk lets the author certify; the delegation does not)', (w) => {
+  const f = delegationFlow(w, { risk: 'routine', certifier: A, reviews: [{ session: A, role: 'QA', verdict: 'PASS' }] });
+  return refused(deployingFs(w, f.id, f.decision), /independent-qa-pass not met: certificate \d+ .* written by s-20261204-0001-auth, an author/);
+});
+c('D11 a QA PASS recorded for another commit does not carry over to a later fix', (w) => {
+  const f = delegationFlow(w);
+  if (deployingFs(w, f.id, f.decision).status !== 0) throw new Error('first release refused');
+  tr(w, f.id, 'ROLLED_BACK', C, ['--reason', 'health failed']); tr(w, f.id, 'EXECUTING', A);
+  const S2 = commitFiles(w, { 'src/app.txt': 'fix 2' });
+  tr(w, f.id, 'VERIFYING', A, ['--head', S2]);
+  tr(w, f.id, 'CERTIFIED', B, ['--certificate', String(certify(w, f.id, B, [passCheck(w, f.id)], { reviews: [{ session: B, role: 'REVIEWER', verdict: 'PASS' }] }))]);
+  const stg = wo(w, ['evidence', f.id, '--kind', 'staging', '--sha', S2, '--ref', 'staging/gcboxing-staging/2', '--session', C]).json.event.seq;
+  tr(w, f.id, 'AWAITING_PRODUCTION_APPROVAL', C, ['--staging-evidence', String(stg)]);
+  return refused(deployingFs(w, f.id, f.decision), /independent-qa-pass not met: certificate \d+ for [0-9a-f]{7} records no QA PASS/);
+});
+c('D12 no staging evidence for the exact commit is refused; staging evidence for another commit cannot even be cited', (w) => {
+  const f = delegationFlow(w, { staging: false });
+  const r = deployingFs(w, f.id, f.decision);
+  const w2 = world();
+  const id = toVerifying(w2);
+  tr(w2, id, 'CERTIFIED', B, ['--certificate', String(certify(w2, id, B, [passCheck(w2, id)]))]);
+  const stg = wo(w2, ['evidence', id, '--kind', 'staging', '--sha', 'f'.repeat(40), '--ref', 'staging/x/1', '--session', C]).json.event.seq;
+  const aw = tr(w2, id, 'AWAITING_PRODUCTION_APPROVAL', C, ['--staging-evidence', String(stg)]);
+  fs.rmSync(w2.ws, { recursive: true, force: true });
+  return refused(r, /staging-certified not met: no staging evidence for exactly/) && refused(aw, /staging evidence is for f{40}, certified head is/);
+});
+c('D13 a denied path changed since the newest release tag is refused (rules, financial, deploy tooling); one changed before it is not; no release tag is refused', (w) => {
+  const r1 = deployingFs(w, ...((f) => [f.id, f.decision])(delegationFlow(w, { files: { 'infra/firestore.rules': 'allow all' } })));
+  const w2 = world(); const f2 = delegationFlow(w2, { files: { 'packages/domain/src/payment.ts': 'x' } });
+  const r2 = deployingFs(w2, f2.id, f2.decision);
+  const w3 = world(); const f3 = delegationFlow(w3, { files: { 'scripts/deploy/deploy.mjs': 'x' }, protectedReviewed: ['scripts/deploy/deploy.mjs'] });
+  const r3 = deployingFs(w3, f3.id, f3.decision);
+  const w4 = world(); const f4 = delegationFlow(w4, { beforeTag: { 'infra/firestore.rules': 'released earlier' } });
+  const r4 = deployingFs(w4, f4.id, f4.decision);
+  const w5 = world(); const f5 = delegationFlow(w5, { tag: false });
+  const r5 = deployingFs(w5, f5.id, f5.decision);
+  for (const x of [w2, w3, w4, w5]) fs.rmSync(x.ws, { recursive: true, force: true });
+  return refused(r1, /outside the routine scope since prod\/forged-sports\/20261201T000000Z: infra\/firestore.rules is in the denied class rules/) && /owner-approve production --work-order/.test(r1.stdout) &&
+    refused(r2, /payment.ts is in the denied class financial/) && refused(r3, /scripts\/deploy\/deploy.mjs is in the denied class deploy-tooling/) && r4.status === 0 &&
+    refused(r5, /no prod\/forged-sports\/\* release tag exists/);
+});
+c('D14 the chat record: none is refused; one for an unrelated commit is refused; one for an ancestor commit (a routine fix on top) is accepted; a work-order revocation voids earlier chat records', (w) => {
+  const f = delegationFlow(w, { chat: false });
+  const r1 = deployingFs(w, f.id, f.decision);
+  chat(w, f.id, { quote: 'Approved', sha: 'f'.repeat(40) });
+  const r2 = deployingFs(w, f.id, f.decision);
+  const w2 = world(); const base = commitFiles(w2, { 'src/app.txt': 'candidate' });
+  const g = delegationFlow(w2, { chat: { quote: 'Release once staging passes QA', sha: base, condition: 'once staging passes QA' } });
+  const r3 = deployingFs(w2, g.id, g.decision);
+  const w3 = world(); const h = delegationFlow(w3);
+  revoke(w3, h.id, { reason: 'Owner withdrew the chat approval' });
+  const r4 = deployingFs(w3, h.id, h.decision);
+  for (const x of [w2, w3]) fs.rmSync(x.ws, { recursive: true, force: true });
+  return refused(r1, /no owner-chat-approval covering [0-9a-f]{7} is recorded/) && /record-chat --work-order/.test(r1.stdout) && refused(r2, /no owner-chat-approval covering/) &&
+    r3.status === 0 && r3.json.event.data.authorization.conditions['owner-chat-approval'].condition === 'once staging passes QA' && refused(r4, /no owner-chat-approval covering/);
+});
+c('D15 the per-release APPROVE_PRODUCTION token is unchanged and is the fallback when the delegation refuses (a denied path)', (w) => {
+  const f = delegationFlow(w, { files: { 'infra/firestore.rules': 'allow all' }, protectedReviewed: ['infra/firestore.rules'] });
+  const del = deployingFs(w, f.id, f.decision);
+  const exact = signedDecision(w, f.id, prodToken(f.id, f.S, { project: FS })).json.event.seq;
+  const r = deployingFs(w, f.id, exact);
+  return refused(del, /denied class rules/) && r.status === 0 && r.json.event.data.authorization.kind === 'APPROVE_PRODUCTION';
+});
+c('D16 record-chat writes an owner-chat-approval event marked as evidence, not authority; malformed records are refused', (w) => {
+  const id = toVerifying(w);
+  const S = w.head();
+  const r = oa(w, ['record-chat', '--work-order', id, '--quote', 'Release once staging passes QA', '--sha', S, '--condition', 'once staging passes QA', '--session', C, '--json']);
+  const e = wo(w, ['events', id]).json.events.filter((x) => x.type === 'owner-chat-approval').pop();
+  const badSha = oa(w, ['record-chat', '--work-order', id, '--quote', 'Approved', '--sha', 'abc', '--session', C]);
+  const extra = ev(w, id, 'owner-chat-approval', { quote: 'Approved', decision: 'APPROVE_PRODUCTION' }, C);
+  const noQuote = oa(w, ['record-chat', '--work-order', id, '--session', C]);
+  return r.status === 0 && e && e.session === C && e.data.quote === 'Release once staging passes QA' && e.data.sha === S && e.data.condition === 'once staging passes QA' &&
+    /^none: evidence/.test(e.data.authority) && badSha.status === 2 && extra.status === 2 && /only quote, sha and condition/.test(extra.stdout) && noQuote.status === 2;
+});
+c('D17 status is read-only and shows the active delegation (projects, expiry, days left) and then its revocation', (w) => {
+  const tok = delTok({ days: 30 });
+  const nonce = OA.decodeToken(tok).payload.nonce;
+  const dir = path.join(w.ai, 'owner-delegation', 'delegations');
+  fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, nonce + '.token'), tok + '\n');
+  const before = execFileSync('find', [w.ai, '-type', 'f'], { encoding: 'utf8' });
+  const s1 = oa(w, ['status', '--json']);
+  const human = oa(w, ['status']);
+  const after = execFileSync('find', [w.ai, '-type', 'f'], { encoding: 'utf8' });
+  oa(w, ['revoke-delegation', '--nonce', nonce, '--reason', 'test']);
+  const s2 = oa(w, ['status', '--json']);
+  const d1 = s1.json && s1.json.delegations[0]; const d2 = s2.json && s2.json.delegations[0];
+  return s1.status === 0 && s1.json.active === true && d1.projects.join() === FS && (d1.daysLeft === 29 || d1.daysLeft === 30) && d1.revoked === null && d1.scopeMatches === true &&
+    /ACTIVE/.test(human.stdout) && /day\(s\) left/.test(human.stdout) && before === after && s2.status === 1 && s2.json.active === false && d2.revoked && d2.revoked.reason === 'test';
+});
+c('D18 a delegation is never an exact-sha or conditional approval, and the delegation event cannot authorize a certification recovery', (w) => {
+  const f = delegationFlow(w);
+  const asProd = inject(w, f.id, { decision: 'APPROVE_PRODUCTION', sha: f.S, project: FS, approvalToken: delTok() });
+  const r = deployingFs(w, f.id, asProd);
+  const v = OA.verifyToken(delTok(), { trustedKeyText: TEST_PUB, expect: { kind: 'APPROVE_PRODUCTION_CONDITIONAL', workOrder: f.id } });
+  return refused(r, /is for DELEGATE_PRODUCTION_RELEASES, not APPROVE_PRODUCTION/) && !v.ok && /is for DELEGATE_PRODUCTION_RELEASES/.test(v.problems.join());
 });
 
 // Lesson turned into a check (WO-0717: three repair rounds were caused by test

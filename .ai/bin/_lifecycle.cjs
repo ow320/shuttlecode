@@ -38,7 +38,7 @@ const OWNER_AUTH_EPOCH = Date.parse('2026-12-04T19:30:00Z');
 const OA = require('./owner-approve-lib.cjs');
 const ASSIGN_ROLES = ['QA', 'REVIEWER', 'ENGINEER'];
 const EVENT_TYPES = ['imported', 'created', 'planned', 'assigned', 'transition', 'evidence', 'certificate', 'finding',
-  'disposition', 'checkpoint', 'usage', 'owner-decision', 'deployed', 'verified', 'note', 'owner-revocation'];
+  'disposition', 'checkpoint', 'usage', 'owner-decision', 'deployed', 'verified', 'note', 'owner-revocation', 'owner-chat-approval'];
 
 // Forward edges. BLOCKED/PAUSED (from any non-terminal state, back to the state
 // held before), FAILED and CANCELLED (from any non-terminal state) are handled
@@ -390,6 +390,7 @@ function checkApproval(st, events, bySeq, req, data) {
   if (!appr || appr.type !== 'owner-decision') return '--approval must name an owner-decision event';
   const a = appr.data;
   if (a.decision === 'APPROVE_PRODUCTION_CONDITIONAL') return checkConditional(st, events, bySeq, req, data, appr, cert);
+  if (a.decision === OA.DELEGATE) return checkDelegation(st, events, bySeq, req, data, appr, cert);
   if (a.decision !== 'APPROVE_PRODUCTION') return 'owner decision is ' + a.decision;
   if (!cert || a.sha !== cert.data.head) return 'approval is for ' + a.sha + ', certified head is ' + (cert && cert.data.head);
   if (!a.project || !a.environment) return 'approval must name its project and environment';
@@ -414,6 +415,109 @@ function checkApproval(st, events, bySeq, req, data) {
 
 const revokedMessage = (appr, rev) => 'the Owner approval in event ' + appr.seq + ' was revoked by event ' + rev.seq + (rev.data.nonce ? ' (nonce ' + rev.data.nonce.slice(0, 8) + ')' : ' (every approval of ' + rev.data.workOrder + ' issued before ' + rev.at + ')') +
   '; a new Owner approval is needed';
+
+/**
+ * WO-0774: the two release conditions shared by conditional approvals and the standing delegation, for the current
+ * certificate's exact commit S. independent-qa-pass: the certificate is for S, by a non-author, with a non-author QA
+ * PASS review, and (QA774-F3) the certifier and the QA reviewer were each ASSIGNED QA/REVIEWER by the planner (neither
+ * them nor an author) before the certificate. staging-certified: the move to AWAITING_PRODUCTION_APPROVAL after that
+ * certificate cites staging evidence (`workorder evidence --kind staging --sha S --ref <tag>`) for exactly S.
+ * @returns {{ why: string } | { why: null, qa: object, stg: object }}
+ */
+function qaAndStaging(st, events, bySeq, cert) {
+  const S = cert.data.head;
+  const reviews = cert.data.reviews || [];
+  const qa = reviews.find((r) => r.role === 'QA' && r.verdict === 'PASS' && !st.authors.has(r.session));
+  if (st.authors.has(cert.session)) return { why: 'independent-qa-pass not met: certificate ' + cert.seq + ' for ' + S.slice(0, 7) + ' was written by ' + cert.session + ', an author of this work' };
+  if (!qa) return { why: 'independent-qa-pass not met: certificate ' + cert.seq + ' for ' + S.slice(0, 7) + ' records no QA PASS review by a non-author' };
+  const planEv = events.filter((e) => e.type === 'planned').pop();
+  const planner = planEv && planEv.session;
+  if (!planner || st.authors.has(planner)) return { why: 'independent-qa-pass not met: the planner ' + (planner || '(none)') + ' is an author of this work, so nobody independent assigned QA' };
+  const assignedOk = (sid) => events.some((e) => e.type === 'assigned' && e.seq < cert.seq && e.data.session === sid && ['QA', 'REVIEWER'].includes(e.data.role) && e.session === planner && e.session !== sid);
+  for (const sid of new Set([cert.session, qa.session])) if (!assignedOk(sid)) return { why: 'independent-qa-pass not met: ' + sid + ' was not assigned QA/REVIEWER by the planner (' + planner + ') before certificate ' + cert.seq };
+  const aw = [...events].reverse().find((e) => e.type === 'transition' && e.data.to === 'AWAITING_PRODUCTION_APPROVAL');
+  const stg = aw && aw.seq > cert.seq && aw.data.stagingEvidence ? bySeq.get(aw.data.stagingEvidence) : null;
+  if (!stg || stg.type !== 'evidence' || stg.data.kind !== 'staging' || stg.data.sha !== S) return { why: 'staging-certified not met: no staging evidence for exactly ' + S.slice(0, 7) + ' is cited by the move to AWAITING_PRODUCTION_APPROVAL' };
+  return { why: null, qa, stg };
+}
+
+/**
+ * WO-0774 revision (Owner 2026-12-10): a ROUTINE production release under the Owner's standing release delegation
+ * (DELEGATE_PRODUCTION_RELEASES, signed once with the passphrase key, at most 90 days). Authorized iff ALL hold: the
+ * signature verifies under the pinned key; not expired; not revoked (the global revocation log); the project is listed
+ * in the delegation and in the scope config; the scope config's sha256 is the one the Owner signed; independent QA PASS
+ * and staging evidence for exactly the certified commit S (qaAndStaging); the newest release tag of the project is an
+ * ancestor of S and nothing changed since it is in a denied class; and an owner-chat-approval for this work order
+ * (for S, an ancestor of S, or any commit) is recorded and not revoked. Anything else: fall back to a per-release
+ * APPROVE_PRODUCTION token. req.aiDir: the coordination root (revocation log); req.delegationGit / req.scopeConfigs /
+ * req.scopeText / req.delegationRevocations: injected by tests only.
+ */
+function checkDelegation(st, events, bySeq, req, data, appr, cert) {
+  const fallback = (why) => why + ' — this release is not routine under the standing delegation; it needs a per-release Owner approval: `.ai/bin/owner-approve production --work-order ' + appr.wo + ' --sha ' + (cert ? cert.data.head : '<sha>') + '`';
+  if (!cert) return 'no certificate is current';
+  const S = cert.data.head;
+  if (!req.project || !req.environment) return 'DEPLOYING names --project and --environment';
+  const auth = ownerAuthCheck(appr, { kind: OA.DELEGATE, workOrder: appr.wo, project: req.project, environment: req.environment }, req);
+  if (auth.error) return fallback(auth.error);
+  const p = auth.payload;
+  if (!p) return fallback('owner-decision ' + appr.seq + ' has no verifiable release delegation');
+  let revs = req.delegationRevocations;
+  if (revs === undefined) {
+    const r = OA.readDelegationRevocations(req.aiDir || path.resolve(__dirname, '..'));
+    if (r.problem) return r.problem;
+    revs = r.revocations;
+  }
+  const rev = OA.delegationRevocationOf(revs, p);
+  if (rev) return fallback('the release delegation ' + p.nonce.slice(0, 8) + ' was revoked at ' + rev.at + (rev.all ? ' (every delegation)' : '') + (rev.reason ? ': ' + rev.reason : '') + '; re-enabling needs a new signed delegation');
+  // The scope config the Owner signed against, as committed.
+  let configs = req.scopeConfigs; let text = req.scopeText;
+  if (configs === undefined) {
+    const sc = OA.scopeConfigStatus();
+    if (sc.problem) return 'a delegated release needs the committed scope config: ' + sc.problem;
+    configs = [sc.config]; text = sc.text;
+  }
+  if (OA.scopeSha256Of(text) !== p.scopeSha256) return fallback('the scope config changed since the delegation was signed (signed ' + p.scopeSha256.slice(0, 12) + ', committed ' + OA.scopeSha256Of(text).slice(0, 12) + '); the Owner re-signs the delegation');
+  const proj = ((configs[0] || {}).delegation || {}).projects || {};
+  if (!proj[req.project] || typeof proj[req.project].releaseTagGlob !== 'string') return fallback('project ' + req.project + ' is not a delegable project in the scope config');
+  const qs = qaAndStaging(st, events, bySeq, cert);
+  if (qs.why) return fallback(qs.why);
+  // The routine scope: nothing changed since the newest release of this project is in a denied class.
+  if (!st.repo) return 'a delegated release needs a work order planned with --repo (to list the paths changed since the last release)';
+  const g = req.delegationGit || (() => {
+    const tags = gitOk(st.repo, ['tag', '--list', proj[req.project].releaseTagGlob, '--sort=-refname', '--sort=-creatordate']);
+    const tag = tags.status === 0 ? (tags.stdout.split('\n').map((t) => t.trim()).filter(Boolean)[0] || null) : undefined;
+    if (!tag) return { tag };
+    const anc = gitOk(st.repo, ['merge-base', '--is-ancestor', 'refs/tags/' + tag, S]);
+    const diff = gitOk(st.repo, ['-c', 'core.quotepath=off', 'diff', '--name-only', '--no-renames', '-z', 'refs/tags/' + tag, S]);
+    return { tag, isAncestor: anc.status === 0 ? true : anc.status === 1 ? false : null, changed: diff.status === 0 ? diff.stdout.split('\0').filter(Boolean) : null };
+  })();
+  if (g.tag === undefined) return 'cannot list the release tags of ' + req.project + ' in ' + st.repo + ' (refusing rather than guessing)';
+  if (!g.tag) return fallback('no ' + proj[req.project].releaseTagGlob + ' release tag exists in ' + st.repo + ', so the change since the last release cannot be bounded');
+  if (g.isAncestor !== true) return fallback(g.isAncestor === false ? S.slice(0, 7) + ' does not contain the newest release ' + g.tag : 'cannot tell whether ' + S.slice(0, 7) + ' contains the newest release ' + g.tag);
+  if (!Array.isArray(g.changed)) return 'cannot list the paths changed ' + g.tag + '..' + S.slice(0, 7) + ' (refusing rather than guessing)';
+  const outOfScope = OA.scopeProblems({ scope: {} }, g.changed, OA.denyGlobs(configs, req.project));
+  if (outOfScope.length) return fallback('outside the routine scope since ' + g.tag + ': ' + outOfScope.join('; '));
+  // The Owner's chat approval (evidence, not authority) must be on record for this work order.
+  const chat = chatApprovalFor(events, S, (base) => (req.delegationGit ? req.delegationGit.chatAncestor(base) : gitOk(st.repo, ['merge-base', '--is-ancestor', base, S]).status === 0));
+  if (!chat) return fallback('no owner-chat-approval covering ' + S.slice(0, 7) + ' is recorded for ' + appr.wo + ' (record the Owner\'s words: `.ai/bin/owner-approve record-chat --work-order ' + appr.wo + ' --quote "<exact words>" --session <id>`)');
+  data.approvalSeq = appr.seq;
+  data.authorization = { kind: p.kind, keyId: auth.keyId, nonce: p.nonce, releaseSha: S, project: req.project, environment: req.environment, projects: p.projects,
+    expiresAt: p.expiresAt, scopeSha256: p.scopeSha256, releaseTag: g.tag, changed: g.changed.length,
+    conditions: { 'independent-qa-pass': { certificate: cert.seq, certifiedBy: cert.session, qa: qs.qa.session }, 'staging-certified': { evidence: qs.stg.seq, ref: qs.stg.data.ref },
+      'owner-chat-approval': { event: chat.seq, quote: chat.data.quote, ...(chat.data.sha ? { sha: chat.data.sha } : {}), ...(chat.data.condition ? { condition: chat.data.condition } : {}) } } };
+  return null;
+}
+
+/**
+ * WO-0774 revision: the newest owner-chat-approval that covers release S: one with no sha (the work order), with sha S,
+ * or with a sha S descends from (a routine fix on top of what the Owner approved). A work-order revocation
+ * (owner-revocation without a nonce) voids every chat record before it.
+ */
+function chatApprovalFor(events, S, isAncestor) {
+  const lastWoRevocation = events.filter((e) => e.type === 'owner-revocation' && !(e.data || {}).nonce).reduce((m, e) => Math.max(m, e.seq), 0);
+  const chats = events.filter((e) => e.type === 'owner-chat-approval' && e.seq > lastWoRevocation && typeof (e.data || {}).quote === 'string').reverse();
+  return chats.find((e) => !e.data.sha || e.data.sha === S || isAncestor(e.data.sha) === true) || null;
+}
 
 function gitOk(repo, args) {
   const r = spawnSync('git', args, { cwd: repo, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
@@ -444,22 +548,9 @@ function checkConditional(st, events, bySeq, req, data, appr, cert) {
   // Release count: every DEPLOYING that used an approval carrying this nonce.
   const used = events.filter((e) => e.type === 'transition' && e.data.to === 'DEPLOYING' && e.data.approvalSeq && OA.nonceOf(bySeq.get(e.data.approvalSeq)) === p.nonce).length;
   if (used >= p.maxReleases) return renew('the conditional approval in event ' + appr.seq + ' allowed ' + p.maxReleases + ' release(s) and ' + used + ' already used it');
-  // independent-qa-pass: the current certificate is for exactly S, by a non-author, with a non-author QA PASS review.
-  const reviews = cert.data.reviews || [];
-  const qa = reviews.find((r) => r.role === 'QA' && r.verdict === 'PASS' && !st.authors.has(r.session));
-  if (st.authors.has(cert.session)) return renew('independent-qa-pass not met: certificate ' + cert.seq + ' for ' + S.slice(0, 7) + ' was written by ' + cert.session + ', an author of this work');
-  if (!qa) return renew('independent-qa-pass not met: certificate ' + cert.seq + ' for ' + S.slice(0, 7) + ' records no QA PASS review by a non-author');
-  // QA774-F3: independence is ASSIGNED, whatever the risk tier: the certifier and the QA reviewer must each be named in an
-  // `assigned` (QA/REVIEWER) event written before the certificate by the planner, who is neither them nor an author.
-  const planEv = events.filter((e) => e.type === 'planned').pop();
-  const planner = planEv && planEv.session;
-  if (!planner || st.authors.has(planner)) return renew('independent-qa-pass not met: the planner ' + (planner || '(none)') + ' is an author of this work, so nobody independent assigned QA');
-  const assignedOk = (sid) => events.some((e) => e.type === 'assigned' && e.seq < cert.seq && e.data.session === sid && ['QA', 'REVIEWER'].includes(e.data.role) && e.session === planner && e.session !== sid);
-  for (const sid of new Set([cert.session, qa.session])) if (!assignedOk(sid)) return renew('independent-qa-pass not met: ' + sid + ' was not assigned QA/REVIEWER by the planner (' + planner + ') before certificate ' + cert.seq);
-  // staging-certified: the move to AWAITING_PRODUCTION_APPROVAL after this certificate cites staging evidence for S.
-  const aw = [...events].reverse().find((e) => e.type === 'transition' && e.data.to === 'AWAITING_PRODUCTION_APPROVAL');
-  const stg = aw && aw.seq > cert.seq && aw.data.stagingEvidence ? bySeq.get(aw.data.stagingEvidence) : null;
-  if (!stg || stg.type !== 'evidence' || stg.data.kind !== 'staging' || stg.data.sha !== S) return renew('staging-certified not met: no staging evidence for exactly ' + S.slice(0, 7) + ' is cited by the move to AWAITING_PRODUCTION_APPROVAL');
+  const qs = qaAndStaging(st, events, bySeq, cert);
+  if (qs.why) return renew(qs.why);
+  const { qa, stg } = qs;
   // Descent and paths, in the work order's repository.
   if (!st.repo) return 'a conditional approval needs a work order planned with --repo (to prove descent from the reviewed commit and list the changed paths)';
   const g = req.conditionalGit || {

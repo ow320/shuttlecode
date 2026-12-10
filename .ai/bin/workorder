@@ -24,6 +24,14 @@
 //   workorder event WO-0008 --type owner-revocation --data-json '{"nonce":"<32 hex>","reason":"..."}' --session s-...
 //                           WO-0774: revokes one Owner approval (by nonce) or, without a nonce, every approval of the
 //                           work order issued before now. Any session may record it: a revocation only removes authority.
+//   workorder event WO-0008 --type owner-decision --approval-token .ai/owner-delegation/delegations/<nonce>.token --session s-...
+//                           WO-0774 revision: records the Owner's standing release delegation (DELEGATE_PRODUCTION_RELEASES)
+//                           on the work order; DEPLOYING --approval <that event> is then checked against every condition
+//                           of a delegated release (.ai/README.md "Standing release delegation").
+//   workorder event WO-0008 --type owner-chat-approval --data-json '{"quote":"Approved","sha":"<40-hex>","condition":"..."}' --session s-...
+//                           WO-0774 revision: the Owner's words in chat, recorded by a session (use `owner-approve record-chat`).
+//                           EVIDENCE, NOT AUTHORITY: a delegated release requires one; it authorizes nothing by itself.
+//   workorder delegations           read-only: the delegation revocation log (fails if it is malformed)
 //   workorder transition WO-0008 --to <STATE> --session s-... [--head <sha>] [--certificate N] [--approval N]
 //                           [--staging-evidence N] [--deployed-event N] [--verified-event N] [--reason R] [--key K]
 //   workorder state WO-0008         replayed state, allowed next states, what each needs
@@ -223,7 +231,7 @@ function lifecycleWrite(kind) {
     }
   } else if (kind === 'event') {
     const type = opt('type');
-    const allowed = ['finding', 'disposition', 'assigned', 'checkpoint', 'usage', 'certificate', 'owner-decision', 'deployed', 'verified', 'note', 'owner-revocation'];
+    const allowed = ['finding', 'disposition', 'assigned', 'checkpoint', 'usage', 'certificate', 'owner-decision', 'deployed', 'verified', 'note', 'owner-revocation', 'owner-chat-approval'];
     if (!allowed.includes(type)) die(2, 'INVALID', '--type must be one of ' + allowed.join(', '));
     const data = opt('data-json') ? readJsonArg(opt('data-json')) : {};
     if (!data || typeof data !== 'object' || Array.isArray(data)) die(2, 'INVALID', '--data-json must be an object');
@@ -248,6 +256,7 @@ function lifecycleWrite(kind) {
       const fromToken = { decision: p.kind, ...(p.kind === 'AUTHORIZE_CERTIFICATION_RECOVERY' ? { scope: p.workOrder } : {}),
         ...(p.sha ? { sha: p.sha } : {}), ...(p.baseSha ? { baseSha: p.baseSha } : {}), ...(p.project ? { project: p.project } : {}), ...(p.environment ? { environment: p.environment } : {}),
         ...(p.kind === 'APPROVE_PRODUCTION_CONDITIONAL' ? { conditionalScope: p.scope, conditions: p.conditions, maxReleases: p.maxReleases } : {}),
+        ...(p.kind === OA.DELEGATE ? { projects: p.projects, scopeSha256: p.scopeSha256 } : {}),
         ...(p.quote ? { quote: p.quote } : {}), expiresAt: p.expiresAt, approvalToken: token, approvalKeyId: v.keyId, approvalNonce: p.nonce };
       for (const [k, val] of Object.entries(fromToken)) if (k !== 'approvalKeyId' && data[k] !== undefined && JSON.stringify(data[k]) !== JSON.stringify(val)) die(2, 'INVALID', '--data-json says ' + k + ' ' + JSON.stringify(data[k]) + ' but the signed approval says ' + JSON.stringify(val));
       // QA774-F6: only words inside the signature are the Owner's. A session-supplied quote is kept, labelled as the session's.
@@ -274,8 +283,17 @@ function lifecycleWrite(kind) {
       for (const k of Object.keys(data)) if (!['workOrder', 'nonce', 'reason'].includes(k)) die(2, 'INVALID', 'an owner-revocation records only workOrder, nonce and reason (not ' + k + ')');
       data.workOrder = arg;
     }
+    if (type === 'owner-chat-approval') {
+      // WO-0774 revision: the Owner's chat words, as a session heard them. Evidence for the audit trail, never authority.
+      if (typeof data.quote !== 'string' || !data.quote.trim() || data.quote.length > 1000) die(2, 'INVALID', "an owner-chat-approval records the Owner's exact words (quote, 1..1000 characters)");
+      if (data.sha !== undefined && !/^[0-9a-f]{40}$/.test(data.sha)) die(2, 'INVALID', 'an owner-chat-approval sha is the full 40-hex commit');
+      if (data.condition !== undefined && (typeof data.condition !== 'string' || !data.condition.trim() || data.condition.length > 500)) die(2, 'INVALID', 'an owner-chat-approval condition is the Owner\'s condition in words (1..500 characters)');
+      for (const k of Object.keys(data)) if (!['quote', 'sha', 'condition'].includes(k)) die(2, 'INVALID', 'an owner-chat-approval records only quote, sha and condition (not ' + k + ')');
+      data.authority = 'none: evidence of the Owner\'s chat words recorded by session ' + opt('session') + '; authorization comes only from a signed Owner token or the signed release delegation';
+    }
     const conditionalOk = data.approvalToken && data.decision === 'APPROVE_PRODUCTION_CONDITIONAL' && data.baseSha && data.project && data.environment;
-    if (['deployed', 'verified', 'owner-decision'].includes(type) && data.decision !== 'REJECT' && !(data.approvalToken && data.decision === 'AUTHORIZE_CERTIFICATION_RECOVERY') && !conditionalOk && !(data.sha && data.project && data.environment)) die(2, 'INVALID', 'a ' + type + ' event names the sha, project and environment');
+    const delegationOk = data.approvalToken && data.decision === OA.DELEGATE && Array.isArray(data.projects) && data.environment;
+    if (['deployed', 'verified', 'owner-decision'].includes(type) && data.decision !== 'REJECT' && !(data.approvalToken && data.decision === 'AUTHORIZE_CERTIFICATION_RECOVERY') && !conditionalOk && !delegationOk && !(data.sha && data.project && data.environment)) die(2, 'INVALID', 'a ' + type + ' event names the sha, project and environment');
     pre = { type, data };
   } else if (kind === 'evidence') {
     const evKind = opt('kind', 'check');
@@ -402,7 +420,7 @@ function lifecycleCriticalInner(kind, session, pre, ran, ctx) {
     const chk = LC.checkTransition(st, events, opt('to'), { session, base, changed, protectedPatterns,
       head: opt('head'), certificate: opt('certificate'), approval: opt('approval'), stagingEvidence: opt('staging-evidence'),
       deployedEvent: opt('deployed-event'), verifiedEvent: opt('verified-event'), reason: opt('reason'),
-      project: opt('project'), environment: opt('environment') });
+      project: opt('project'), environment: opt('environment'), aiDir: L.AI_DIR });
     if (!chk.ok) return { ok: false, code: 6, result: 'TRANSITION_REFUSED', message: chk.reason };
     res = LC.appendEvent(L.AI_DIR, arg, events, 'transition', session, chk.data, key);
   }
@@ -416,7 +434,14 @@ function lifecycleCriticalInner(kind, session, pre, ran, ctx) {
 /** WO-0774: what authorized a deployment, printed with every DEPLOYING transition. */
 function authorizationAudit(a) {
   const lines = ['  authorized by ' + a.kind + ' · Owner key ' + a.keyId + ' · nonce ' + a.nonce + ' · release ' + (a.releaseSha || '').slice(0, 12) + ' to ' + a.project + '/' + a.environment];
-  if (a.baseSha) {
+  if (a.kind === OA.DELEGATE) {
+    const c = a.conditions || {};
+    lines.push('  standing release delegation: projects ' + (a.projects || []).join(', ') + ' · valid until ' + a.expiresAt + ' · scope config sha256 ' + String(a.scopeSha256 || '').slice(0, 12));
+    lines.push('  routine scope: ' + a.changed + ' path(s) changed since release tag ' + a.releaseTag + ', none in a denied class');
+    if (c['independent-qa-pass']) lines.push('  condition independent-qa-pass: certificate event ' + c['independent-qa-pass'].certificate + ' by ' + c['independent-qa-pass'].certifiedBy + ', QA PASS by ' + c['independent-qa-pass'].qa);
+    if (c['staging-certified']) lines.push('  condition staging-certified: staging evidence event ' + c['staging-certified'].evidence + ' (' + c['staging-certified'].ref + ')');
+    if (c['owner-chat-approval']) lines.push('  owner chat approval (evidence, not authority): event ' + c['owner-chat-approval'].event + ' "' + c['owner-chat-approval'].quote + '"');
+  } else if (a.baseSha) {
     lines.push('  conditional scope: descends from ' + a.baseSha.slice(0, 12) + ' · ' + a.changed + ' path(s) changed · allowPaths ' + (a.scope && a.scope.allowPaths ? a.scope.allowPaths.join(', ') : '(any)') +
       ' · denied classes ' + ((a.scope && a.scope.denyClasses) || []).join(', ') + ' · release ' + a.release + ' of ' + a.maxReleases);
     const c = a.conditions || {};
@@ -515,6 +540,14 @@ switch (cmd) {
 
   case 'plan': case 'evidence': case 'event': case 'transition': {
     lifecycleWrite(cmd);
+    break;
+  }
+
+  case 'delegations': {
+    // WO-0774 revision: read-only. The forged deploy gate reads the revocation log through this; malformed: refused.
+    const r = OA.readDelegationRevocations(L.AI_DIR);
+    if (r.problem) die(5, 'CHAIN_BROKEN', r.problem);
+    out({ result: 'OK', revocations: r.revocations }, r.revocations.length ? r.revocations.map((x) => x.at + '  ' + (x.all ? 'ALL delegations issued before this' : 'nonce ' + x.nonce) + '  ' + (x.reason || '')).join('\n') : '(no delegation revocations)');
     break;
   }
 

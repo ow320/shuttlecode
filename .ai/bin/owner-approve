@@ -3,6 +3,22 @@
 // The Owner's approval command (WO-0737). Run by the Owner, in the Owner's own terminal, at the workspace root.
 // An agent session has no terminal to type the passphrase into, so it cannot produce an approval by itself.
 //
+// ROUTINE RELEASES (WO-0774 revision, Owner 2026-12-10): the Owner signs a standing release delegation ONCE per <= 90
+// days with the passphrase key, then approves each routine release by saying "Approved" in chat; the session records
+// those words with record-chat. Each release is still checked (independent QA PASS + staging for the exact commit, no
+// denied path since the last release, delegation unexpired and unrevoked, chat record present). Non-routine releases
+// (a denied path, destructive production data, infrastructure spend, security controls, money movement) need a
+// per-release `owner-approve production` token. Touch ID (setup-touch/request) is optional and never required.
+//
+//   owner-approve delegate --projects <p1,p2,...|forged-all> [--days 90]
+//                                           Owner, once per <= 90 days (passphrase): DELEGATE_PRODUCTION_RELEASES
+//   owner-approve status [--json]           read-only: the delegations on record, projects, expiry, days left, revoked
+//   owner-approve revoke-delegation (--nonce <32-hex> | --all) --reason "..." [--session <id>]
+//                                           anyone, unsigned (revoking only removes authority); immediate
+//   owner-approve record-chat --work-order WO-NNNN --quote "<the Owner's exact words>" --session <id>
+//                            [--sha <40-hex>] [--condition "once staging passes QA"]
+//                                           the session records the Owner's chat approval: EVIDENCE, NOT AUTHORITY
+//
 //   owner-approve setup                     one time: create the Owner key (passphrase twice), pin the public key
 //   owner-approve production --work-order WO-NNNN --sha <40-hex> [--project forged-sports] [--environment production]
 //                            [--hours 24] [--quote "the Owner's words"]
@@ -15,7 +31,7 @@
 //   owner-approve check                     which keys are pinned where (no passphrase, no touch)
 //   owner-approve verify <token|file> [--key <pub file>] [--p256-key <pub file>]   decode and verify a token (anyone)
 //
-// WO-0774 one-touch approvals (no terminal, no passphrase; the Owner touches the Touch ID sensor):
+// WO-0774 one-touch approvals, OPTIONAL (no terminal, no passphrase; the Owner touches the Touch ID sensor):
 //   owner-approve setup-touch               Owner, once: builds the signer, creates the Secure Enclave key (Touch ID
 //                                           only), makes ONE test signature so you see the real sheet, pins the key
 //   owner-approve request production  --work-order WO-NNNN --sha <40-hex> [--project ...] [--environment ...] [--hours N]
@@ -57,6 +73,8 @@ const TOUCH_BLOB = path.join(HOME, 'touch-key.blob');
 const TOUCH_PUB = path.join(HOME, 'touch-key.pub');
 const SIGNER_SRC = path.join(__dirname, 'owner-confirm', 'main.swift');
 const allOpts = (n) => argv.reduce((a, x, i) => (x === '--' + n && argv[i + 1] ? [...a, argv[i + 1]] : a), []);
+const AI_DIR = process.env.AI_DIR ? path.resolve(process.env.AI_DIR) : path.resolve(__dirname, '..');
+const DELEGATIONS = path.join(OA.delegationDir(AI_DIR), 'delegations');
 const KIND_OF = { production: 'APPROVE_PRODUCTION', recovery: 'AUTHORIZE_CERTIFICATION_RECOVERY', conditional: 'APPROVE_PRODUCTION_CONDITIONAL' };
 /** The payload fields every approval command reads from its flags. */
 function payloadFrom(kind, v, keyId) {
@@ -220,6 +238,100 @@ switch (cmd) {
       '\n  pinned for the work-order lifecycle: ' + pinFiles.join(', ') +
       '\nTell the CTO: "pin touch key ' + id + '". The CTO commits it as .ai/bin/owner-approve-p256.pub (workspace) and forged scripts/deploy/owner-approval-p256.pub;' +
       ' the forged copy is trusted by the deploy gate only after a release that carries it ships, approved with your passphrase key. Confirm with: .ai/bin/owner-approve check');
+    break;
+  }
+
+  case 'delegate': {
+    // WO-0774 revision: the Owner, once per <= 90 days, with the passphrase key (never Touch ID).
+    const pubText = readOr(KEY_PUB);
+    const sc = OA.scopeConfigStatus();
+    if (sc.problem) die(1, 'cannot sign a delegation without the committed scope config: ' + sc.problem);
+    const dcfg = sc.config.delegation || {};
+    const raw = String(opt('projects') || '').split(',').map((x) => x.trim()).filter(Boolean);
+    if (!raw.length) die(2, 'delegate --projects <p1,p2,...|forged-all> [--days 90]');
+    const projects = [...new Set(raw.flatMap((x) => (x === 'forged-all' ? dcfg.forgedAll || [] : [x])))];
+    const unknown = projects.filter((x) => !(dcfg.projects || {})[x]);
+    if (unknown.length) die(2, 'not a delegable project in ' + path.basename(OA.SCOPE_FILE) + ': ' + unknown.join(', ') + ' (adding one is a security-control change through a work order)');
+    let payload;
+    try { payload = OA.buildPayload({ kind: OA.DELEGATE, projects, days: opt('days', OA.MAX_DELEGATION_DAYS), scopeSha256: sc.sha256, keyId: pubText ? OA.keyIdOf(pubText) : undefined }); } catch (e) { die(2, e.message); }
+    if (!fs.existsSync(KEY_ENC) || !pubText) die(1, 'no Owner key yet. One-time setup, in your own terminal at the workspace root: .ai/bin/owner-approve setup');
+    const fd = openTty();
+    fs.writeSync(fd, '\nYou are delegating ROUTINE production releases:\n  ' + payload.kind + '\n  projects     ' + payload.projects.join(', ') + '\n  environment  production\n  valid until  ' + payload.expiresAt +
+      '\n  scope config sha256 ' + payload.scopeSha256 + '\n  key          ' + payload.keyId +
+      '\nEach release still needs: independent QA PASS and staging for the exact commit, no denied path since the last release, and your chat approval on record.\n' +
+      'You can revoke at any time: .ai/bin/owner-approve revoke-delegation --all --reason "..."\n');
+    const pass = ask(fd, 'Passphrase to sign (Ctrl-C to cancel): ', true);
+    let key;
+    try { key = OA.decryptPrivateKey(fs.readFileSync(KEY_ENC, 'utf8'), pass); } catch (e) { die(1, e.message); }
+    const token = OA.signToken(payload, key);
+    const check = OA.verifyToken(token, { trustedKeyText: pubText, expect: { kind: OA.DELEGATE } });
+    if (!check.ok) die(1, 'self-check failed: ' + check.problems.join('; '));
+    const out = path.join(HOME, 'outbox', 'DELEGATION-' + payload.nonce.slice(0, 8) + '.token');
+    writeAtomic(out, token + '\n', 0o644);
+    const installed = path.join(DELEGATIONS, payload.nonce + '.token');
+    writeAtomic(installed, token + '\n', 0o644);
+    const pinned = OA.trustedKeyText();
+    console.log(token + '\n\nSigned. Saved to ' + out + ' and ' + installed + '\nA session records it on each work order it releases with:\n  .ai/bin/workorder event WO-NNNN --type owner-decision --approval-token ' + path.relative(process.cwd(), installed) + ' --session <id>' +
+      '\nRenew before ' + payload.expiresAt + ' with the same command.' +
+      (pinned && OA.keyIdOf(pinned) !== payload.keyId ? '\nWARNING: the pinned key is ' + OA.keyIdOf(pinned) + ', not your key ' + payload.keyId + ' — this delegation will be refused.' : ''));
+    break;
+  }
+
+  case 'status': {
+    // WO-0774 revision: read-only. Every delegation on record, verified, with its revocation and expiry.
+    const now = Date.now();
+    const pin = OA.pinStatus();
+    const sc = OA.scopeConfigStatus();
+    const revs = OA.readDelegationRevocations(AI_DIR);
+    let files = [];
+    try { files = fs.readdirSync(DELEGATIONS).filter((x) => x.endsWith('.token')).sort(); } catch { files = []; }
+    const rows = files.map((fname) => {
+      const tok = (readOr(path.join(DELEGATIONS, fname)) || '').trim();
+      const v = OA.verifyToken(tok, { trustedKeyText: pin.text, expect: { kind: OA.DELEGATE } });
+      const p = v.payload || {};
+      const rev = revs.revocations ? OA.delegationRevocationOf(revs.revocations, p) : null;
+      const daysLeft = p.expiresAt ? Math.floor((Date.parse(p.expiresAt) - now) / 86400000) : null;
+      const expired = p.expiresAt ? Date.parse(p.expiresAt) <= now : true;
+      const scopeOk = !!(sc.sha256 && p.scopeSha256 === sc.sha256);
+      const valid = v.ok && !rev && !revs.problem && scopeOk;
+      return { file: path.join(DELEGATIONS, fname), nonce: p.nonce || null, projects: p.projects || [], issuedAt: p.issuedAt || null, expiresAt: p.expiresAt || null, daysLeft: expired ? 0 : daysLeft,
+        expired, revoked: rev ? { at: rev.at, all: rev.all === true, reason: rev.reason || null } : null, scopeMatches: scopeOk, signatureOk: v.ok || (v.problems.length === 1 && expired && /expired/.test(v.problems[0])), active: valid, problems: v.problems };
+    });
+    const active = rows.filter((r) => r.active);
+    process.exitCode = active.length ? 0 : 1;
+    if (has('json')) { console.log(JSON.stringify({ active: active.length > 0, delegations: rows, revocationLogProblem: revs.problem, pinProblem: pin.problem, scopeProblem: sc.problem }, null, 2)); break; }
+    if (pin.problem) console.log('WARNING: ' + pin.problem);
+    if (revs.problem) console.log('WARNING: ' + revs.problem);
+    if (!rows.length) console.log('No release delegation on record (' + DELEGATIONS + '). The Owner signs one with: .ai/bin/owner-approve delegate --projects forged-all --days 90');
+    for (const r of rows) {
+      console.log((r.active ? 'ACTIVE   ' : 'INACTIVE ') + (r.nonce || '(unreadable)') + '\n  projects    ' + r.projects.join(', ') + '\n  expires     ' + r.expiresAt + (r.expired ? '  (EXPIRED)' : '  (' + r.daysLeft + ' day(s) left)') +
+        '\n  revoked     ' + (r.revoked ? 'YES at ' + r.revoked.at + (r.revoked.all ? ' (all)' : '') + (r.revoked.reason ? ': ' + r.revoked.reason : '') : 'no') +
+        '\n  scope       ' + (r.scopeMatches ? 'matches the committed scope config' : 'DOES NOT match the committed scope config (re-sign)') + (r.problems.length && !r.active ? '\n  problems    ' + r.problems.join('; ') : ''));
+    }
+    break;
+  }
+
+  case 'revoke-delegation': {
+    // WO-0774 revision: unsigned and immediate; it only removes authority. Re-enabling needs a new signed delegation.
+    const nonce = opt('nonce'); const all = has('all');
+    if ((!nonce && !all) || (nonce && all) || !opt('reason') || (nonce && !/^[0-9a-f]{32}$/.test(nonce))) die(2, 'revoke-delegation (--nonce <32-hex> | --all) --reason "..." [--session <id>]');
+    const rec = { at: new Date().toISOString(), ...(all ? { all: true } : { nonce }), reason: opt('reason'), by: opt('session') || 'owner-approve (unsigned)' };
+    const before = OA.readDelegationRevocations(AI_DIR);
+    fs.mkdirSync(OA.delegationDir(AI_DIR), { recursive: true });
+    fs.appendFileSync(OA.revocationsFile(AI_DIR), JSON.stringify(rec) + '\n', { mode: 0o644 });
+    console.log('Revoked ' + (all ? 'EVERY release delegation issued before ' + rec.at : 'release delegation ' + nonce) + '. Recorded in ' + OA.revocationsFile(AI_DIR) +
+      ' (commit it in the workspace repository so its removal would show).' + (before.problem ? '\nWARNING: ' + before.problem : ''));
+    break;
+  }
+
+  case 'record-chat': {
+    // WO-0774 revision: evidence of the Owner's chat words; never authority by itself.
+    const wo = opt('work-order');
+    if (!/^WO-\d{4,}$/.test(wo || '') || !opt('quote') || !opt('session')) die(2, 'record-chat --work-order WO-NNNN --quote "<the Owner\'s exact words>" --session <id> [--sha <40-hex>] [--condition "..."]');
+    const data = { quote: opt('quote'), ...(opt('sha') ? { sha: opt('sha') } : {}), ...(opt('condition') ? { condition: opt('condition') } : {}) };
+    const r = spawnSync(process.execPath, [path.join(__dirname, 'workorder'), 'event', wo, '--type', 'owner-chat-approval', '--data-json', '-', '--session', opt('session'), ...(has('json') ? ['--json'] : [])],
+      { input: JSON.stringify(data), encoding: 'utf8', stdio: ['pipe', 'inherit', 'inherit'] });
+    process.exitCode = r.status === null ? 1 : r.status;
     break;
   }
 

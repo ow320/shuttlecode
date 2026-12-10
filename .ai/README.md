@@ -729,8 +729,8 @@ refused as authorization, and the refusal message names the Owner's commands.
 The forged deploy gate verifies the same token against `forged/scripts/deploy/owner-approval.pub`. Design and limits:
 `forged/docs/engineering-engine/owner-approval-authenticity.md`.
 
-**One-touch and conditional approvals (WO-0774).** Additions; the passphrase path above is unchanged and stays in force
-until the Owner switches.
+**One-touch and conditional approvals (WO-0774).** Additions; the passphrase path above is unchanged. One-touch (Touch ID)
+is **optional**; it is not required for anything. The routine flow is the standing release delegation below.
 
 - A `foa2` token is signed by the Owner's Secure Enclave key (Touch ID per signature, no password fallback) and verifies
   under `.ai/bin/owner-approve-p256.pub`, committed at HEAD like the other pin. A session asks for one with
@@ -752,6 +752,58 @@ until the Owner switches.
   - A conditional release needs its certifier and QA reviewer assigned by the planner before the certificate, at any
     risk tier.
   - A session's quote recorded next to a token without signed words becomes `sessionNote`.
+
+**Standing release delegation and chat approval (WO-0774 revision, Owner decision 2026-12-10).** This is the
+**routine** release flow. The Owner approves routine releases by saying "Approved" in chat. Chat words cannot be
+verified cryptographically, so the authority comes from a delegation signed once, and every release is still checked
+mechanically.
+
+- **Sign** (Owner, own terminal, workspace root, one passphrase, at most once per 90 days):
+  `.ai/bin/owner-approve delegate --projects forged-all --days 90`. This produces a `DELEGATE_PRODUCTION_RELEASES`
+  token, signed with the **passphrase key only** (`foa1`). More than 90 days is refused at issue and at verification.
+  - The token signs an explicit `projects` list. `forged-all` expands from `delegation.forgedAll` in
+    `.ai/bin/owner-approve-scope.json`.
+  - It also signs the sha256 of that committed scope config. **Any change to the scope config, including adding a
+    project, invalidates every delegation** until the Owner signs again.
+  - The token is installed at `.ai/owner-delegation/delegations/<nonce>.token`.
+- **Record** on each work order to be released:
+  `workorder event WO-N --type owner-decision --approval-token .ai/owner-delegation/delegations/<nonce>.token --session <id>`.
+  Record the Owner's chat words too:
+  `.ai/bin/owner-approve record-chat --work-order WO-N --quote "<exact words>" --session <id> [--sha S] [--condition "…"]`.
+  This writes an `owner-chat-approval` event. It is **evidence, not authority**: it authorizes nothing alone, but a
+  delegated release requires one.
+- **DEPLOYING** `--approval <delegation event> --project P --environment production` is allowed only if all of these
+  hold:
+  - the signature verifies under the pinned key;
+  - the delegation is unexpired;
+  - it is unrevoked;
+  - P is listed in the delegation and in the scope config;
+  - the scope sha256 matches;
+  - an independent QA PASS for exactly the certified sha S, with the conditional-approval QA-assignment rules;
+  - staging evidence for exactly S is cited by the move to AWAITING_PRODUCTION_APPROVAL;
+  - S contains the newest release tag of P (`delegation.projects.<P>.releaseTagGlob`, in the work order's `--repo`);
+  - no path changed since that tag is in a deny class;
+  - an `owner-chat-approval` for WO-N covers S: it names no sha, names S, or names an ancestor of S. A work-order
+    `owner-revocation` voids earlier chat records.
+
+  The forged deploy gate re-checks all of this independently, against the release tag on origin.
+- **Fallback.** Anything else is refused, and the refusal names the per-release
+  `owner-approve production --work-order WO-N --sha S`. That path is unchanged. **Non-routine releases always need it**:
+  - deny-list paths (money, approval system and security controls, IAM/secrets, rules, destructive migration markers);
+  - destructive production data operations;
+  - infrastructure spend;
+  - security-control changes;
+  - money movement.
+- **Revoke** (any session, unsigned, immediate):
+  `.ai/bin/owner-approve revoke-delegation (--nonce N | --all) --reason "…"`. This appends to
+  `.ai/owner-delegation/revocations.jsonl`; commit that file so its removal would show. A malformed log refuses every
+  delegation. Re-enabling needs a new signed delegation.
+- **Status** (read-only): `.ai/bin/owner-approve status [--json]` shows projects, expiry, days left and whether the
+  delegation is revoked. **Renew** with the same `delegate` command before expiry.
+- **Residual risk** (accepted by the Owner): an agent could release a certified sha without the Owner's chat word, but
+  only inside routine scope. It is bounded by independent QA, staging, the deny list, the 90-day expiry, revocation and
+  the audit recorded on the DEPLOYING transition. Design:
+  `forged/docs/engineering-engine/owner-approval-authenticity.md` §9.
 
 **Protected paths (WO-0721).** The gate is opt-in per work order: without `--repo` on the plan, it does not apply. Plan with `--repo <path>` and the lifecycle records
 the repository HEAD as `base` when work first moves to EXECUTING. At CERTIFIED it

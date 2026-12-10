@@ -143,5 +143,20 @@
         "scripts/**"
       ]
     }
+  },
+  "delegation": {
+    "about": "WO-0774 standing release delegation (DELEGATE_PRODUCTION_RELEASES). A delegation names projects from this list only; 'forged-all' expands to forgedAll. Each project names the release tags of its repository (releaseTagGlob): a delegated release is refused unless the newest such tag is an ancestor of the release and nothing it changed since that tag is in a denied class above. Adding a project (or changing anything in this file) is a security-control change: it changes this file's sha256, which every delegation signs, so every existing delegation stops authorizing until the Owner signs a new one. To add a project: add an entry under 'projects' and to 'forgedAll' through a work order, ship it with a per-release APPROVE_PRODUCTION token, then the Owner re-signs the delegation.",
+    "forgedAll": [
+      "forged-sports",
+      "icon-badminton"
+    ],
+    "projects": {
+      "forged-sports": {
+        "releaseTagGlob": "prod/forged-sports/*"
+      },
+      "icon-badminton": {
+        "releaseTagGlob": "wo*-production-*"
+      }
+    }
   }
 }
