@@ -132,6 +132,19 @@ c('U11 the token upgrades its own session; a live anchor is never replaced; lega
   const leg = L.anchorToRecord(legacy, own(legacy, t, 512, 'tok-l'), () => t, 512);
   return up && up.pid === 500 && keep === null && re && re.pid === 600 && leg === null;
 });
+c('U13 a nested runtime (claude -p from a Bash call) or a spoofed runtime in between is another session', () => {
+  const t = fakeTable(); const s = anchoredSession(t);
+  t.set(510, { ppid: 500, etimeSec: 5, command: '/bin/zsh' });
+  t.set(550, { ppid: 510, etimeSec: 4, command: '/Users/x/.local/share/claude/versions/2.1.335' }); // nested Claude Code
+  t.set(551, { ppid: 550, etimeSec: 1, command: '/bin/zsh' }); t.set(552, { ppid: 551, etimeSec: 0, command: 'node' });
+  t.set(560, { ppid: 510, etimeSec: 4, command: '/tmp/evil/bin/claude' }); // spoofed runtime name
+  t.set(561, { ppid: 560, etimeSec: 1, command: '/bin/zsh' }); t.set(562, { ppid: 561, etimeSec: 0, command: 'node' });
+  t.set(570, { ppid: 510, etimeSec: 4, command: '/usr/local/bin/node' }); // an ordinary dispatcher in between
+  t.set(571, { ppid: 570, etimeSec: 0, command: 'node' });
+  const nested = own(s, t, 552); const spoof = own(s, t, 562); const plain = own(s, t, 571);
+  return !nested.ok && nested.exitCode === 13 && !spoof.ok && spoof.exitCode === 13 && plain.ok && plain.proof === 'anchor' &&
+    L.anchorStatus(s.anchor, 552, t) === 'foreign' && L.anchorStatus(s.anchor, 562, t) === 'foreign';
+});
 c('U12 a session with an explicit --pid or a live recorded pid keeps pid ownership (no anchor)', () => {
   const t = fakeTable();
   const fresh = L.anchorToRecord(null, { ok: true, proof: 'new-session', recordedLive: false }, () => t, 512);
@@ -281,10 +294,57 @@ c('E4 anchor proof does routine work-order administration only; plans, assignmen
       await step('note/anchor', W(['event', id, '--type', 'note', '--data-json', w.data, '--session', C]), ok),
       await step('checkpoint/anchor', W(['event', id, '--type', 'checkpoint', '--data-json', w.data, '--session', C]), ok),
       await step('staging-evidence/anchor', W(['evidence', id, '--kind', 'staging', '--sha', head, '--ref', 'staging/x/1', '--session', C]), ok),
-      await step('CLOSED/anchor', W(['transition', id, '--to', 'CLOSED', '--session', C, '--reason', 'tooling, nothing deployed']), ok));
+      // F2: closing from CERTIFIED (no deployment) is not routine: token only
+      await step('CLOSED-from-CERTIFIED/anchor', W(['transition', id, '--to', 'CLOSED', '--session', C, '--reason', 'tooling, nothing deployed']), scoped),
+      await step('CLOSED-from-CERTIFIED/token', W(['transition', id, '--to', 'CLOSED', '--session', C, '--reason', 'tooling, nothing deployed'], tok[C]), ok));
     const final = json(await W(['state', id]));
-    const pass = results.every(Boolean) && final.state === 'CLOSED';
+    // F3: every event says how its writer proved the session; the chain still verifies
+    const evs = fs.readFileSync(path.join(w.ai, 'work-orders', id + '.events.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    const proofOf = (pred) => (evs.find(pred) || {}).proof;
+    const proofs = proofOf((e) => e.type === 'planned') === 'token' && proofOf((e) => e.type === 'certificate') === 'token' &&
+      proofOf((e) => e.type === 'note') === 'anchor' && proofOf((e) => e.type === 'evidence' && e.data.kind === 'check') === 'anchor' &&
+      evs.every((e) => ['token', 'anchor'].includes(e.proof)) && (await W(['events', id])).status === 0;
+    log.proofs = proofs;
+    const pass = results.every(Boolean) && proofs && final.state === 'CLOSED';
     if (!pass) console.log('        ', JSON.stringify({ log, final: final && final.state }));
+    return pass;
+  } finally { await A.stop(); fs.rmSync(w.ws, { recursive: true, force: true }); }
+});
+
+c('E5 anchor closes only from PRODUCTION_VERIFIED; cancel with open findings or from REPAIR_REQUIRED needs the token', async () => {
+  const w = e2eWorld(); const A = w.start(w.rt[0]);
+  const LC = require('./_lifecycle.cjs');
+  try {
+    const W = (args, tok) => A.run(tool('workorder', [...args, '--json']), tok ? { AI_SESSION_TOKEN: tok } : undefined);
+    const C = 's-20261209-1007-c1c1';
+    const mkWo = async () => json(await W(['new', '--title', 'scope'])).workOrder;
+    const first = await mkWo();
+    const tokC = json(await A.run(tool('claim', ['--session', C, '--work-order', first, '--repo', 'app', '--path', 'c/**', '--mode', 'WRITE', '--json']))).ownerToken;
+    // Fixture logs in a given state, chained and anchored as workorder would leave them (no proof field: a pre-WO-0775 log).
+    const at = async (events) => {
+      const id = await mkWo(); const evs = [];
+      LC.appendEvent(w.ai, id, evs, 'created', C, { title: 'x' });
+      for (const [type, data] of events) LC.appendEvent(w.ai, id, evs, type, C, data);
+      const rf = path.join(w.ai, 'work-orders', id + '.json'); const rec = JSON.parse(fs.readFileSync(rf, 'utf8'));
+      rec.lifecycle = { anchor: LC.anchorOf(w.ai, id) }; fs.writeFileSync(rf, JSON.stringify(rec));
+      return id;
+    };
+    const tr = (id, to, tok) => W(['transition', id, '--to', to, '--session', C, '--reason', 'r'], tok);
+    const scoped = (r) => r.status === 2 && /authorizes routine work-order administration only/.test(r.stdout);
+    const pv = await at([['transition', { from: 'DEPLOYED', to: 'PRODUCTION_VERIFIED' }]]);
+    const rb = await at([['transition', { from: 'DEPLOYED', to: 'ROLLED_BACK' }]]);
+    const rr = await at([['finding', { criterion: 'AC1', location: 'a:1' }], ['transition', { from: 'VERIFYING', to: 'REPAIR_REQUIRED' }]]);
+    const of = await at([['transition', { from: 'EXECUTING', to: 'VERIFYING', head: 'a'.repeat(40) }], ['finding', { criterion: 'AC1', location: 'a:1' }]]);
+    const clean = await at([['transition', { from: 'PLANNED', to: 'EXECUTING' }]]);
+    const r = {
+      pvAnchor: (await tr(pv, 'CLOSED')).status === 0,
+      rbAnchor: scoped(await tr(rb, 'CLOSED')), rbToken: (await tr(rb, 'CLOSED', tokC)).status === 0,
+      rrAnchor: scoped(await tr(rr, 'CANCELLED')), rrToken: (await tr(rr, 'CANCELLED', tokC)).status === 0,
+      ofAnchor: scoped(await tr(of, 'CANCELLED')), ofToken: (await tr(of, 'CANCELLED', tokC)).status === 0,
+      cleanAnchor: (await tr(clean, 'CANCELLED')).status === 0,
+    };
+    const pass = Object.values(r).every(Boolean);
+    if (!pass) console.log('        ', JSON.stringify(r));
     return pass;
   } finally { await A.stop(); fs.rmSync(w.ws, { recursive: true, force: true }); }
 });

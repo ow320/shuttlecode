@@ -892,6 +892,10 @@ const anchorFingerprint = (command) => crypto.createHash('sha256').update(String
 /** The nearest Claude Code ancestor of `pid`, as an anchor record, or null. */
 function findAnchor(pid, table, nowMs = Date.now()) {
   if (String(process.env.AI_SESSION_ANCHOR || '').toLowerCase() === 'off') return null;
+  return nearestRuntime(pid, table, nowMs);
+}
+/** Env-independent: the nearest ancestor of `pid` that looks like an agent runtime. */
+function nearestRuntime(pid, table, nowMs = Date.now()) {
   const seen = new Set();
   let cur = table.has(pid) ? table.get(pid).ppid : null;
   for (let i = 0; i < 256 && cur && cur > 1 && !seen.has(cur); i++) {
@@ -906,9 +910,12 @@ function findAnchor(pid, table, nowMs = Date.now()) {
   return null;
 }
 /**
- * State of a recorded anchor for a caller: 'ok' (alive, same process, an
- * ancestor of the caller), 'foreign' (alive, same process, NOT the caller's
- * ancestor), 'dead', or 'recycled' (the pid now belongs to another process).
+ * State of a recorded anchor for a caller: 'ok' (alive, same process, and the
+ * caller's NEAREST runtime ancestor), 'foreign' (alive, same process, but not
+ * the caller's nearest runtime -- an unrelated caller, or one under a nested or
+ * spoofed runtime in between, e.g. `claude -p` dispatched from a Bash call:
+ * that is another Claude Code session), 'dead', or 'recycled' (the pid now
+ * belongs to another process).
  */
 function anchorStatus(anchor, callerPid, table, nowMs = Date.now()) {
   const apid = Number(anchor && anchor.pid) || 0;
@@ -921,7 +928,8 @@ function anchorStatus(anchor, callerPid, table, nowMs = Date.now()) {
   if (row.etimeSec == null || !Number.isFinite(recordedStart)) return 'recycled';
   if (Math.abs(nowMs - row.etimeSec * 1000 - recordedStart) > PID_RECYCLE_SLACK_MS) return 'recycled';
   if (anchor.fingerprint && row.command != null && anchorFingerprint(row.command) !== anchor.fingerprint) return 'recycled';
-  return ancestryOf(callerPid, table).has(apid) ? 'ok' : 'foreign';
+  const near = nearestRuntime(callerPid, table, nowMs);
+  return near && near.pid === apid && near.fingerprint === anchorFingerprint(row.command) ? 'ok' : 'foreign';
 }
 
 function mutexDir() { return path.join(AI_DIR, 'runtime', 'claim-mutex'); }
@@ -1568,7 +1576,7 @@ module.exports = {
   get AI_DIR() { return AI_DIR; }, setAiDir, ROOT, STALE_MINUTES, MUTATING, MODES, TERMINAL_SESSION_STATUS,
   MUTEX_TIMEOUT_MS, MUTEX_STALE_SECONDS,
   atomicWriteJson, acquireMutex, releaseMutex, tryRecoverMutex, mutexDir, processAlive, sleepSync,
-  OWNERSHIP_RULE, ANCHOR_RULE, findAnchor, anchorStatus, anchorToRecord, isAgentRuntime, anchorFingerprint, acquireClaim, releaseClaim, lockIdFor, sameClaim, rollback, sessionOwnership, tokenHash,
+  OWNERSHIP_RULE, ANCHOR_RULE, findAnchor, nearestRuntime, anchorStatus, anchorToRecord, isAgentRuntime, anchorFingerprint, acquireClaim, releaseClaim, lockIdFor, sameClaim, rollback, sessionOwnership, tokenHash,
   processTable, ancestryOf, parseEtime,
   readJsonDir, loadState, ageMinutes, liveness,
   coordinationOverreach, TOOL_MANAGED, SHARED_RECORDS,

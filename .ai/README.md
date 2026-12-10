@@ -544,8 +544,16 @@ found (another agent runtime, `AI_SESSION_ANCHOR=off`): no anchor, behaviour as
 rule 2.
 
 - **Proof `anchor`**: the anchor pid is alive, is the same process (start time
-  within 5 s, same command fingerprint — a recycled pid fails), and is an
-  ancestor of the caller. `workorder` accepts it as strong proof.
+  within 5 s, same command fingerprint — a recycled pid fails), and is the
+  caller's **nearest** runtime ancestor. A runtime in between — a nested Claude
+  Code (`claude -p` dispatched from a Bash call, `company/dispatch.mjs`) or
+  anything merely named like one — is another session and is refused.
+- **Per process, not per conversation.** The anchor is the Claude Code
+  *process*, which can outlive a conversation: `/clear` (or any new
+  conversation in the same process) keeps the process, so the new conversation
+  inherits the previous one's sessions at routine scope. End sessions
+  (`heartbeat --status COMPLETE --release`) before starting unrelated work in
+  the same process.
 - **Delegates.** Every shell, tool call and **subagent** of one Claude Code
   session descends from that one process and therefore passes as the session.
   Subagents are that session's delegates; the anchor cannot tell them apart. A
@@ -555,14 +563,17 @@ rule 2.
   independence. In `workorder` it authorizes only: events `note`,
   `checkpoint`, `usage`, `deployed`; `evidence` (a check run by the tool, or
   staging evidence); transitions to `BLOCKED`, `PAUSED`, `FAILED`,
-  `CANCELLED`, `ROLLED_BACK`, `AWAITING_PRODUCTION_APPROVAL`, `DEPLOYED`,
-  `PRODUCTION_VERIFIED`, `CLOSED` (each machine-checks its own preconditions).
+  `ROLLED_BACK`, `AWAITING_PRODUCTION_APPROVAL`, `DEPLOYED`,
+  `PRODUCTION_VERIFIED`; `CLOSED` only from `PRODUCTION_VERIFIED`; `CANCELLED`
+  only with no open findings and not from `REPAIR_REQUIRED`.
   Everything else — `plan`; events `finding`, `disposition`, `assigned`,
   `certificate`, `owner-decision`, `verified`; transitions to `PLANNED`,
   `EXECUTING`, `VERIFYING`, `REPAIR_REQUIRED`, `CERTIFIED`, `DEPLOYING`, and
   anything new (fail closed) — needs the owner token (or self/parent proof),
   and an anchor-only caller is told exactly that. `claim`, release and
-  `heartbeat` accept the anchor.
+  `heartbeat` accept the anchor. Every lifecycle event records how its writer
+  proved the session (`proof`: token/self/parent/pid/ancestry/anchor; absent
+  on events written before WO-0775).
 - `reap` treats a live anchor pid like a live recorded pid (E3: UNKNOWN), and
   `status` counts anchor processes as registered, not unregistered activity.
 - **While the anchor lives**, a dead recorded pid no longer opens the session
