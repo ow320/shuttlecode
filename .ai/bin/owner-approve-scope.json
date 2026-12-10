@@ -89,7 +89,8 @@
         "**/*benefit*",
         "**/*benefit*/**",
         "**/passes*",
-        "**/passes*/**"
+        "**/passes*/**",
+        "**/staff-pay/**"
       ]
     },
     "forged-sports": {
@@ -121,7 +122,9 @@
         "packages/domain/src/promotions.ts",
         "packages/domain/src/customerProfile.ts",
         "packages/domain/src/checkin/admission.ts",
-        "apps/web/components/coach/ClientActions.tsx"
+        "apps/web/components/coach/ClientActions.tsx",
+        "packages/domain/src/offeringEdit.ts",
+        "packages/domain/src/programs/joinRequests.ts"
       ]
     },
     "icon-badminton": {
