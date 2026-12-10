@@ -1,0 +1,43 @@
+#!/usr/bin/env node
+'use strict';
+// ensure-claim -- the one reliable "do I hold this claim?" gate for scripts (WO-0777, Owner 2026-12-10: "resolve
+// permanently in shared tooling"). A release script that grepped `claim`'s output for ACQUIRED refused to run when the
+// claim answered ALREADY_OWNED -- the same session already holding exactly that claim, which is success.
+//
+//   .ai/bin/ensure-claim <the same arguments as .ai/bin/claim> [--json]
+//
+// Runs .ai/bin/claim with --json and decides on its structured result, never on text:
+//   exit 0   the claim is held: result ACQUIRED or ALREADY_OWNED with claim exit code 0
+//   other    refused: claim's own exit code (10 blocked, 11 stale, 12 mutex busy, 13/14 session, 2 malformed, 3
+//            internal); 3 if claim exited 0 with any other result or printed no JSON (fail closed)
+// Human output: one line on stdout (HELD ...) or stderr (REFUSED ...). --json: claim's JSON plus { held: true|false }.
+// It adds no authority: it only reads claim's answer. Anything claim refuses, this refuses.
+const path = require('path');
+const { spawnSync } = require('child_process');
+
+const HELD = new Set(['ACQUIRED', 'ALREADY_OWNED']);
+const argv = process.argv.slice(2);
+const asJson = argv.includes('--json');
+const args = argv.filter((a) => a !== '--json');
+if (!args.length || args.includes('--help') || args.includes('-h')) {
+  process.stdout.write('usage: .ai/bin/ensure-claim --session <id> --work-order WO-NNNN --repo <key> --path <glob> --mode <MODE> [--env <env>] [--json]\n' +
+    'exit 0 iff the claim is held (ACQUIRED or ALREADY_OWNED); otherwise the claim exit code (3 if unclear)\n');
+  process.exit(args.length ? 0 : 2);
+}
+
+const r = spawnSync(process.execPath, [path.join(__dirname, 'claim'), ...args, '--json'], { encoding: 'utf8', env: process.env, maxBuffer: 16 * 1024 * 1024 });
+let j = null;
+try { j = JSON.parse(r.stdout || ''); } catch { /* no structured answer: refused below */ }
+const result = j && typeof j.result === 'string' ? j.result : 'NO_RESULT';
+const held = r.status === 0 && HELD.has(result);
+const code = held ? 0 : (r.status && r.status !== 0 ? r.status : 3);
+
+if (asJson) {
+  process.stdout.write(JSON.stringify({ ...(j || {}), held, ensureExitCode: code, ...(j ? {} : { error: 'claim printed no JSON (exit ' + r.status + '): ' + String(r.stderr || r.stdout || '').trim().slice(0, 400) }) }, null, 2) + '\n');
+} else if (held) {
+  const locks = (j.locks || []).map((l) => l.repo + ':' + (l.paths || []).join(',') + ' ' + l.mode + (l.env ? '@' + l.env : '')).join('; ');
+  process.stdout.write('HELD ' + result + ' ' + (j.sessionId || '') + (locks ? ' ' + locks : '') + '\n');
+} else {
+  process.stderr.write('REFUSED ' + result + ' (exit ' + code + ')' + (j && j.error ? ': ' + j.error : (!j ? ': ' + String(r.stderr || r.stdout || '').trim().slice(0, 400) : '')) + '\n');
+}
+process.exit(code);

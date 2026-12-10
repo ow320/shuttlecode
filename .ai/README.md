@@ -577,11 +577,14 @@ rule 2.
   `PRODUCTION_VERIFIED`; `CLOSED` only from `PRODUCTION_VERIFIED`; `CANCELLED`
   only with no open findings and not from `REPAIR_REQUIRED` (so it is allowed,
   e.g., during `VERIFYING` before any finding is recorded).
-  Everything else — `plan`; events `finding`, `disposition`, `assigned`,
-  `certificate`, `owner-decision`, `verified`; transitions to `PLANNED`,
-  `EXECUTING`, `VERIFYING`, `REPAIR_REQUIRED`, `CERTIFIED`, `DEPLOYING`, and
-  anything new (fail closed) — needs the owner token (or self/parent proof),
-  and an anchor-only caller is told exactly that. `claim`, release and
+  **WO-0777 (Owner 2026-12-10)** adds the author's own steps and Owner-signed or evidential records, none of which
+  judges: `plan`; transitions to `PLANNED`, `EXECUTING`, `VERIFYING`; the event `owner-chat-approval` (evidence, never
+  authority); `owner-decision` **only with `--approval-token`** (the Owner's signature, verified before it is written,
+  is the authority); and `DEPLOYING` **only when its gate authorizes it with a verified Owner signature** (an unsigned
+  legacy approval still needs the token).
+  Everything else — events `finding`, `disposition`, `assigned`, `certificate`, `verified`, an unsigned
+  `owner-decision`; transitions to `REPAIR_REQUIRED`, `CERTIFIED`, and anything new (fail closed) — needs the owner
+  token (or self/parent proof), and an anchor-only caller is told exactly that. `claim`, release and
   `heartbeat` accept the anchor. Every lifecycle event records how its writer
   proved the session (`proof`: token/self/parent/pid/ancestry/anchor; absent
   on events written before WO-0775).
@@ -858,8 +861,15 @@ mechanically.
   - it is unrevoked;
   - P is listed in the delegation and in the scope config;
   - the scope sha256 matches;
-  - an independent QA PASS for exactly the certified sha S, with the conditional-approval QA-assignment rules, and not
-    overturned: no open finding, and no FAIL certificate or FAIL review for S (conditional approvals too);
+  - an independent QA PASS for exactly the certified sha S, not overturned: no open finding, and no FAIL certificate or
+    FAIL review for S (conditional approvals too). Independent means (WO-0777) **either** the certifier and the QA
+    reviewer were assigned QA/REVIEWER by a planner who is not an author, **or** the certificate was written with the QA
+    session's **own owner token** (`proof: token`; anchor, pid and ancestry are shared by every agent of one Claude
+    Code process and never count) by a session that is neither an author nor the planner and wrote nothing on the work
+    order with anchor proof, the QA reviewer being that session or one that wrote here with token proof;
+  - (WO-0777) that certificate attests **`financialImpact: "none"`** (`present` or no attestation is not routine; a
+    later certificate for S that does not say `none` overturns it). Money code also lives in shared files such as
+    ICON's `functions/src/index.ts`, which a path list cannot see;
   - staging evidence for exactly S is cited by the move to AWAITING_PRODUCTION_APPROVAL;
   - the work order's `--repo` is P's repository: its effective origin (`git ls-remote --get-url origin`) and raw
     `remote.origin.url` match `delegation.projects.<P>.originPattern`. No `url.*.insteadOf` or `pushInsteadOf` rule,
@@ -871,8 +881,8 @@ mechanically.
     current certificate. A work-order `owner-revocation` voids earlier chat records; one naming the delegation's nonce
     revokes the delegation.
 
-  For forged-sports, the forged deploy gate re-checks all of this independently. **For icon-badminton, this lifecycle
-  check is the only delegation check** until WO-0777 ports the gate.
+  For forged-sports, the forged deploy gate re-checks all of this independently. For icon-badminton (WO-0777),
+  `scripts/production-approval-gate.mjs` re-checks it independently in every ICON release tool (below).
 - **Fallback.** Anything else is refused, and the refusal names the per-release
   `owner-approve production --work-order WO-N --sha S`. That path is unchanged. **Non-routine releases always need it**:
   - deny-list paths (money, approval system and security controls, IAM/secrets, rules, destructive migration markers);
@@ -890,6 +900,69 @@ mechanically.
   only inside routine scope. It is bounded by independent QA, staging, the deny list, the 90-day expiry, revocation and
   the audit recorded on the DEPLOYING transition. Design:
   `forged/docs/engineering-engine/owner-approval-authenticity.md` §9.
+
+**The routine release, step by step (WO-0777).** No Terminal, no Touch ID, no separate approver: the Owner types
+"Approved"; the CTO's Claude Code session (anchor proof, no token) does the rest; an independent QA agent with its
+own registered session and token certifies.
+
+1. CTO (anchor): `workorder plan WO-N --ac-file … --risk routine --repo <checkout> --session <cto>`, then `PLANNED`,
+   `EXECUTING`, the work, `VERIFYING --head S`.
+2. QA (its own session, `AI_SESSION_TOKEN`): check evidence, then
+   `workorder event WO-N --type certificate --data-json '{"verdict":"PASS","head":"S","acHash":"…","evidence":[…],
+   "reviews":[{"session":"<qa>","role":"QA","verdict":"PASS"}],"financialImpact":"none"}'`, then `CERTIFIED`.
+3. CTO (anchor): staging deploy + `workorder evidence WO-N --kind staging --sha S --ref <tag>`,
+   `AWAITING_PRODUCTION_APPROVAL --staging-evidence <seq>`, record the delegation
+   (`--type owner-decision --approval-token .ai/owner-delegation/delegations/<nonce>.token`), record the Owner's
+   "Approved" (`owner-approve record-chat`), `DEPLOYING --approval <seq> --project P --environment production`.
+4. CTO: the project's release tool (forged `npm run deploy:production`, ICON `npm run ship`) re-verifies everything and
+   deploys; then `deployed`, `DEPLOYED`, `verified`, `PRODUCTION_VERIFIED`.
+
+**Why this does not let an agent widen authority.** Authority comes only from (1) the Owner's signature — a
+per-release token or the 90-day delegation, which also signs the scope config's sha256 — plus (2) an independent QA
+certificate for the exact sha written with the QA session's own owner token and attesting `financialImpact: none`,
+plus (3) staging evidence for the exact sha with its tag on origin, plus (4) the deny check against the newest
+release on the canonical origin. What anchor proof gained are records that judge nothing (the author's own steps, the
+chat words) or that carry the Owner's verified signature. An anchor-proved process can never write the certificate
+(certificates need a token) and can never pass a certificate off as independent (the delegation requires token proof
+or an independent planner's assignment). The release tools re-check (1)–(4) themselves. The chat word stays
+unverified: that is the residual risk the Owner accepted on 2026-12-10, bounded as below.
+
+**`ensure-claim` (WO-0777).** Scripts take or confirm a claim with `.ai/bin/ensure-claim <claim arguments>`: exit 0
+iff the claim is held (`ACQUIRED` or `ALREADY_OWNED`), otherwise claim's own exit code (3 when unclear). It decides
+on claim's JSON, never on text: a release script that grepped for `ACQUIRED` refused when the session already held
+its DEPLOY claim. ICON's `npm run ship` takes its production DEPLOY claim through it.
+
+**Release-tool integration contract (WO-0777, every Forged product).** A product's production release tool must refuse
+to deploy unless all of these hold. forged-sports (`scripts/deploy/deploy.mjs` + `release-approval.mjs`) and ICON
+(`scripts/production-approval-gate.mjs`) implement it; reuse ICON's gate as the template (it is self-contained).
+- Input: the release work order (`--work-order` or the product's env variable) and HEAD; a clean tree.
+- The work order is in `DEPLOYING` and its transition's `authorization` names exactly HEAD, the project and
+  `production`. Read it with `.ai/bin/workorder state|events WO-N --json` and the revocations with
+  `.ai/bin/workorder delegations --json`, with `AI_DIR`/`AI_WORKSPACE_ROOT` pinned to the workspace, and the workspace
+  `.ai/bin` clean at its committed HEAD.
+- The Owner signature verifies under the product's **own** pinned key read from its newest release on the canonical
+  origin (bootstrap: the workspace's committed `.ai/bin/owner-approve.pub`), never from an environment variable.
+- Per-release token: kind, work order, sha, project, environment, expiry, revocations. Delegation: projects
+  (`forged-all` via `forgedAll`), environment, expiry (at most 90 days), revocation log and work-order revocations,
+  scope sha256 of the workspace's **committed** scope config, the certificate rules above (`financialImpact: none`,
+  independence), staging evidence with its tag on the canonical origin at HEAD, the chat record, and the deny check of
+  the paths changed since the newest strict, annotated release tag on the canonical origin (the project's entry in
+  `delegation.projects` plus `projects.*`).
+- Release tags and staging tags come from the pinned canonical URL; refuse url rewrite rules and a foreign origin;
+  network lookups time out and fail closed.
+- Run the gate before any production change, again immediately before the deploy, and from the deploy tool's own
+  hooks (e.g. firebase.json `predeploy`) so a hand-typed deploy is refused. Staging is never gated.
+- Where each product stands (forged repository, 2026-12-10):
+  - **Gated and delegable:** forged-sports (GC Boxing, and the Coach and Facility hosting targets that ship inside it:
+    `npm run deploy:production`) and icon-badminton (`npm run ship`, `scripts/occupancy-release-functions.mjs`).
+  - **Own production release tool, not yet delegable or gated:** Forged League (`scripts/league/production.sh`, project
+    forged-league-production), Forged Growth (`scripts/growth/deploy.sh`), Forged Property Management
+    (`scripts/property-management/deploy.sh`, released through `pm-release` with the Owner's approval). Each needs a
+    follow-up work order: add the project to `delegation.projects` and `forgedAll` (a scope change: the Owner re-signs
+    once) and wire the gate into its tool per this contract. Until then they stay on their existing per-release Owner
+    approval.
+  - **No production release tool of their own found** (nothing to gate): Forged ID, Auto, Books, Realty, Trades and
+    Health.
 
 **Protected paths (WO-0721).** The gate is opt-in per work order: without `--repo` on the plan, it does not apply. Plan with `--repo <path>` and the lifecycle records
 the repository HEAD as `base` when work first moves to EXECUTING. At CERTIFIED it

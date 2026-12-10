@@ -192,15 +192,27 @@ const STRONG_PROOF = new Set(['self', 'token', 'parent', 'pid', 'ancestry', 'anc
 // Everything that plans, assigns, judges, certifies, approves or moves work
 // into/through certification needs non-anchor proof (token, self, parent, or
 // the legacy pid/ancestry). Anything not listed here needs it too (fail closed).
-const ANCHOR_EVENTS = new Set(['note', 'checkpoint', 'usage', 'deployed']);
+//
+// WO-0777 (Owner 2026-12-10: the routine release runs on the Owner's "Approved" with no token-holding CTO session).
+// Anchor proof may also do the AUTHOR's own steps and file Owner-signed or evidential records, none of which judges:
+//   - plan, PLANNED, EXECUTING, VERIFYING: what will be verified and which commit is offered (the QA's certificate,
+//     written with the QA session's own owner token, binds the acceptance criteria and the head);
+//   - owner-chat-approval: evidence of the Owner's words, never authority (owner-approval-authenticity.md 9.3);
+//   - owner-decision WITH --approval-token: the Owner's signature, verified before it is written, is the authority;
+//   - DEPLOYING: only when the transition's gate authorizes it with a verified Owner signature (a per-release token
+//     or the standing delegation); an unsigned legacy approval still needs owner proof.
+// Assignments, findings, dispositions, certificates and the CERTIFIED transition still need owner-token proof, and a
+// delegated release counts a certificate as independent only if it was written with the QA session's own token.
+const ANCHOR_EVENTS = new Set(['note', 'checkpoint', 'usage', 'deployed', 'owner-chat-approval']);
 const ANCHOR_TRANSITIONS = new Set(['BLOCKED', 'PAUSED', 'FAILED', 'CANCELLED', 'ROLLED_BACK',
-  'AWAITING_PRODUCTION_APPROVAL', 'DEPLOYED', 'PRODUCTION_VERIFIED', 'CLOSED']);
+  'AWAITING_PRODUCTION_APPROVAL', 'DEPLOYED', 'PRODUCTION_VERIFIED', 'CLOSED', 'PLANNED', 'EXECUTING', 'VERIFYING', 'DEPLOYING']);
 /** null if anchor proof suffices for this write, else what it is (for the refusal). */
 function needsOwnerProof(kind) {
   if (kind === 'evidence') return null; // a check is run by this tool, staging evidence is release evidence: neither judges
+  if (kind === 'event' && opt('type') === 'owner-decision') return opt('approval-token') !== null ? null : 'an owner-decision without a signed Owner approval token';
   if (kind === 'event') return ANCHOR_EVENTS.has(opt('type')) ? null : 'a ' + opt('type') + ' event';
   if (kind === 'transition') return ANCHOR_TRANSITIONS.has(opt('to')) ? null : 'a transition to ' + opt('to');
-  return kind === 'plan' ? 'a plan' : 'this write';
+  return kind === 'plan' ? null : 'this write';
 }
 const anchorRefusal = (sid, what) => 'cannot act as ' + sid + ' for ' + what + ': anchor proof (running under the session\'s Claude Code process) authorizes routine ' +
   'work-order administration only; plans, assignments, findings, dispositions, certificates, verdicts, owner decisions and ' +
@@ -304,6 +316,8 @@ function lifecycleWrite(kind) {
       if (!/^[0-9a-f]{40}$/.test(data.head || '')) die(2, 'INVALID', 'a certificate names the certified head (full 40-hex sha)');
       if (!data.acHash || typeof data.acHash !== 'string') die(2, 'INVALID', 'a certificate names the acceptance criteria it certifies (acHash)');
       if (data.verdict === 'PASS' && !(Array.isArray(data.evidence) && data.evidence.length)) die(2, 'INVALID', 'a PASS certificate cites at least one evidence event');
+      // WO-0777: the QA's attestation of whether the certified commit changes how money moves (a delegated release needs 'none').
+      if (data.financialImpact !== undefined && !['none', 'present'].includes(data.financialImpact)) die(2, 'INVALID', 'a certificate financialImpact is none or present');
       data.policyVersion = data.policyVersion || LC.POLICY_VERSION;
     }
     if (type === 'assigned' && !(['QA', 'REVIEWER', 'ENGINEER'].includes(data.role) && /^s-\d{8}-\d{4}-[A-Za-z0-9-]+$/.test(data.session || ''))) die(2, 'INVALID', 'an assigned event names a role (QA/REVIEWER/ENGINEER) and a session id');
@@ -456,6 +470,8 @@ function lifecycleCriticalInner(kind, session, pre, ran, ctx) {
       deployedEvent: opt('deployed-event'), verifiedEvent: opt('verified-event'), reason: opt('reason'),
       project: opt('project'), environment: opt('environment'), aiDir: L.AI_DIR });
     if (!chk.ok) return { ok: false, code: 6, result: 'TRANSITION_REFUSED', message: chk.reason };
+    if (ACT_PROOF === 'anchor' && opt('to') === 'DEPLOYING' && !(chk.data.authorization && chk.data.authorization.keyId))
+      return { ok: false, code: 2, result: 'INVALID', message: anchorRefusal(session, 'a DEPLOYING transition whose approval carries no verified Owner signature') };
     res = appendEv(L.AI_DIR, arg, events, 'transition', session, chk.data, key);
   }
   st = persistCache(record, events);

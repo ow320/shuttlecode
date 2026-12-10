@@ -1,6 +1,6 @@
 {
   "v": 1,
-  "about": "WO-0774: paths a CONDITIONAL Owner approval (APPROVE_PRODUCTION_CONDITIONAL) never covers; a release that changes any of them since the reviewed commit needs a renewed, exact-sha Owner approval. Globs: ** crosses directories, * stays in one segment, case-insensitive. Union only: the '*' entry applies to every project and a project entry adds to it; the verifiers' own files are denied by code even if this file were edited. Two identical copies: workspace .ai/bin/owner-approve-scope.json (the lifecycle) and forged scripts/deploy/owner-approval-scope.json (the deploy gate, read from the last release and HEAD). Both test suites pin the same sha256, so the copies cannot drift silently. Name-based: a sensitive change in a file whose path matches nothing here is not caught by the scope (owner-approval-authenticity.md 8.3).",
+  "about": "WO-0774: paths a CONDITIONAL Owner approval (APPROVE_PRODUCTION_CONDITIONAL) never covers; a release that changes any of them since the reviewed commit needs a renewed, exact-sha Owner approval. Globs: ** crosses directories, * stays in one segment, case-insensitive. Union only: the '*' entry applies to every project and a project entry adds to it; the verifiers' own files are denied by code even if this file were edited. Two identical copies: workspace .ai/bin/owner-approve-scope.json (the lifecycle) and forged scripts/deploy/owner-approval-scope.json (the deploy gate, read from the last release and HEAD). Both test suites pin the same sha256, so the copies cannot drift silently. WO-0777 (Owner 2026-12-10): icon-badminton no longer denies functions/src/** as a whole; it denies its security controls (firestore.rules), deploy/approval tooling, secrets and service config, and its dedicated money-movement modules by name (on top of the '*' classes), and allows firestore.indexes.json (moved from '*' to forged-sports, whose effective list is unchanged). Because money code also lives in shared files such as functions/src/index.ts, a delegated release additionally needs the independent QA certificate for the exact sha to attest financialImpact 'none'. Name-based: a sensitive change in a file whose path matches nothing here is not caught by the scope (owner-approval-authenticity.md 8.3).",
   "projects": {
     "*": {
       "deploy-tooling": [
@@ -20,7 +20,6 @@
       ],
       "rules": [
         "**/*.rules",
-        "**/firestore.indexes.json",
         "**/cors*.json"
       ],
       "migrations": [
@@ -125,22 +124,60 @@
         "apps/web/components/coach/ClientActions.tsx",
         "packages/domain/src/offeringEdit.ts",
         "packages/domain/src/programs/joinRequests.ts"
+      ],
+      "rules": [
+        "**/firestore.indexes.json"
       ]
     },
     "icon-badminton": {
       "security": [
-        "functions/src/**"
+        "firestore.rules",
+        "functions/src/staffPins.ts",
+        "functions/src/accountVerification.ts",
+        "functions/src/buyerVerification.ts",
+        "functions/src/forgedIdentity*.ts",
+        "functions/src/identity.ts",
+        "functions/src/identityModel.ts",
+        "functions/src/clientIp.ts",
+        "functions/src/testSeams.ts",
+        "functions/src/appOrigin.ts"
       ],
       "financial": [
         "src/lib/constants.ts",
-        "src/lib/square.ts"
-      ],
-      "rules": [
-        "firestore.rules",
-        "firestore.indexes.json"
+        "src/lib/square.ts",
+        "functions/src/balanceChargeHold.ts",
+        "functions/src/chargeOutcome.ts",
+        "functions/src/compensation.ts",
+        "functions/src/compensationEngine.ts",
+        "functions/src/courtBasket.ts",
+        "functions/src/courtCancellation.ts",
+        "functions/src/campDayCancel.ts",
+        "functions/src/deskMembership.ts",
+        "functions/src/deskSaleCorrections.ts",
+        "functions/src/dunning.ts",
+        "functions/src/enrollmentTransfer.ts",
+        "functions/src/entitlementModel.ts",
+        "functions/src/etransfer*.ts",
+        "functions/src/financial*.ts",
+        "functions/src/goodwillAllowance.ts",
+        "functions/src/groupCancellation.ts",
+        "functions/src/guardianUnlimited.ts",
+        "functions/src/occupancyMoney.ts",
+        "functions/src/occurrenceCancel.ts",
+        "functions/src/passPacks.ts",
+        "functions/src/savedCards.ts",
+        "functions/src/siblingNetting.ts",
+        "functions/src/subscriptionProbe.ts",
+        "functions/src/unlimitedMembership.ts",
+        "functions/src/unlimitedPayer.ts",
+        "functions/src/wo0141Correction.ts"
       ],
       "deploy-tooling": [
-        "scripts/**"
+        "scripts/**",
+        "release/**",
+        "qa/productionSmoke.mjs",
+        "functions/.env*",
+        "storage.rules"
       ]
     }
   },

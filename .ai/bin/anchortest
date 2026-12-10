@@ -272,7 +272,7 @@ c('E3 a rule-2 session without its token is not adopted by a runtime', async () 
     return !rec.anchor && rec.ownershipRule === 2 && ev.status !== 0;
   } finally { await A.stop(); fs.rmSync(w.ws, { recursive: true, force: true }); }
 });
-c('E4 anchor proof does routine work-order administration only; plans, assignments, verdicts, certification, approvals need the token', async () => {
+c('E4 anchor proof does routine administration and the author\'s own steps (WO-0777: plan, PLANNED/EXECUTING/VERIFYING, owner-chat-approval); assignments, findings, verdicts, certification and unsigned approvals need the token', async () => {
   // CTO, engineer and QA sessions all created inside ONE Claude Code process: they share the anchor.
   const w = e2eWorld(); const A = w.start(w.rt[0]);
   try {
@@ -290,13 +290,11 @@ c('E4 anchor proof does routine work-order administration only; plans, assignmen
     const step = async (name, p, want) => { const r = await p; log[name] = r.status; if (!want(r)) log['BAD ' + name] = (r.stdout || '').slice(0, 240); return want(r); };
     const ok = (r) => r.status === 0;
     const results = [
-      await step('plan/anchor', W(['plan', id, '--ac-file', ac, '--risk', 'standard', '--session', C]), scoped),
-      await step('plan/token', W(['plan', id, '--ac-file', ac, '--risk', 'standard', '--session', C], tok[C]), ok),
-      await step('PLANNED/anchor', W(['transition', id, '--to', 'PLANNED', '--session', C]), scoped),
-      await step('PLANNED/token', W(['transition', id, '--to', 'PLANNED', '--session', C], tok[C]), ok),
-      await step('EXECUTING/anchor', W(['transition', id, '--to', 'EXECUTING', '--session', E]), scoped),
-      await step('EXECUTING/token', W(['transition', id, '--to', 'EXECUTING', '--session', E], tok[E]), ok),
-      await step('VERIFYING/token', W(['transition', id, '--to', 'VERIFYING', '--session', E, '--head', head], tok[E]), ok),
+      await step('plan/anchor', W(['plan', id, '--ac-file', ac, '--risk', 'standard', '--session', C]), ok),
+      await step('PLANNED/anchor', W(['transition', id, '--to', 'PLANNED', '--session', C]), ok),
+      await step('EXECUTING/anchor', W(['transition', id, '--to', 'EXECUTING', '--session', E]), ok),
+      await step('VERIFYING/anchor', W(['transition', id, '--to', 'VERIFYING', '--session', E, '--head', head]), ok),
+      await step('owner-chat-approval/anchor', W(['event', id, '--type', 'owner-chat-approval', '--data-json', file('chat.json', { quote: 'Approved' }), '--session', C]), ok),
     ];
     const chk = json(await W(['evidence', id, '--name', 'unit', '--session', E, '--cwd', path.join(w.ws, 'app'), '--', process.execPath, '-e', 'console.log("# pass 3\\n# skipped 0")']));
     results.push(!!(chk && chk.event && chk.event.seq));
@@ -308,7 +306,10 @@ c('E4 anchor proof does routine work-order administration only; plans, assignmen
       await step('owner-decision/anchor', W(['event', id, '--type', 'owner-decision', '--data-json', file('od.json', { decision: 'APPROVE_PRODUCTION', quote: 'ship', sha: head, project: 'p', environment: 'production' }), '--session', C]), scoped),
       await step('certificate/anchor', W(['event', id, '--type', 'certificate', '--data-json', cert, '--session', Q]), scoped),
       await step('CERTIFIED/anchor', W(['transition', id, '--to', 'CERTIFIED', '--session', Q, '--certificate', '1']), scoped),
-      await step('DEPLOYING/anchor', W(['transition', id, '--to', 'DEPLOYING', '--session', C]), scoped),
+      // owner-decision with a token that does not verify: refused as invalid, never written
+      await step('owner-decision-badtoken/anchor', W(['event', id, '--type', 'owner-decision', '--approval-token', 'foa1.e30.AAAA', '--session', C]), (r) => r.status === 2 && /not valid|cannot verify|token/i.test(r.stdout)),
+      // DEPLOYING is in anchor scope only through a verified Owner signature; here the gate itself refuses (no approval)
+      await step('DEPLOYING/anchor', W(['transition', id, '--to', 'DEPLOYING', '--session', C]), (r) => r.status !== 0),
       await step('assigned/token', W(['event', id, '--type', 'assigned', '--data-json', file('as.json', { role: 'QA', session: Q }), '--session', C], tok[C]), ok),
     );
     const c1 = json(await W(['event', id, '--type', 'certificate', '--data-json', cert, '--session', Q], tok[Q]));
@@ -324,7 +325,8 @@ c('E4 anchor proof does routine work-order administration only; plans, assignmen
     // F3: every event says how its writer proved the session; the chain still verifies
     const evs = fs.readFileSync(path.join(w.ai, 'work-orders', id + '.events.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
     const proofOf = (pred) => (evs.find(pred) || {}).proof;
-    const proofs = proofOf((e) => e.type === 'planned') === 'token' && proofOf((e) => e.type === 'certificate') === 'token' &&
+    const proofs = proofOf((e) => e.type === 'planned') === 'anchor' && proofOf((e) => e.type === 'certificate') === 'token' && proofOf((e) => e.type === 'owner-chat-approval') === 'anchor' &&
+      !evs.some((e) => e.type === 'owner-decision') &&
       proofOf((e) => e.type === 'note') === 'anchor' && proofOf((e) => e.type === 'evidence' && e.data.kind === 'check') === 'anchor' &&
       evs.every((e) => ['token', 'anchor'].includes(e.proof)) && (await W(['events', id])).status === 0;
     log.proofs = proofs;

@@ -438,13 +438,26 @@ function qaAndStaging(st, events, bySeq, cert) {
   if (overturn) return { why: 'independent-qa-pass not met: certificate event ' + overturn.seq + ' records a FAIL for ' + S.slice(0, 7) + ' (QA overturned)' };
   const planEv = events.filter((e) => e.type === 'planned').pop();
   const planner = planEv && planEv.session;
-  if (!planner || st.authors.has(planner)) return { why: 'independent-qa-pass not met: the planner ' + (planner || '(none)') + ' is an author of this work, so nobody independent assigned QA' };
   const assignedOk = (sid) => events.some((e) => e.type === 'assigned' && e.seq < cert.seq && e.data.session === sid && ['QA', 'REVIEWER'].includes(e.data.role) && e.session === planner && e.session !== sid);
-  for (const sid of new Set([cert.session, qa.session])) if (!assignedOk(sid)) return { why: 'independent-qa-pass not met: ' + sid + ' was not assigned QA/REVIEWER by the planner (' + planner + ') before certificate ' + cert.seq };
+  // Independence is either ASSIGNED (by a planner who is not an author: QA774-F3) or, since WO-0777, PROVEN by the QA's
+  // own credential: the certificate was written with OWNER-TOKEN proof (not anchor, pid or process ancestry, which
+  // every agent of one Claude Code process shares), by a session that is neither an author nor the planner and that
+  // wrote nothing on this work order with anchor proof; the QA reviewer is that session or one that wrote here with
+  // token proof before the certificate. An anchor-proved process (the CTO and its builders) cannot produce either.
+  const tokenWrote = (sid) => events.some((e) => e.session === sid && e.proof === 'token' && e.seq <= cert.seq);
+  const anchorWrote = (sid) => events.some((e) => e.session === sid && e.proof === 'anchor');
+  const proven = cert.proof === 'token' && cert.session !== planner && !anchorWrote(cert.session) &&
+    (qa.session === cert.session || (qa.session !== planner && !st.authors.has(qa.session) && !anchorWrote(qa.session) && tokenWrote(qa.session)));
+  let independence = 'token';
+  if (!proven) {
+    if (!planner || st.authors.has(planner)) return { why: 'independent-qa-pass not met: certificate ' + cert.seq + ' was not written with the QA session\'s own owner token (proof ' + (cert.proof || 'unrecorded') + '), and the planner ' + (planner || '(none)') + ' is an author of this work, so nobody independent assigned QA' };
+    for (const sid of new Set([cert.session, qa.session])) if (!assignedOk(sid)) return { why: 'independent-qa-pass not met: ' + sid + ' was not assigned QA/REVIEWER by the planner (' + planner + ') before certificate ' + cert.seq + ', and the certificate is not proven by the QA session\'s own owner token' };
+    independence = 'assigned';
+  }
   const aw = [...events].reverse().find((e) => e.type === 'transition' && e.data.to === 'AWAITING_PRODUCTION_APPROVAL');
   const stg = aw && aw.seq > cert.seq && aw.data.stagingEvidence ? bySeq.get(aw.data.stagingEvidence) : null;
   if (!stg || stg.type !== 'evidence' || stg.data.kind !== 'staging' || stg.data.sha !== S) return { why: 'staging-certified not met: no staging evidence for exactly ' + S.slice(0, 7) + ' is cited by the move to AWAITING_PRODUCTION_APPROVAL' };
-  return { why: null, qa, stg };
+  return { why: null, qa, stg, independence };
 }
 
 /**
@@ -490,6 +503,12 @@ function checkDelegation(st, events, bySeq, req, data, appr, cert) {
   if (woRev) return fallback('the release delegation ' + p.nonce.slice(0, 8) + ' was revoked by event ' + woRev.seq + (woRev.data.reason ? ': ' + woRev.data.reason : ''));
   const qs = qaAndStaging(st, events, bySeq, cert);
   if (qs.why) return fallback(qs.why);
+  // WO-0777: money code also lives in shared files (functions/src/index.ts), which a path list cannot see. The independent
+  // QA certificate for exactly S must attest financialImpact 'none'; 'present' or no attestation is not routine.
+  const fi = cert.data.financialImpact;
+  if (fi !== 'none') return fallback('the independent QA certificate ' + cert.seq + ' for ' + S.slice(0, 7) + (fi === 'present' ? ' attests financialImpact: present (a money change)' : ' does not attest financialImpact (none|present)'));
+  const fiLater = events.find((e) => e.type === 'certificate' && e.seq > cert.seq && (e.data || {}).head === S && e.data.financialImpact !== 'none');
+  if (fiLater) return fallback('certificate event ' + fiLater.seq + ' for ' + S.slice(0, 7) + ' does not attest financialImpact none');
   if (!st.repo) return 'a delegated release needs a work order planned with --repo (to list the paths changed since the last release)';
   const g = releaseBase(st.repo, pc, S);
   if (g.why) return fallback(g.why);
@@ -501,7 +520,7 @@ function checkDelegation(st, events, bySeq, req, data, appr, cert) {
   data.approvalSeq = appr.seq;
   data.authorization = { kind: p.kind, keyId: auth.keyId, nonce: p.nonce, releaseSha: S, project: req.project, environment: req.environment, projects: p.projects,
     expiresAt: p.expiresAt, scopeSha256: p.scopeSha256, releaseTag: g.tag, changed: g.changed.length,
-    conditions: { 'independent-qa-pass': { certificate: cert.seq, certifiedBy: cert.session, qa: qs.qa.session }, 'staging-certified': { evidence: qs.stg.seq, ref: qs.stg.data.ref },
+    conditions: { 'independent-qa-pass': { certificate: cert.seq, certifiedBy: cert.session, qa: qs.qa.session, independence: qs.independence, financialImpact: 'none' }, 'staging-certified': { evidence: qs.stg.seq, ref: qs.stg.data.ref },
       'owner-chat-approval': { event: chat.seq, quote: chat.data.quote, ...(chat.data.sha ? { sha: chat.data.sha } : {}), ...(chat.data.condition ? { condition: chat.data.condition } : {}) } } };
   return null;
 }

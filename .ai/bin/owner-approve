@@ -12,6 +12,10 @@
 //
 //   owner-approve delegate --projects <p1,p2,...|forged-all> [--days 90]
 //                                           Owner, once per <= 90 days (passphrase): DELEGATE_PRODUCTION_RELEASES
+//                                           WHY you sign again when the scope changes (e.g. WO-0777 narrowed ICON's): the
+//                                           delegation signs the scope config's sha256, so what counts as "routine" can
+//                                           only change with your signature. Any change to owner-approve-scope.json stops
+//                                           every existing delegation; one new `delegate` run restores it.
 //   owner-approve status [--json]           read-only: the delegations on record, projects, expiry, days left, revoked
 //   owner-approve revoke-delegation (--nonce <32-hex> | --all) --reason "..." [--session <id>]
 //                                           anyone, unsigned (revoking only removes authority); immediate
@@ -258,7 +262,8 @@ switch (cmd) {
     const fd = openTty();
     fs.writeSync(fd, '\nYou are delegating ROUTINE production releases:\n  ' + payload.kind + '\n  projects     ' + payload.projects.join(', ') + '\n  environment  production\n  valid until  ' + payload.expiresAt +
       '\n  scope config sha256 ' + payload.scopeSha256 + '\n  key          ' + payload.keyId +
-      '\nEach release still needs: independent QA PASS and staging for the exact commit, no denied path since the last release, and your chat approval on record.\n' +
+      '\nEach release still needs: independent QA PASS (financialImpact none) and staging for the exact commit, no denied path since the last release, and your chat approval on record.\n' +
+      'This signature binds the scope config above: if it ever changes, this delegation stops authorizing until you run this command again.\n' +
       'You can revoke at any time: .ai/bin/owner-approve revoke-delegation --all --reason "..."\n');
     const pass = ask(fd, 'Passphrase to sign (Ctrl-C to cancel): ', true);
     let key;
@@ -306,7 +311,7 @@ switch (cmd) {
     for (const r of rows) {
       console.log((r.active ? 'ACTIVE   ' : 'INACTIVE ') + (r.nonce || '(unreadable)') + '\n  projects    ' + r.projects.join(', ') + '\n  expires     ' + r.expiresAt + (r.expired ? '  (EXPIRED)' : '  (' + r.daysLeft + ' day(s) left)') +
         '\n  revoked     ' + (r.revoked ? 'YES at ' + r.revoked.at + (r.revoked.all ? ' (all)' : '') + (r.revoked.reason ? ': ' + r.revoked.reason : '') : 'no') +
-        '\n  scope       ' + (r.scopeMatches ? 'matches the committed scope config' : 'DOES NOT match the committed scope config (re-sign)') + (r.problems.length && !r.active ? '\n  problems    ' + r.problems.join('; ') : ''));
+        '\n  scope       ' + (r.scopeMatches ? 'matches the committed scope config' : 'DOES NOT match the committed scope config: the scope changed since you signed (a delegation binds it), so it stops authorizing; re-sign once: .ai/bin/owner-approve delegate --projects ' + (r.projects.length ? r.projects.join(',') : 'forged-all') + ' --days 90') + (r.problems.length && !r.active ? '\n  problems    ' + r.problems.join('; ') : ''));
     }
     break;
   }

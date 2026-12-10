@@ -698,6 +698,28 @@ const claimCases = [
     },
   },
     {
+    id: 'EC', name: 'ensure-claim (WO-0777): ACQUIRED and ALREADY_OWNED are both success; BLOCKED, malformed and DEPLOY without env are refused with claim\'s own exit code',
+    run(root) {
+      wo(root, 'WO-9989');
+      const args = (sid, extra = []) => ['--session', sid, '--work-order', 'WO-9989', '--repo', '.', '--paths', 'ensure-claim-fixture/**', '--mode', 'WRITE', ...extra];
+      const first = spawn('ensure-claim', root, args(S1));
+      const again = spawn('ensure-claim', root, args(S1));
+      const againJson = spawn('ensure-claim', root, [...args(S1), '--json']);
+      const other = spawn('ensure-claim', root, args(S2));
+      const malformed = spawn('ensure-claim', root, ['--session', S1, '--work-order', 'WO-9989', '--repo', '.', '--paths', 'x/**']);
+      const deployNoEnv = spawn('ensure-claim', root, ['--session', S1, '--work-order', 'WO-9989', '--repo', '.', '--paths', 'ensure-deploy/**', '--mode', 'DEPLOY']);
+      const deploy = spawn('ensure-claim', root, ['--session', S1, '--work-order', 'WO-9989', '--repo', '.', '--paths', 'ensure-deploy/**', '--mode', 'DEPLOY', '--env', 'production']);
+      const deployAgain = spawn('ensure-claim', root, ['--session', S1, '--work-order', 'WO-9989', '--repo', '.', '--paths', 'ensure-deploy/**', '--mode', 'DEPLOY', '--env', 'production']);
+      const j = (() => { try { return JSON.parse(againJson.stdout); } catch { return {}; } })();
+      return {
+        pass: first.status === 0 && /^HELD ACQUIRED /.test(first.stdout) && again.status === 0 && /^HELD ALREADY_OWNED /.test(again.stdout) &&
+          againJson.status === 0 && j.held === true && j.result === 'ALREADY_OWNED' && other.status === 10 && /^REFUSED BLOCKED/.test(other.stderr) &&
+          malformed.status === 2 && deployNoEnv.status === 2 && deploy.status === 0 && deployAgain.status === 0 && /ALREADY_OWNED/.test(deployAgain.stdout),
+        detail: [first, again, other, malformed, deployNoEnv, deploy, deployAgain].map((r) => r.status).join(',') + ' ' + (first.stdout + again.stdout + other.stderr).replace(/\s+/g, ' ').slice(0, 200),
+      };
+    },
+  },
+  {
     id: 'AL', name: 'The SAME handoff file is still exclusive, however it is asked for',
     run(root) {
       wo(root, 'WO-9990');
