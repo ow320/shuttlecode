@@ -1129,9 +1129,10 @@ function sessionOwnership(session, request, ctx, opts) {
     ? anchorStatus(session.anchor, callerPid, ctx.table()) : null;
   const anchorLive = anchor === 'ok' || anchor === 'foreign';
   if (tokenOk) return { ok: true, proof: 'token', recordedLive, anchor };
+  // parent before anchor: a stronger proof is never reported as the weaker one.
+  if (recordedLive && recorded > 1 && recorded === callerPpid) return { ok: true, proof: 'parent', recordedLive, anchor };
   if (anchor === 'ok') return { ok: true, proof: 'anchor', recordedLive, anchor };
   if (!recordedLive && !anchorLive) return { ok: true, proof: 'recorded-pid-gone', recordedLive, anchor };
-  if (recordedLive && recorded > 1 && recorded === callerPpid) return { ok: true, proof: 'parent', recordedLive, anchor };
   const legacy = !strict;
   if (legacy && recordedLive && recorded > 1) {
     if (request.pid != null && Number(request.pid) === recorded) return { ok: true, proof: 'pid', recordedLive };

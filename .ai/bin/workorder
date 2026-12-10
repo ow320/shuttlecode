@@ -174,7 +174,23 @@ function allocate(external, title) {
 // its live Claude Code anchor. "The recorded pid is gone" -- enough for claim
 // to adopt an orphan -- proves nothing here.
 const STRONG_PROOF = new Set(['self', 'token', 'parent', 'pid', 'ancestry', 'anchor']);
-function sessionOk(sid) {
+// WO-0775 (CTO decision): every subagent of one Claude Code process shares its
+// anchor, so anchor proof cannot tell an author from its QA. It authorizes
+// ROUTINE administration only -- recording facts that are gated elsewhere.
+// Everything that plans, assigns, judges, certifies, approves or moves work
+// into/through certification needs non-anchor proof (token, self, parent, or
+// the legacy pid/ancestry). Anything not listed here needs it too (fail closed).
+const ANCHOR_EVENTS = new Set(['note', 'checkpoint', 'usage', 'deployed']);
+const ANCHOR_TRANSITIONS = new Set(['BLOCKED', 'PAUSED', 'FAILED', 'CANCELLED', 'ROLLED_BACK',
+  'AWAITING_PRODUCTION_APPROVAL', 'DEPLOYED', 'PRODUCTION_VERIFIED', 'CLOSED']);
+/** null if anchor proof suffices for this write, else what it is (for the refusal). */
+function needsOwnerProof(kind) {
+  if (kind === 'evidence') return null; // a check is run by this tool, staging evidence is release evidence: neither judges
+  if (kind === 'event') return ANCHOR_EVENTS.has(opt('type')) ? null : 'a ' + opt('type') + ' event';
+  if (kind === 'transition') return ANCHOR_TRANSITIONS.has(opt('to')) ? null : 'a transition to ' + opt('to');
+  return kind === 'plan' ? 'a plan' : 'this write';
+}
+function sessionOk(sid, kind) {
   if (!sid || !/^s-\d{8}-\d{4}-[A-Za-z0-9-]+$/.test(sid)) return 'needs --session <your session id>';
   let s;
   try { s = JSON.parse(fs.readFileSync(path.join(L.AI_DIR, 'sessions', sid + '.json'), 'utf8')); } catch { return 'session ' + sid + ' is not registered (claim first)'; }
@@ -182,6 +198,12 @@ function sessionOk(sid) {
   let t = null;
   const own = L.sessionOwnership(s, { ownerToken: opt('owner-token') }, { table: () => t || (t = L.processTable()) }, {});
   if (!own.ok || !STRONG_PROOF.has(own.proof)) return 'cannot act as ' + sid + ': present its owner token (AI_SESSION_TOKEN or --owner-token)' + (own.error ? ' -- ' + own.error : '');
+  const what = own.proof === 'anchor' && kind ? needsOwnerProof(kind) : null;
+  if (what) {
+    return 'cannot act as ' + sid + ' for ' + what + ': anchor proof (running under the session\'s Claude Code process) authorizes routine ' +
+      'work-order administration only; plans, assignments, findings, dispositions, certificates, verdicts, owner decisions and ' +
+      'certification/approval transitions require the session\'s owner token (AI_SESSION_TOKEN or --owner-token)';
+  }
   return null;
 }
 function readJsonArg(src) {
@@ -195,7 +217,7 @@ function readJsonArg(src) {
 function lifecycleWrite(kind) {
   if (!arg) die(2, 'INVALID', kind + ' needs a work order id');
   const session = opt('session');
-  const sErr = sessionOk(session);
+  const sErr = sessionOk(session, kind);
   if (sErr) die(2, 'INVALID', sErr);
   if (!read(arg)) die(4, 'NOT_FOUND', 'no work order ' + arg);
   let pre = {};

@@ -550,6 +550,21 @@ rule 2.
   session descends from that one process and therefore passes as the session.
   Subagents are that session's delegates; the anchor cannot tell them apart. A
   different Claude Code session runs under a different process and is refused.
+- **Routine administration only (CTO decision, WO-0775).** Because an author
+  and its QA can share one Claude Code process, anchor proof must not decide
+  independence. In `workorder` it authorizes only: events `note`,
+  `checkpoint`, `usage`, `deployed`; `evidence` (a check run by the tool, or
+  staging evidence); transitions to `BLOCKED`, `PAUSED`, `FAILED`,
+  `CANCELLED`, `ROLLED_BACK`, `AWAITING_PRODUCTION_APPROVAL`, `DEPLOYED`,
+  `PRODUCTION_VERIFIED`, `CLOSED` (each machine-checks its own preconditions).
+  Everything else — `plan`; events `finding`, `disposition`, `assigned`,
+  `certificate`, `owner-decision`, `verified`; transitions to `PLANNED`,
+  `EXECUTING`, `VERIFYING`, `REPAIR_REQUIRED`, `CERTIFIED`, `DEPLOYING`, and
+  anything new (fail closed) — needs the owner token (or self/parent proof),
+  and an anchor-only caller is told exactly that. `claim`, release and
+  `heartbeat` accept the anchor.
+- `reap` treats a live anchor pid like a live recorded pid (E3: UNKNOWN), and
+  `status` counts anchor processes as registered, not unregistered activity.
 - **While the anchor lives**, a dead recorded pid no longer opens the session
   (rule 1 is suspended): a caller outside the anchor gets `SESSION_NOT_OWNED`.
 - **Anchor dies** (app or CLI restart): anchor proof fails closed. The token
@@ -717,8 +732,9 @@ No open findings. For standard and critical work, the certifying session and eve
 
 Every write names `--session`, a registered, non-terminal session, and must
 **prove** it is that session: its owner token (`AI_SESSION_TOKEN` or
-`--owner-token`), being its live process or that process's child, or running
-under its live Claude Code anchor (*Session anchor*). A session whose process
+`--owner-token`), being its live process or that process's child, or — for
+routine administration only — running under its live Claude Code anchor
+(*Session anchor*). A session whose process
 and anchor have died cannot be written as without its token. Risk can only
 rise on a replan. `--key` makes a write
 idempotent: a retry finds the event it already made. After every append, the

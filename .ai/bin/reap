@@ -19,7 +19,9 @@
 // DEAD_EVIDENCED requires ALL of:
 //   E1 status is not terminal (COMPLETE / ABANDONED)
 //   E2 heartbeat older than REAP_MIN_DAYS (14; can be raised, never lowered)
-//   E3 the recorded pid is not alive (no pid recorded counts as not alive)
+//   E3 the recorded pid is not alive (no pid recorded counts as not alive), and
+//      neither is its recorded anchor (WO-0775: the Claude Code process it runs
+//      under; a live pid there, even a recycled one, counts as alive)
 //   E4 it holds no DEPLOY or MIGRATION lock, and no stableTree TEST lock
 //   E5 every locked repository path is a git repository or no longer exists
 //      (an unversioned directory has no history to prove inactivity)
@@ -136,6 +138,10 @@ function evaluate(session, locks, now) {
 
   evidence.pidAlive = session.pid ? L.processAlive(session.pid) : false;
   if (evidence.pidAlive) reasons.push('E3 recorded pid ' + session.pid + ' is alive');
+  const anchorPid = session.anchor && Number(session.anchor.pid) > 1 ? Number(session.anchor.pid) : null;
+  evidence.anchorPid = anchorPid;
+  evidence.anchorAlive = anchorPid ? L.processAlive(anchorPid) : false;
+  if (evidence.anchorAlive) reasons.push('E3 anchor (Claude Code process) pid ' + anchorPid + ' is alive');
 
   for (const k of locks) {
     if (k.mode === 'DEPLOY' || k.mode === 'MIGRATION') reasons.push('E4 holds a ' + k.mode + ' lock (' + k.lockId + ')');

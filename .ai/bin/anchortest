@@ -236,6 +236,58 @@ c('E3 a rule-2 session without its token is not adopted by a runtime', async () 
     return !rec.anchor && rec.ownershipRule === 2 && ev.status !== 0;
   } finally { await A.stop(); fs.rmSync(w.ws, { recursive: true, force: true }); }
 });
+c('E4 anchor proof does routine work-order administration only; plans, assignments, verdicts, certification, approvals need the token', async () => {
+  // CTO, engineer and QA sessions all created inside ONE Claude Code process: they share the anchor.
+  const w = e2eWorld(); const A = w.start(w.rt[0]);
+  try {
+    const W = (args, tok) => { const dd = args.indexOf('--'); const full = dd < 0 ? [...args, '--json'] : [...args.slice(0, dd), '--json', ...args.slice(dd)];
+      return A.run(tool('workorder', full), tok ? { AI_SESSION_TOKEN: tok } : undefined); };
+    const file = (name, obj) => { const f = path.join(w.ws, name); fs.writeFileSync(f, typeof obj === 'string' ? obj : JSON.stringify(obj)); return f; };
+    const id = json(await W(['new', '--title', 'scope'])).workOrder;
+    const mk = async (sid, p) => json(await A.run(tool('claim', ['--session', sid, '--work-order', id, '--repo', 'app', '--path', p, '--mode', 'WRITE', '--json']))).ownerToken;
+    const C = 's-20261209-1004-c0c0'; const E = 's-20261209-1005-e0e0'; const Q = 's-20261209-1006-a0a0';
+    const tok = { [C]: await mk(C, 'c/**'), [E]: await mk(E, 'src/**'), [Q]: await mk(Q, 'qa/**') };
+    const ac = file('ac.md', '1. it works\n');
+    const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: path.join(w.ws, 'app'), encoding: 'utf8' }).trim();
+    const scoped = (r) => r.status === 2 && /anchor proof \(running under the session's Claude Code process\) authorizes routine work-order administration only/.test(r.stdout);
+    const log = {};
+    const step = async (name, p, want) => { const r = await p; log[name] = r.status; if (!want(r)) log['BAD ' + name] = (r.stdout || '').slice(0, 240); return want(r); };
+    const ok = (r) => r.status === 0;
+    const results = [
+      await step('plan/anchor', W(['plan', id, '--ac-file', ac, '--risk', 'standard', '--session', C]), scoped),
+      await step('plan/token', W(['plan', id, '--ac-file', ac, '--risk', 'standard', '--session', C], tok[C]), ok),
+      await step('PLANNED/anchor', W(['transition', id, '--to', 'PLANNED', '--session', C]), scoped),
+      await step('PLANNED/token', W(['transition', id, '--to', 'PLANNED', '--session', C], tok[C]), ok),
+      await step('EXECUTING/anchor', W(['transition', id, '--to', 'EXECUTING', '--session', E]), scoped),
+      await step('EXECUTING/token', W(['transition', id, '--to', 'EXECUTING', '--session', E], tok[E]), ok),
+      await step('VERIFYING/token', W(['transition', id, '--to', 'VERIFYING', '--session', E, '--head', head], tok[E]), ok),
+    ];
+    const chk = json(await W(['evidence', id, '--name', 'unit', '--session', E, '--cwd', path.join(w.ws, 'app'), '--', process.execPath, '-e', 'console.log("# pass 3\\n# skipped 0")']));
+    results.push(!!(chk && chk.event && chk.event.seq));
+    const acHash = json(await W(['state', id])).acHash;
+    const cert = file('cert.json', { verdict: 'PASS', head, acHash, evidence: [chk.event.seq], reviews: [{ session: Q, role: 'QA', verdict: 'PASS' }] });
+    results.push(
+      await step('assigned/anchor', W(['event', id, '--type', 'assigned', '--data-json', file('as.json', { role: 'QA', session: Q }), '--session', C]), scoped),
+      await step('finding/anchor', W(['event', id, '--type', 'finding', '--data-json', file('f.json', { criterion: 'AC1', location: 'a.txt:1' }), '--session', Q]), scoped),
+      await step('owner-decision/anchor', W(['event', id, '--type', 'owner-decision', '--data-json', file('od.json', { decision: 'APPROVE_PRODUCTION', quote: 'ship', sha: head, project: 'p', environment: 'production' }), '--session', C]), scoped),
+      await step('certificate/anchor', W(['event', id, '--type', 'certificate', '--data-json', cert, '--session', Q]), scoped),
+      await step('CERTIFIED/anchor', W(['transition', id, '--to', 'CERTIFIED', '--session', Q, '--certificate', '1']), scoped),
+      await step('DEPLOYING/anchor', W(['transition', id, '--to', 'DEPLOYING', '--session', C]), scoped),
+      await step('assigned/token', W(['event', id, '--type', 'assigned', '--data-json', file('as.json', { role: 'QA', session: Q }), '--session', C], tok[C]), ok),
+    );
+    const c1 = json(await W(['event', id, '--type', 'certificate', '--data-json', cert, '--session', Q], tok[Q]));
+    results.push(!!(c1 && c1.event),
+      await step('CERTIFIED/token', W(['transition', id, '--to', 'CERTIFIED', '--session', Q, '--certificate', String(c1 && c1.event.seq)], tok[Q]), ok),
+      await step('note/anchor', W(['event', id, '--type', 'note', '--data-json', w.data, '--session', C]), ok),
+      await step('checkpoint/anchor', W(['event', id, '--type', 'checkpoint', '--data-json', w.data, '--session', C]), ok),
+      await step('staging-evidence/anchor', W(['evidence', id, '--kind', 'staging', '--sha', head, '--ref', 'staging/x/1', '--session', C]), ok),
+      await step('CLOSED/anchor', W(['transition', id, '--to', 'CLOSED', '--session', C, '--reason', 'tooling, nothing deployed']), ok));
+    const final = json(await W(['state', id]));
+    const pass = results.every(Boolean) && final.state === 'CLOSED';
+    if (!pass) console.log('        ', JSON.stringify({ log, final: final && final.state }));
+    return pass;
+  } finally { await A.stop(); fs.rmSync(w.ws, { recursive: true, force: true }); }
+});
 
 (async () => {
   let failed = 0;
