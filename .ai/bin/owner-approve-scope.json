@@ -1,0 +1,17 @@
+{
+  "v": 1,
+  "about": "WO-0774: paths a CONDITIONAL Owner approval (APPROVE_PRODUCTION_CONDITIONAL) never covers. A release that changes any of them since the reviewed commit needs a renewed, exact-sha Owner approval. Globs: ** crosses directories, * stays in one segment, case-insensitive. Classes add up: the '*' entry applies to every project, a project entry adds to it, and the verifier's own files are denied by code even if this file were edited. This file is itself deploy tooling (.ai/**). The forged deploy gate keeps its own copy (forged scripts/deploy/owner-approval-scope.json); keep the two in step.",
+  "projects": {
+    "*": {
+      "deploy-tooling": [".ai/**", "**/.ai/**", "**/.ai-protected.json", ".github/**", "**/scripts/deploy/**", "**/firebase*.json", "**/.firebaserc", "**/CLAUDE.md", "**/AGENTS.md", "**/apphosting*.yaml", "**/vitest.config.*", "**/playwright.config.*"],
+      "rules": ["**/*.rules", "**/firestore.indexes.json", "**/cors*.json"],
+      "migrations": ["**/migrations/**", "**/*migrat*", "**/*migrat*/**", "**/*backfill*", "**/*backfill*/**"],
+      "security": ["**/package.json", "**/package-lock.json", "**/npm-shrinkwrap.json", "**/.npmrc", "**/.env*", "**/*secret*", "**/*secret*/**", "**/*auth*", "**/*auth*/**", "**/*permission*", "**/*permission*/**", "**/middleware.*", "**/*crypt*", "**/*token*"],
+      "financial": ["**/*payment*", "**/*payment*/**", "**/*refund*", "**/*refund*/**", "**/*ledger*", "**/*ledger*/**", "**/*stripe*", "**/*stripe*/**", "**/*square*", "**/*square*/**", "**/*billing*", "**/*billing*/**", "**/*invoice*", "**/*invoice*/**", "**/*payout*", "**/*payout*/**", "**/*checkout*", "**/*checkout*/**", "**/*money*", "**/*money*/**", "**/*credit*", "**/*credit*/**", "**/*price*", "**/*pricing*/**", "**/*tax*", "**/*tax*/**", "**/*wallet*", "**/*wallet*/**", "**/*banking*/**"]
+    },
+    "forged-sports": {
+      "security": ["functions/src/index.ts", "packages/server/**", "packages/domain/src/entitlements.ts", "packages/domain/src/forgedIdentity.ts"],
+      "financial": ["packages/payment-providers/**", "packages/books/**", "packages/domain/src/payment-flow/**", "packages/domain/src/payment-value/**", "packages/domain/src/membership*", "packages/domain/src/memberships/**", "functions-facility/**", "packages/facility-server/**"]
+    }
+  }
+}

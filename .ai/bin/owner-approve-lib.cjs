@@ -1,16 +1,24 @@
 'use strict';
-// Owner approval tokens (WO-0737). An Owner approval that a protected action accepts is a token signed with the
-// Owner's ed25519 key. The private key exists only encrypted under a passphrase the Owner types into their own
-// terminal (`.ai/bin/owner-approve`); verifiers need only the pinned public key. An owner-decision event an agent
-// writes without a valid token is a record, never authorization. Limits: forged/docs/engineering-engine/
-// owner-approval-authenticity.md.
+// Owner approval tokens (WO-0737, WO-0774). An Owner approval that a protected action accepts is a token signed with
+// a key only the Owner can use. Verifiers need only the pinned public keys. An owner-decision event an agent writes
+// without a valid token is a record, never authorization. Limits: forged/docs/engineering-engine/
+// owner-approval-authenticity.md (§8 for WO-0774).
 //
-// Token:  foa1.<base64url(payload JSON)>.<base64url(ed25519 signature)>
-// Signed: the ASCII bytes "forged-owner-approval/v1." + <base64url(payload JSON)>  (no canonicalisation needed)
-// Payload: { v: 1, kind, workOrder, sha?, project?, environment?, quote?, issuedAt, expiresAt, nonce, keyId }
+// Two envelopes, each with its own pinned key:
+//   foa1.<b64url(payload JSON)>.<b64url(ed25519 signature)>      key: passphrase-encrypted ed25519 (`owner-approve setup`)
+//        signed bytes "forged-owner-approval/v1." + body; payload v: 1;  pin: owner-approve.pub
+//   foa2.<b64url(payload JSON)>.<b64url(ECDSA P-256 SHA-256, raw r||s)>  key: Secure Enclave, Touch ID per signature
+//        signed bytes "forged-owner-approval/v2." + body; payload v: 2;  pin: owner-approve-p256.pub (`setup-touch`)
+// Payload: { v, kind, workOrder, sha?, baseSha?, project?, environment?, scope?, conditions?, maxReleases?, quote?,
+//            issuedAt, expiresAt, nonce, keyId }
+// keyId (both key types): first 16 hex of sha256(SPKI DER of the public key).
 //
-// Pure functions except trustedKeyText()/readKeyFile(). forged/scripts/deploy/owner-approval.mjs verifies the same
-// format independently (the forged repository does not load workspace code); keep the two in step.
+// Kinds: APPROVE_PRODUCTION (exact sha), APPROVE_PRODUCTION_CONDITIONAL (WO-0774: descendants of baseSha within a
+// scope, each release only after staging + independent QA for that exact sha; conditionalProblems below),
+// AUTHORIZE_CERTIFICATION_RECOVERY.
+//
+// Pure functions except pinStatus()/trustedKeyText()/scopeConfigStatus(). forged/scripts/deploy/owner-approval.mjs
+// verifies the same formats independently (the forged repository does not load workspace code); keep them in step.
 
 const fs = require('fs');
 const path = require('path');
@@ -18,36 +26,70 @@ const crypto = require('crypto');
 
 const PREFIX = 'foa1';
 const CONTEXT = 'forged-owner-approval/v1.';
+const PREFIX2 = 'foa2';
+const CONTEXT2 = 'forged-owner-approval/v2.';
 const MAX_LIFETIME_MS = 7 * 24 * 3600 * 1000;
 const CLOCK_SKEW_MS = 5 * 60 * 1000;
 const KINDS = {
   APPROVE_PRODUCTION: ['sha', 'project', 'environment'],
+  APPROVE_PRODUCTION_CONDITIONAL: ['baseSha', 'project', 'environment'],
   AUTHORIZE_CERTIFICATION_RECOVERY: [],
 };
+// WO-0774: a conditional approval always denies every class; it cannot be narrowed (a change in one of these needs a
+// renewed, exact-sha approval). The globs of each class are data: owner-approve-scope.json (+ the floor below).
+const DENY_CLASSES = ['security', 'financial', 'rules', 'migrations', 'deploy-tooling'];
+const CONDITIONS = ['staging-certified', 'independent-qa-pass'];
+const MAX_RELEASES = 10;
+// The verifier's own files are denied even if the committed scope config were edited to drop them.
+const DENY_FLOOR = { 'deploy-tooling': ['.ai/**', '**/.ai/**', '**/.ai-protected.json', '.github/**', '**/scripts/deploy/**', '**/firebase*.json', '**/.firebaserc', '**/CLAUDE.md', '**/AGENTS.md'] };
 const PINNED_KEY_FILE = path.join(__dirname, 'owner-approve.pub');
+const PINNED_P256_KEY_FILE = path.join(__dirname, 'owner-approve-p256.pub');
+const SCOPE_FILE = path.join(__dirname, 'owner-approve-scope.json');
 
 const b64u = (buf) => Buffer.from(buf).toString('base64url');
 const unb64u = (s) => Buffer.from(String(s), 'base64url');
 
-function publicKeyOf(text) {
-  try { const k = crypto.createPublicKey(String(text)); return k.asymmetricKeyType === 'ed25519' ? k : null; } catch { return null; }
+function anyKeyOf(text) {
+  try { return crypto.createPublicKey(String(text)); } catch { return null; }
 }
-/** First 16 hex of sha256(SPKI DER): printed by setup, approve, check and every verifier. */
+function publicKeyOf(text) { const k = anyKeyOf(text); return k && k.asymmetricKeyType === 'ed25519' ? k : null; }
+function p256KeyOf(text) {
+  const k = anyKeyOf(text);
+  return k && k.asymmetricKeyType === 'ec' && k.asymmetricKeyDetails && k.asymmetricKeyDetails.namedCurve === 'prime256v1' ? k : null;
+}
+/** First 16 hex of sha256(SPKI DER): printed by setup, approve, check and every verifier (ed25519 or P-256). */
 function keyIdOf(key) {
-  const k = typeof key === 'string' ? publicKeyOf(key) : key;
+  const k = typeof key === 'string' ? (publicKeyOf(key) || p256KeyOf(key)) : key;
   return k ? crypto.createHash('sha256').update(k.export({ type: 'spki', format: 'der' })).digest('hex').slice(0, 16) : null;
 }
 
-function buildPayload({ kind, workOrder, sha, project, environment, quote, hours = 24, now = new Date(), nonce, keyId }) {
+function buildPayload({ kind, workOrder, sha, baseSha, project, environment, quote, hours = 24, now = new Date(), nonce, keyId, v = 1, allowPaths, maxReleases }) {
   if (!KINDS[kind]) throw new Error('kind must be one of ' + Object.keys(KINDS).join(', '));
   if (!/^WO-\d{4,}$/.test(workOrder || '')) throw new Error('--work-order must look like WO-NNNN');
   const h = Number(hours);
   if (!(h > 0) || h * 3600 * 1000 > MAX_LIFETIME_MS) throw new Error('--hours must be > 0 and at most ' + MAX_LIFETIME_MS / 3600000);
-  const p = { v: 1, kind, workOrder };
+  if (v !== 1 && v !== 2) throw new Error('payload version must be 1 or 2');
+  const p = { v, kind, workOrder };
+  const proj = /^[a-z0-9][a-z0-9-]{0,62}$/;
+  if (kind === 'APPROVE_PRODUCTION' || kind === 'APPROVE_PRODUCTION_CONDITIONAL') {
+    if (!project || !environment) throw new Error('production approvals name a project and an environment');
+    if (!proj.test(project) || !proj.test(environment)) throw new Error('--project and --environment are lower-case names');
+  }
   if (kind === 'APPROVE_PRODUCTION') {
     if (!/^[0-9a-f]{40}$/.test(sha || '')) throw new Error('--sha must be the full 40-hex commit');
-    if (!project || !environment) throw new Error('production approvals name a project and an environment');
     Object.assign(p, { sha, project, environment });
+  }
+  if (kind === 'APPROVE_PRODUCTION_CONDITIONAL') {
+    if (!/^[0-9a-f]{40}$/.test(baseSha || '')) throw new Error('--base-sha must be the full 40-hex commit of the reviewed candidate');
+    const n = maxReleases === undefined || maxReleases === null ? 1 : Number(maxReleases);
+    if (!Number.isInteger(n) || n < 1 || n > MAX_RELEASES) throw new Error('--max-releases must be 1..' + MAX_RELEASES);
+    const scope = {};
+    if (allowPaths && allowPaths.length) {
+      if (allowPaths.length > 20 || !allowPaths.every((g) => /^[A-Za-z0-9._*?/[\]-]{1,120}$/.test(g))) throw new Error('--allow-path takes 1..20 plain globs');
+      scope.allowPaths = [...allowPaths];
+    }
+    scope.denyClasses = [...DENY_CLASSES];
+    Object.assign(p, { baseSha, project, environment, scope, conditions: [...CONDITIONS], maxReleases: n });
   }
   if (quote) p.quote = String(quote);
   p.issuedAt = now.toISOString();
@@ -57,41 +99,76 @@ function buildPayload({ kind, workOrder, sha, project, environment, quote, hours
   return p;
 }
 
-/** Sign with a private KeyObject (the Owner's, decrypted for this one call; or a test key). */
+/** foa1: sign with an ed25519 private KeyObject (the Owner's, decrypted for this one call; or a test key). */
 function signToken(payload, privateKey) {
   const body = b64u(JSON.stringify(payload));
   const sig = crypto.sign(null, Buffer.from(CONTEXT + body), privateKey);
   return PREFIX + '.' + body + '.' + b64u(sig);
 }
+/** foa2 envelope pieces: the body the signer signs, and the token from its raw r||s signature. */
+const foa2Body = (payload) => b64u(JSON.stringify(payload));
+const foa2Token = (body, sigB64u) => PREFIX2 + '.' + body + '.' + sigB64u;
+/** foa2 with a SOFTWARE P-256 key: tests only (the Owner's key lives in the Secure Enclave and signs via owner-confirm). */
+function signToken2(payload, privateKey) {
+  const body = foa2Body(payload);
+  return foa2Token(body, b64u(crypto.sign('sha256', Buffer.from(CONTEXT2 + body), { key: privateKey, dsaEncoding: 'ieee-p1363' })));
+}
 
 function decodeToken(token) {
   const parts = String(token || '').trim().split('.');
-  if (parts.length !== 3 || parts[0] !== PREFIX) return { error: 'not an Owner approval token (expected foa1.<payload>.<signature>)' };
+  if (parts.length !== 3 || (parts[0] !== PREFIX && parts[0] !== PREFIX2)) return { error: 'not an Owner approval token (expected foa1.<payload>.<signature> or foa2.<payload>.<signature>)' };
   let payload;
   try { payload = JSON.parse(unb64u(parts[1]).toString('utf8')); } catch { return { error: 'the token payload is unreadable' }; }
   if (!payload || typeof payload !== 'object') return { error: 'the token payload is unreadable' };
-  return { payload, body: parts[1], sig: unb64u(parts[2]) };
+  return { version: parts[0] === PREFIX2 ? 2 : 1, payload, body: parts[1], sig: unb64u(parts[2]) };
+}
+
+/** WO-0774: structural rules of a conditional payload (signed or not, a malformed scope never authorizes). */
+function conditionalShapeProblems(p) {
+  const out = [];
+  if (!/^[0-9a-f]{40}$/.test(p.baseSha || '')) out.push('the conditional approval names no reviewed baseSha');
+  const s = p.scope;
+  if (!s || typeof s !== 'object' || Array.isArray(s)) out.push('the conditional approval has no scope');
+  else {
+    if (!Array.isArray(s.denyClasses) || !DENY_CLASSES.every((c) => s.denyClasses.includes(c))) out.push('the conditional approval does not deny every class (' + DENY_CLASSES.join(', ') + ')');
+    if (s.allowPaths !== undefined && !(Array.isArray(s.allowPaths) && s.allowPaths.length && s.allowPaths.every((g) => typeof g === 'string'))) out.push('the conditional approval has a malformed allowPaths');
+  }
+  if (!Array.isArray(p.conditions) || !CONDITIONS.every((c) => p.conditions.includes(c))) out.push('the conditional approval does not require ' + CONDITIONS.join(' and '));
+  if (!Number.isInteger(p.maxReleases) || p.maxReleases < 1 || p.maxReleases > MAX_RELEASES) out.push('the conditional approval has no valid maxReleases');
+  return out;
 }
 
 /**
  * Verify a token and bind it to the exact action.
- * expect: { kind, workOrder, sha?, project?, environment? }   trustedKeyText: PEM of the pinned public key
- * @returns {{ ok: boolean, problems: string[], payload: object|null }}
+ * expect: { kind, workOrder, sha?, baseSha?, project?, environment? }
+ * trustedKeyText: PEM of the pinned ed25519 key (foa1); trustedP256KeyText: PEM of the pinned P-256 key (foa2)
+ * @returns {{ ok: boolean, problems: string[], payload: object|null, keyId?: string|null, version?: number }}
  */
-function verifyToken(token, { trustedKeyText, expect = {}, now = new Date() }) {
+function verifyToken(token, { trustedKeyText, trustedP256KeyText, expect = {}, now = new Date() }) {
   const problems = [];
-  const key = publicKeyOf(trustedKeyText);
-  if (!key) return { ok: false, problems: ['no trusted Owner approval key is pinned (' + (trustedKeyText ? 'the pinned key is not an ed25519 public key' : 'missing') + ')'], payload: null };
   const d = decodeToken(token);
-  if (d.error) return { ok: false, problems: [d.error], payload: null };
-  let good = false;
-  try { good = crypto.verify(null, Buffer.from(CONTEXT + d.body), key, d.sig); } catch { good = false; }
-  if (!good) return { ok: false, problems: ['the approval signature does not verify under the pinned Owner key ' + keyIdOf(key) + ' (forged, altered, or signed by another key)'], payload: d.payload };
+  if (d.error) {
+    if (!publicKeyOf(trustedKeyText)) return { ok: false, problems: ['no trusted Owner approval key is pinned (' + (trustedKeyText ? 'the pinned key is not an ed25519 public key' : 'missing') + ')'], payload: null };
+    return { ok: false, problems: [d.error], payload: null };
+  }
+  let key; let good = false;
+  if (d.version === 1) {
+    key = publicKeyOf(trustedKeyText);
+    if (!key) return { ok: false, problems: ['no trusted Owner approval key is pinned (' + (trustedKeyText ? 'the pinned key is not an ed25519 public key' : 'missing') + ')'], payload: null };
+    try { good = crypto.verify(null, Buffer.from(CONTEXT + d.body), key, d.sig); } catch { good = false; }
+  } else {
+    key = p256KeyOf(trustedP256KeyText);
+    if (!key) return { ok: false, problems: ['no trusted Owner touch key is pinned for foa2 approvals (' + (trustedP256KeyText ? 'the pinned key is not a P-256 public key' : 'missing') + '; one-time: owner-approve setup-touch, then the pin ships through a work order)'], payload: null };
+    try { good = d.sig.length === 64 && crypto.verify('sha256', Buffer.from(CONTEXT2 + d.body), { key, dsaEncoding: 'ieee-p1363' }, d.sig); } catch { good = false; }
+  }
+  if (!good) return { ok: false, problems: ['the approval signature does not verify under the pinned Owner ' + (d.version === 2 ? 'touch ' : '') + 'key ' + keyIdOf(key) + ' (forged, altered, or signed by another key)'], payload: d.payload };
   const p = d.payload;
-  if (p.v !== 1) problems.push('unknown token version ' + p.v);
+  if (p.v !== d.version) problems.push('unknown token version ' + p.v);
+  if (!KINDS[p.kind]) problems.push('unknown approval kind ' + p.kind);
   if (expect.kind && p.kind !== expect.kind) problems.push('the approval is for ' + p.kind + ', not ' + expect.kind);
   if (expect.workOrder && p.workOrder !== expect.workOrder) problems.push('the approval is for ' + p.workOrder + ', not ' + expect.workOrder);
   for (const f of KINDS[expect.kind || p.kind] || []) if (expect[f] !== undefined && p[f] !== expect[f]) problems.push('the approval is for ' + f + ' ' + (p[f] || '(none)') + ', not ' + expect[f]);
+  if (p.kind === 'APPROVE_PRODUCTION_CONDITIONAL') problems.push(...conditionalShapeProblems(p));
   const iss = Date.parse(p.issuedAt); const exp = Date.parse(p.expiresAt);
   if (Number.isNaN(iss) || Number.isNaN(exp)) problems.push('the approval has no readable issuedAt/expiresAt');
   else {
@@ -100,60 +177,134 @@ function verifyToken(token, { trustedKeyText, expect = {}, now = new Date() }) {
     if (exp <= now.getTime()) problems.push('the approval expired at ' + p.expiresAt);
   }
   if (!/^[0-9a-f]{32}$/.test(p.nonce || '')) problems.push('the approval has no nonce');
-  return { ok: problems.length === 0, problems, payload: p };
+  return { ok: problems.length === 0, problems, payload: p, keyId: keyIdOf(key), version: d.version };
 }
 
 /**
- * The pinned public key next to this file, AS COMMITTED at the HEAD of the repository that holds it (QA737-F2):
- * an uncommitted pin, or a working-tree pin that differs from the committed one, is not trusted. A key passed in
- * from the environment is never trusted.
+ * A pinned file next to this file, AS COMMITTED at the HEAD of the repository that holds it (QA737-F2): an uncommitted
+ * pin, or a working-tree pin that differs from the committed one, is not trusted. A key passed in from the environment
+ * is never trusted.
  * @returns {{ text: string|null, problem: string|null }}
  */
-function pinStatus() {
+function committedStatus(file, what) {
   const { execFileSync } = require('child_process');
   const git = (args, cwd) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
   let wt = null;
-  try { wt = fs.readFileSync(PINNED_KEY_FILE, 'utf8'); } catch { wt = null; }
+  try { wt = fs.readFileSync(file, 'utf8'); } catch { wt = null; }
   let top;
-  try { top = fs.realpathSync(git(['rev-parse', '--show-toplevel'], __dirname).trim()); } catch { return { text: null, problem: 'no trusted Owner approval key is pinned (' + PINNED_KEY_FILE + ' is not in a git repository; the pin must be committed)' }; }
-  const rel = path.relative(top, path.join(fs.realpathSync(__dirname), path.basename(PINNED_KEY_FILE))).split(path.sep).join('/');
+  try { top = fs.realpathSync(git(['rev-parse', '--show-toplevel'], __dirname).trim()); } catch { return { text: null, problem: 'no ' + what + ' is pinned (' + file + ' is not in a git repository; the pin must be committed)' }; }
+  const rel = path.relative(top, path.join(fs.realpathSync(__dirname), path.basename(file))).split(path.sep).join('/');
   let committed = null;
   try { committed = git(['show', 'HEAD:' + rel], top); } catch { committed = null; }
-  if (!committed) return { text: null, problem: 'no trusted Owner approval key is pinned (' + rel + (wt ? ' exists but is not committed; an uncommitted pin is not trusted — the CTO commits it through a work order' : ' is missing') + ')' };
-  if (wt !== committed) return { text: null, problem: 'the Owner key pin ' + rel + ' in the working tree differs from the committed one; an uncommitted pin change is not trusted' };
+  if (!committed) return { text: null, problem: 'no ' + what + ' is pinned (' + rel + (wt ? ' exists but is not committed; an uncommitted pin is not trusted — the CTO commits it through a work order' : ' is missing') + ')' };
+  if (wt !== committed) return { text: null, problem: 'the ' + what + ' pin ' + rel + ' in the working tree differs from the committed one; an uncommitted pin change is not trusted' };
   return { text: committed, problem: null };
 }
+function pinStatus() {
+  const s = committedStatus(PINNED_KEY_FILE, 'trusted Owner approval key');
+  if (s.problem && /^the trusted Owner approval key pin/.test(s.problem)) s.problem = s.problem.replace('the trusted Owner approval key pin', 'the Owner key pin');
+  return s;
+}
+function p256PinStatus() { return committedStatus(PINNED_P256_KEY_FILE, 'trusted Owner touch key'); }
 function trustedKeyText() { return pinStatus().text; }
+function trustedP256KeyText() { return p256PinStatus().text; }
+
+/** WO-0774: the committed scope config (deny-class globs per project). Missing or unreadable: conditional approvals are refused. */
+function scopeConfigStatus() {
+  const s = committedStatus(SCOPE_FILE, 'owner approval scope config');
+  if (s.problem) return { config: null, problem: s.problem };
+  try { return { config: JSON.parse(s.text), problem: null }; } catch { return { config: null, problem: path.basename(SCOPE_FILE) + ' is not valid JSON' }; }
+}
+
+/** Glob → RegExp, the same rules as _lifecycle.cjs globRe (** crosses directories; case-insensitive). */
+function globRe(g) {
+  let re = '';
+  for (let i = 0; i < g.length; i++) {
+    const ch = g[i];
+    if (ch === '*' && g[i + 1] === '*') { if (g[i + 2] === '/') { re += '(?:.*/)?'; i += 2; } else { re += '.*'; i += 1; } }
+    else if (ch === '*') re += '[^/]*';
+    else if (ch === '?') re += '[^/]';
+    else re += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+  }
+  return new RegExp('^' + re + '$', 'is');
+}
+/** The deny globs of each class for a project: the floor, the config's "*" entry and the project's entry (union only). */
+function denyGlobs(configs, project) {
+  const out = {};
+  for (const c of DENY_CLASSES) {
+    const set = new Set(DENY_FLOOR[c] || []);
+    for (const cfg of configs) {
+      const projects = (cfg && cfg.projects) || {};
+      for (const key of ['*', project]) for (const g of ((projects[key] || {})[c] || [])) if (typeof g === 'string') set.add(g);
+    }
+    out[c] = [...set];
+  }
+  return out;
+}
+/**
+ * WO-0774: the path rules of a conditional approval for the paths changed baseSha..release.
+ * @returns {string[]} problems (each names the path, the rule and that a renewed approval is needed)
+ */
+function scopeProblems(payload, changed, globsByClass) {
+  const out = [];
+  const allow = payload.scope && payload.scope.allowPaths ? payload.scope.allowPaths.map(globRe) : null;
+  for (const f of changed) {
+    if (allow && !allow.some((r) => r.test(f))) out.push(f + ' is outside the approved allowPaths');
+    for (const c of DENY_CLASSES) if ((globsByClass[c] || []).some((g) => globRe(g).test(f))) { out.push(f + ' is in the denied class ' + c); break; }
+  }
+  return out;
+}
+
+/** WO-0774: the owner-revocation event that revokes this approval payload, or null. */
+function revocationOf(events, payload) {
+  if (!payload) return null;
+  for (const e of events || []) {
+    if (!e || e.type !== 'owner-revocation') continue;
+    const d = e.data || {};
+    if (d.nonce && d.nonce === payload.nonce) return e;
+    if (!d.nonce && d.workOrder === payload.workOrder && Date.parse(payload.issuedAt) < Date.parse(e.at)) return e;
+  }
+  return null;
+}
 
 function howTo(kind, wo, sha) {
   const approve = kind === 'AUTHORIZE_CERTIFICATION_RECOVERY'
     ? '.ai/bin/owner-approve recovery --work-order ' + (wo || 'WO-NNNN')
     : '.ai/bin/owner-approve production --work-order ' + (wo || 'WO-NNNN') + ' --sha ' + (sha || '<40-hex sha>');
-  return 'The Owner runs, in their own terminal at the workspace root: `' + approve + '` (one passphrase prompt; first time only: `.ai/bin/owner-approve setup`); ' +
+  return 'The Owner runs, in their own terminal at the workspace root: `' + approve + '` (one passphrase prompt; first time only: `.ai/bin/owner-approve setup`)' +
+    ' — or, once the touch key is pinned, the session runs `.ai/bin/owner-approve request ' + (kind === 'AUTHORIZE_CERTIFICATION_RECOVERY' ? 'recovery --work-order ' + (wo || 'WO-NNNN') : 'production --work-order ' + (wo || 'WO-NNNN') + ' --sha ' + (sha || '<40-hex sha>')) + '` and the Owner touches the sensor; ' +
     'the session then records it: `.ai/bin/workorder event ' + (wo || 'WO-NNNN') + ' --type owner-decision --approval-token <token or token file> --session <id>`';
 }
 
 /**
  * The authorization test every protected consumer runs on an owner-decision event.
- * @returns {string|null} why it does not authorize, or null
+ * @returns {{ why: string|null, payload: object|null, keyId: string|null }}
  */
-function ownerAuthorization(event, expect, opts = {}) {
+function ownerAuthorizationDetail(event, expect, opts = {}) {
   const now = opts.now || new Date();
+  const tok = event && event.data && event.data.approvalToken;
   let keyText = opts.trustedKeyText;
+  let p256Text = opts.trustedP256KeyText;
+  const fail = (why) => ({ why, payload: null, keyId: null });
   if (keyText === undefined) {
     const pin = pinStatus();
-    if (pin.problem && event && event.data && event.data.approvalToken) return 'owner-decision ' + event.seq + ' cannot be verified: ' + pin.problem + '. ' + howTo(expect.kind, expect.workOrder, expect.sha);
+    if (pin.problem && tok) return fail('owner-decision ' + event.seq + ' cannot be verified: ' + pin.problem + '. ' + howTo(expect.kind, expect.workOrder, expect.sha));
     keyText = pin.text;
   }
-  const tok = event && event.data && event.data.approvalToken;
-  if (!tok) return 'owner-decision ' + (event && event.seq) + ' carries no Owner approval signature: an owner-decision written by a session is a record, not authorization. ' + howTo(expect.kind, expect.workOrder, expect.sha);
-  const v = verifyToken(tok, { trustedKeyText: keyText, expect, now });
-  if (!v.ok) return 'owner-decision ' + event.seq + ' does not authorize this: ' + v.problems.join('; ') + '. ' + howTo(expect.kind, expect.workOrder, expect.sha);
+  if (p256Text === undefined && tok && decodeToken(tok).version === 2) {
+    const pin = p256PinStatus();
+    if (pin.problem) return fail('owner-decision ' + event.seq + ' cannot be verified: ' + pin.problem + '. ' + howTo(expect.kind, expect.workOrder, expect.sha));
+    p256Text = pin.text;
+  }
+  if (!tok) return fail('owner-decision ' + (event && event.seq) + ' carries no Owner approval signature: an owner-decision written by a session is a record, not authorization. ' + howTo(expect.kind, expect.workOrder, expect.sha));
+  const v = verifyToken(tok, { trustedKeyText: keyText, trustedP256KeyText: p256Text, expect, now });
+  if (!v.ok) return fail('owner-decision ' + event.seq + ' does not authorize this: ' + v.problems.join('; ') + '. ' + howTo(expect.kind, expect.workOrder, expect.sha));
   // The readable fields of the event must say what the signature says.
-  for (const f of ['sha', 'project', 'environment']) if (v.payload[f] !== undefined && event.data[f] !== v.payload[f]) return 'owner-decision ' + event.seq + ' records ' + f + ' ' + event.data[f] + ' but its signed approval says ' + v.payload[f];
-  if (event.data.decision !== v.payload.kind) return 'owner-decision ' + event.seq + ' records ' + event.data.decision + ' but its signed approval is ' + v.payload.kind;
-  return null;
+  for (const f of ['sha', 'baseSha', 'project', 'environment']) if (v.payload[f] !== undefined && event.data[f] !== v.payload[f]) return fail('owner-decision ' + event.seq + ' records ' + f + ' ' + event.data[f] + ' but its signed approval says ' + v.payload[f]);
+  if (event.data.decision !== v.payload.kind) return fail('owner-decision ' + event.seq + ' records ' + event.data.decision + ' but its signed approval is ' + v.payload.kind);
+  return { why: null, payload: v.payload, keyId: v.keyId };
 }
+function ownerAuthorization(event, expect, opts = {}) { return ownerAuthorizationDetail(event, expect, opts).why; }
 const nonceOf = (event) => { const d = decodeToken(event && event.data && event.data.approvalToken); return d.error ? null : d.payload.nonce || null; };
 
 // ---- private key at rest: scrypt + AES-256-GCM under the Owner's passphrase ----
@@ -176,5 +327,8 @@ function decryptPrivateKey(text, passphrase) {
   return crypto.createPrivateKey({ key: der, format: 'der', type: 'pkcs8' });
 }
 
-module.exports = { PREFIX, CONTEXT, KINDS, MAX_LIFETIME_MS, PINNED_KEY_FILE, publicKeyOf, keyIdOf, buildPayload, signToken, decodeToken,
-  verifyToken, trustedKeyText, pinStatus, ownerAuthorization, nonceOf, howTo, encryptPrivateKey, decryptPrivateKey };
+module.exports = { PREFIX, CONTEXT, PREFIX2, CONTEXT2, KINDS, DENY_CLASSES, CONDITIONS, MAX_RELEASES, DENY_FLOOR, MAX_LIFETIME_MS,
+  PINNED_KEY_FILE, PINNED_P256_KEY_FILE, SCOPE_FILE, publicKeyOf, p256KeyOf, keyIdOf, buildPayload, signToken, signToken2, foa2Body,
+  foa2Token, decodeToken, verifyToken, trustedKeyText, trustedP256KeyText, pinStatus, p256PinStatus, scopeConfigStatus, globRe,
+  denyGlobs, scopeProblems, revocationOf, ownerAuthorization, ownerAuthorizationDetail, nonceOf, howTo, encryptPrivateKey,
+  decryptPrivateKey };

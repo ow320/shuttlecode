@@ -19,12 +19,17 @@ const OA = require('./owner-approve-lib.cjs');
 const TEST_KEY = crypto.generateKeyPairSync('ed25519');
 const AGENT_KEY = crypto.generateKeyPairSync('ed25519'); // a key an agent could make for itself: never trusted
 const TEST_PUB = TEST_KEY.publicKey.export({ type: 'spki', format: 'pem' });
+// WO-0774: a throwaway SOFTWARE P-256 key stands in for the Owner's Secure Enclave touch key (no biometrics in tests).
+const TEST_P256 = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const AGENT_P256 = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const TEST_P256_PUB = TEST_P256.publicKey.export({ type: 'spki', format: 'pem' });
 const BIN_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-wotest-bin-'));
-function binCopy(name, pub) {
+function binCopy(name, pub, p256 = TEST_P256_PUB) {
   const d = path.join(BIN_ROOT, name);
   fs.mkdirSync(d);
-  for (const f of ['workorder', '_lib.cjs', '_lifecycle.cjs', 'owner-approve-lib.cjs', 'package.json']) fs.copyFileSync(path.join(__dirname, f), path.join(d, f));
+  for (const f of ['workorder', '_lib.cjs', '_lifecycle.cjs', 'owner-approve-lib.cjs', 'package.json', 'owner-approve-scope.json']) fs.copyFileSync(path.join(__dirname, f), path.join(d, f));
   if (pub) fs.writeFileSync(path.join(d, 'owner-approve.pub'), pub);
+  if (pub && p256) fs.writeFileSync(path.join(d, 'owner-approve-p256.pub'), p256);
   // QA737-F2: the lifecycle trusts the pin as COMMITTED, so each copy is its own git repository.
   const g = (args) => execFileSync('git', args, { cwd: d, stdio: 'ignore', env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' } });
   g(['init', '-q']); g(['add', '.']); g(['commit', '-qm', 'bin']);
@@ -34,6 +39,7 @@ const WO_BIN = binCopy('pinned', TEST_PUB);
 const WO_BIN_NOKEY = binCopy('nokey', null);
 const WO_BIN_DIRTY = binCopy('dirty', TEST_PUB); // its pin is replaced in the working tree, not committed
 const WO_BIN_UNCOMMITTED = binCopy('uncommitted', null); // a pin written but never committed
+const WO_BIN_NOP256 = binCopy('nop256', TEST_PUB, null); // WO-0774: passphrase key pinned, no touch key pinned
 process.on('exit', () => fs.rmSync(BIN_ROOT, { recursive: true, force: true }));
 /** A token as `owner-approve` would sign it (test key unless another is given). */
 const token = (fields, key = TEST_KEY.privateKey) => OA.signToken(OA.buildPayload({ hours: 24, ...fields }), key);
@@ -792,6 +798,264 @@ c('OA12 QA737-F2: setup never replaces a pin; --rotate needs the current passphr
   fs.rmSync(home, { recursive: true, force: true });
   return /setup refuses to replace a pin/.test(fresh.stdout + fresh.stderr) && /rotation refused: wrong passphrase/.test(wrong.stdout + wrong.stderr) && unchanged &&
     right.status === 0 && kept && rotated;
+});
+
+// ---- WO-0774: one-touch (foa2) approvals, conditional authorization, revocation ----
+const token2 = (fields, key = TEST_P256.privateKey) => OA.signToken2(OA.buildPayload({ hours: 24, v: 2, ...fields }), key);
+const prodToken2 = (id, sha, extra = {}) => token2({ kind: 'APPROVE_PRODUCTION', workOrder: id, sha, project: 'p', environment: 'production', ...extra });
+const condToken = (id, baseSha, extra = {}, key) => (extra.v === 1 ? token : token2)({ kind: 'APPROVE_PRODUCTION_CONDITIONAL', workOrder: id, baseSha, project: 'p', environment: 'production', ...extra }, key);
+const inject = (w, id, data) => ev(w, id, 'owner-decision', { quote: 'x', project: 'p', environment: 'production', ...data }, C).json.event.seq;
+const gitEnv = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' };
+function commitFiles(w, files) {
+  for (const [f, t] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(w.repo, f)), { recursive: true }); fs.writeFileSync(path.join(w.repo, f), t); }
+  execFileSync('git', ['add', '-A'], { cwd: w.repo }); execFileSync('git', ['commit', '-qm', 'change'], { cwd: w.repo, env: gitEnv });
+  return w.head();
+}
+/**
+ * The conditional flow: the Owner reviewed candidate `base` and signed a conditional approval for it; the team then
+ * made a fix (files) and the fix went through verification, certification and staging at S.
+ * opts: tokenExtra (payload fields), reviews, certifier, risk, staging (false: no staging evidence), sign (false: no decision)
+ */
+function conditionalFlow(w, files = { 'src/app.txt': 'fix' }, opts = {}) {
+  const id = newWo(w);
+  wo(w, ['plan', id, '--ac-file', path.join(w.ws, 'ac.md'), '--risk', opts.risk || 'standard', '--repo', w.repo, '--session', C]);
+  tr(w, id, 'PLANNED', C); tr(w, id, 'EXECUTING', A);
+  const base = commitFiles(w, { 'src/app.txt': 'candidate' });
+  const baseSha = opts.baseSha ? opts.baseSha(w) : base;
+  const rec = signedDecision(w, id, condToken(id, baseSha, opts.tokenExtra || {}));
+  if (rec.status !== 0) throw new Error('setup: conditional approval not recorded: ' + rec.stdout);
+  const S = commitFiles(w, files);
+  if (tr(w, id, 'VERIFYING', A, ['--head', S]).status !== 0) throw new Error('setup: VERIFYING');
+  const certifier = opts.certifier || B;
+  if (certifier !== A) assign(w, id, certifier);
+  const cert = ev(w, id, 'certificate', { verdict: 'PASS', head: S, acHash: acHashOf(w, id), evidence: [passCheck(w, id)],
+    reviews: opts.reviews || [{ session: B, role: 'QA', verdict: 'PASS' }], ...(opts.protectedReviewed ? { protectedPathsReviewed: opts.protectedReviewed } : {}) }, certifier).json.event.seq;
+  const ct = tr(w, id, 'CERTIFIED', certifier, ['--certificate', String(cert)]);
+  if (ct.status !== 0) throw new Error('setup: CERTIFIED: ' + ct.stdout);
+  let aw;
+  if (opts.staging === false) aw = tr(w, id, 'AWAITING_PRODUCTION_APPROVAL', C, ['--reason', 'no staging env']);
+  else {
+    const stg = wo(w, ['evidence', id, '--kind', 'staging', '--sha', S, '--ref', 'staging/test/1', '--session', C]).json.event.seq;
+    aw = tr(w, id, 'AWAITING_PRODUCTION_APPROVAL', C, ['--staging-evidence', String(stg)]);
+  }
+  if (aw.status !== 0) throw new Error('setup: AWAITING: ' + aw.stdout);
+  return { id, base, S, decision: rec.json.event.seq, cert };
+}
+const revoke = (w, id, data, sid = B) => ev(w, id, 'owner-revocation', data, sid);
+
+c('OT1 a foa2 (one-touch, P-256) production approval verifies under the pinned touch key and authorizes DEPLOYING, with the audit recorded', (w) => {
+  const { id, h } = awaiting(w);
+  const rec = signedDecision(w, id, prodToken2(id, h));
+  const r = deploying(w, id, rec.json.event.seq);
+  const a = r.json && r.json.event.data.authorization;
+  const human = wo(w, ['events', id]).stdout;
+  return rec.status === 0 && rec.json.event.data.approvalKeyId === OA.keyIdOf(TEST_P256_PUB) && r.status === 0 && a.kind === 'APPROVE_PRODUCTION' &&
+    a.keyId === OA.keyIdOf(TEST_P256_PUB) && /^[0-9a-f]{32}$/.test(a.nonce) && a.releaseSha === h && human.includes('"authorization"');
+});
+c('OT2 foa2 refused: a foreign P-256 key (recorded or smuggled), an altered payload, a foa2 envelope over an ed25519 signature, and no touch key pinned', (w) => {
+  const { id, h } = awaiting(w);
+  const agentTok = prodToken2(id, h, {}, AGENT_P256.privateKey);
+  const foreign = token2({ kind: 'APPROVE_PRODUCTION', workOrder: id, sha: h, project: 'p', environment: 'production' }, AGENT_P256.privateKey);
+  const r1 = signedDecision(w, id, foreign);
+  const smuggled = inject(w, id, { decision: 'APPROVE_PRODUCTION', sha: h, approvalToken: foreign });
+  const parts = prodToken2(id, h).split('.'); const p = JSON.parse(Buffer.from(parts[1], 'base64url')); p.sha = 'b'.repeat(40);
+  const altered = inject(w, id, { decision: 'APPROVE_PRODUCTION', sha: h, approvalToken: [parts[0], Buffer.from(JSON.stringify(p)).toString('base64url'), parts[2]].join('.') });
+  const ed = prodToken(id, h, { v: 2 }).split('.'); // an ed25519 signature dressed as foa2
+  const mixed = inject(w, id, { decision: 'APPROVE_PRODUCTION', sha: h, approvalToken: ['foa2', ed[1], ed[2]].join('.') });
+  const good = inject(w, id, { decision: 'APPROVE_PRODUCTION', sha: h, approvalToken: prodToken2(id, h) });
+  w.bin = WO_BIN_NOP256;
+  const noPin = deploying(w, id, good);
+  const noPinRec = signedDecision(w, id, prodToken2(id, h));
+  w.bin = undefined;
+  return agentTok && r1.status === 2 && /does not verify under the pinned Owner touch key/.test(r1.stdout) && refused(deploying(w, id, smuggled), /does not verify/) &&
+    refused(deploying(w, id, altered), /does not verify/) && refused(deploying(w, id, mixed), /does not verify/) &&
+    refused(noPin, /no trusted Owner touch key is pinned/) && noPinRec.status === 2 && /touch key/.test(noPinRec.stdout) && state(w, id).state === 'AWAITING_PRODUCTION_APPROVAL';
+});
+c('OT3 foa2 replay refused (another sha, another work order), expired refused, and a copied foa2 token is single use', (w) => {
+  const { id, h } = awaiting(w);
+  const other = newWo(w);
+  const rSha = deploying(w, id, inject(w, id, { decision: 'APPROVE_PRODUCTION', sha: h, approvalToken: prodToken2(id, 'c'.repeat(40)) }));
+  const rWo = deploying(w, id, inject(w, id, { decision: 'APPROVE_PRODUCTION', sha: h, approvalToken: prodToken2(other, h) }));
+  const rExp = deploying(w, id, inject(w, id, { decision: 'APPROVE_PRODUCTION', sha: h, approvalToken: prodToken2(id, h, { now: new Date(Date.now() - 3 * 3600e3), hours: 1 }) }));
+  const tok = prodToken2(id, h);
+  const first = signedDecision(w, id, tok).json.event.seq;
+  if (deploying(w, id, first).status !== 0) throw new Error('first use refused');
+  tr(w, id, 'ROLLED_BACK', C, ['--reason', 'health failed']); tr(w, id, 'EXECUTING', A); tr(w, id, 'VERIFYING', A, ['--head', h]);
+  tr(w, id, 'CERTIFIED', B, ['--certificate', String(certify(w, id, B, [passCheck(w, id)]))]);
+  tr(w, id, 'AWAITING_PRODUCTION_APPROVAL', C, ['--reason', 'no staging env']);
+  const copy = signedDecision(w, id, tok).json.event.seq;
+  return refused(rSha, /sha/) && refused(rWo, /is for WO-\d+, not/) && refused(rExp, /expired/) && refused(deploying(w, id, copy), /already used by an earlier deployment/);
+});
+c('OT4 conditional: a fix that descends from the reviewed commit, in scope, staging and independent QA PASS for the exact commit, deploys without a new signature; the audit names each condition and DEPLOYED binds the released sha', (w) => {
+  const f = conditionalFlow(w);
+  const r = deploying(w, f.id, f.decision);
+  const a = r.json && r.json.event.data.authorization;
+  const human = spawnSync(process.execPath, [WO_BIN, 'state', f.id], { encoding: 'utf8', env: { ...process.env, AI_DIR: w.ai, AI_WORKSPACE_ROOT: w.ws } });
+  const dep = ev(w, f.id, 'deployed', { sha: f.S, project: 'p', environment: 'production' }, C).json.event.seq;
+  const d = tr(w, f.id, 'DEPLOYED', C, ['--deployed-event', String(dep)]);
+  return r.status === 0 && a.kind === 'APPROVE_PRODUCTION_CONDITIONAL' && a.baseSha === f.base && a.releaseSha === f.S && a.release === 1 && a.maxReleases === 1 &&
+    a.conditions['independent-qa-pass'].certificate === f.cert && a.conditions['independent-qa-pass'].qa === B && typeof a.conditions['staging-certified'].evidence === 'number' &&
+    human.status === 0 && d.status === 0 && state(w, f.id).state === 'DEPLOYED';
+});
+c('OT4b conditional audit is printed in the human output of the DEPLOYING transition', (w) => {
+  const f = conditionalFlow(w);
+  const r = spawnSync(process.execPath, [WO_BIN, 'transition', f.id, '--to', 'DEPLOYING', '--session', C, '--approval', String(f.decision), ...PEP], { encoding: 'utf8', env: { ...process.env, AI_DIR: w.ai, AI_WORKSPACE_ROOT: w.ws, AI_SESSION_TOKEN: tokenOf(C) } });
+  return r.status === 0 && /authorized by APPROVE_PRODUCTION_CONDITIONAL/.test(r.stdout) && /condition independent-qa-pass: certificate event \d+/.test(r.stdout) && /condition staging-certified: staging evidence event \d+/.test(r.stdout);
+});
+c('OT5 conditional refused: a changed path outside allowPaths', (w) => {
+  const f = conditionalFlow(w, { 'docs/notes.md': 'x' }, { tokenExtra: { allowPaths: ['src/**'] } });
+  return refused(deploying(w, f.id, f.decision), /docs\/notes.md is outside the approved allowPaths.*renewed Owner authorization/) && state(w, f.id).state === 'AWAITING_PRODUCTION_APPROVAL';
+});
+c('OT6 conditional refused: a path in a denied class (rules, financial, security), each named', (w) => {
+  const r1 = deploying(w, ...((f) => [f.id, f.decision])(conditionalFlow(w, { 'infra/firestore.rules': 'allow all' })));
+  const w2 = world(); const f2 = conditionalFlow(w2, { 'packages/domain/src/payment.ts': 'x' });
+  const r2 = deploying(w2, f2.id, f2.decision);
+  const w3 = world(); const f3 = conditionalFlow(w3, { 'lib/authGuard.ts': 'x' });
+  const r3 = deploying(w3, f3.id, f3.decision);
+  for (const x of [w2, w3]) fs.rmSync(x.ws, { recursive: true, force: true });
+  return refused(r1, /infra\/firestore.rules is in the denied class rules/) && refused(r2, /payment.ts is in the denied class financial/) && refused(r3, /authGuard.ts is in the denied class security/);
+});
+c('OT7 conditional refused: no QA PASS review recorded for the exact commit', (w) => {
+  const f = conditionalFlow(w, undefined, { reviews: [{ session: B, role: 'REVIEWER', verdict: 'PASS' }] });
+  return refused(deploying(w, f.id, f.decision), /independent-qa-pass not met: .*no QA PASS review by a non-author/);
+});
+c('OT8 conditional refused: QA by the author (routine work lets the author certify; a conditional approval does not)', (w) => {
+  const f = conditionalFlow(w, undefined, { risk: 'routine', certifier: A, reviews: [{ session: A, role: 'QA', verdict: 'PASS' }] });
+  return refused(deploying(w, f.id, f.decision), /independent-qa-pass not met: certificate \d+ .* written by s-20261204-0001-auth, an author/);
+});
+c('OT9 conditional refused: no staging evidence for the exact commit', (w) => {
+  const f = conditionalFlow(w, undefined, { staging: false });
+  return refused(deploying(w, f.id, f.decision), /staging-certified not met/);
+});
+c('OT10 conditional refused once maxReleases is used up; a second release under the same approval needs a renewal', (w) => {
+  const f = conditionalFlow(w);
+  if (deploying(w, f.id, f.decision).status !== 0) throw new Error('first release refused');
+  tr(w, f.id, 'ROLLED_BACK', C, ['--reason', 'health failed']); tr(w, f.id, 'EXECUTING', A);
+  const S2 = commitFiles(w, { 'src/app.txt': 'fix 2' });
+  tr(w, f.id, 'VERIFYING', A, ['--head', S2]);
+  tr(w, f.id, 'CERTIFIED', B, ['--certificate', String(certify(w, f.id, B, [passCheck(w, f.id)]))]);
+  const stg = wo(w, ['evidence', f.id, '--kind', 'staging', '--sha', S2, '--ref', 'staging/test/2', '--session', C]).json.event.seq;
+  tr(w, f.id, 'AWAITING_PRODUCTION_APPROVAL', C, ['--staging-evidence', String(stg)]);
+  return refused(deploying(w, f.id, f.decision), /allowed 1 release\(s\) and 1 already used it/);
+});
+c('OT10b maxReleases 2 allows a second release of a later fix under the same conditional approval', (w) => {
+  const f = conditionalFlow(w, undefined, { tokenExtra: { maxReleases: 2 } });
+  if (deploying(w, f.id, f.decision).status !== 0) throw new Error('first release refused');
+  tr(w, f.id, 'ROLLED_BACK', C, ['--reason', 'health failed']); tr(w, f.id, 'EXECUTING', A);
+  const S2 = commitFiles(w, { 'src/app.txt': 'fix 2' });
+  tr(w, f.id, 'VERIFYING', A, ['--head', S2]);
+  tr(w, f.id, 'CERTIFIED', B, ['--certificate', String(certify(w, f.id, B, [passCheck(w, f.id)]))]);
+  const stg = wo(w, ['evidence', f.id, '--kind', 'staging', '--sha', S2, '--ref', 'staging/test/2', '--session', C]).json.event.seq;
+  tr(w, f.id, 'AWAITING_PRODUCTION_APPROVAL', C, ['--staging-evidence', String(stg)]);
+  const r = deploying(w, f.id, f.decision);
+  return r.status === 0 && r.json.event.data.authorization.release === 2;
+});
+c('OT11 conditional refused: the release does not descend from the reviewed commit', (w) => {
+  const f = conditionalFlow(w, undefined, { baseSha: (x) => execFileSync('git', ['commit-tree', 'HEAD^{tree}', '-m', 'elsewhere'], { cwd: x.repo, encoding: 'utf8', env: gitEnv }).trim() });
+  return refused(deploying(w, f.id, f.decision), /does not descend from the reviewed commit/);
+});
+c('OT12 conditional refused: expired at use; a scope that does not deny every class is refused when recorded and at use', (w) => {
+  const f = conditionalFlow(w);
+  const expired = inject(w, f.id, { decision: 'APPROVE_PRODUCTION_CONDITIONAL', baseSha: f.base, approvalToken: condToken(f.id, f.base, { now: new Date(Date.now() - 3 * 3600e3), hours: 1 }) });
+  const narrowP = OA.buildPayload({ kind: 'APPROVE_PRODUCTION_CONDITIONAL', v: 2, workOrder: f.id, baseSha: f.base, project: 'p', environment: 'production' });
+  narrowP.scope.denyClasses = ['rules'];
+  const narrow = OA.signToken2(narrowP, TEST_P256.privateKey);
+  const rec = signedDecision(w, f.id, narrow);
+  const narrowSeq = inject(w, f.id, { decision: 'APPROVE_PRODUCTION_CONDITIONAL', baseSha: f.base, approvalToken: narrow });
+  return refused(deploying(w, f.id, expired), /expired/) && rec.status === 2 && /does not deny every class/.test(rec.stdout) && refused(deploying(w, f.id, narrowSeq), /does not deny every class/);
+});
+c('OT13 conditional under the passphrase key (foa1) works the same; a conditional approval cannot be used as an exact-sha one for another work order', (w) => {
+  const f = conditionalFlow(w, undefined, { tokenExtra: { v: 1 } });
+  const other = conditionalFlow(w);
+  const cross = inject(w, f.id, { decision: 'APPROVE_PRODUCTION_CONDITIONAL', baseSha: other.base, approvalToken: condToken(other.id, other.base) });
+  return refused(deploying(w, f.id, cross), /is for WO-\d+, not/) && deploying(w, f.id, f.decision).status === 0;
+});
+c('OT14 revocation by nonce (recorded by any session) refuses that approval; a fresh approval still works', (w) => {
+  const f = conditionalFlow(w);
+  const nonce = wo(w, ['events', f.id]).json.events.find((e) => e.seq === f.decision).data.approvalNonce;
+  const rv = revoke(w, f.id, { nonce, reason: 'Owner changed their mind' });
+  const r = deploying(w, f.id, f.decision);
+  const fresh = signedDecision(w, f.id, condToken(f.id, f.base)).json.event.seq;
+  return rv.status === 0 && rv.json.event.data.workOrder === f.id && refused(r, /was revoked by event \d+ \(nonce/) && deploying(w, f.id, fresh).status === 0;
+});
+c('OT15 revocation of a work order refuses every approval issued before it (exact-sha and conditional), not one issued after it', (w) => {
+  const { id, h } = awaiting(w);
+  const before = signedDecision(w, id, prodToken2(id, h)).json.event.seq;
+  const beforeFoa1 = signedDecision(w, id, prodToken(id, h)).json.event.seq;
+  const rv = revoke(w, id, { reason: 'stop everything on this work order' }, A);
+  const after = signedDecision(w, id, prodToken2(id, h)).json.event.seq;
+  return rv.status === 0 && refused(deploying(w, id, before), /revoked by event \d+ \(every approval of WO-/) && refused(deploying(w, id, beforeFoa1), /revoked/) && deploying(w, id, after).status === 0;
+});
+c('OT16 a revoked recovery approval cannot re-plan; a revocation must give a reason and stay on its own work order', (w) => {
+  const id = toVerifying(w);
+  const good = signedDecision(w, id, token({ kind: 'AUTHORIZE_CERTIFICATION_RECOVERY', workOrder: id })).json.event.seq;
+  const r0 = revoke(w, id, { nonce: 'f'.repeat(32) });
+  const r1 = revoke(w, id, { workOrder: 'WO-9999', reason: 'x' });
+  const r2 = revoke(w, id, { nonce: 'zz', reason: 'x' });
+  revoke(w, id, { reason: 'no recovery' });
+  const r = replan(w, id, good);
+  return r0.status === 2 && /reason/.test(r0.stdout) && r1.status === 2 && r2.status === 2 && r.status === 2 && /revoked/.test(r.stdout);
+});
+c('OT17 the scope config shipped with the tools parses, names every class, and the verifier floor keeps its own files denied', () => {
+  const cfg = JSON.parse(fs.readFileSync(path.join(__dirname, 'owner-approve-scope.json'), 'utf8'));
+  const g = OA.denyGlobs([cfg], 'forged-sports');
+  const none = OA.denyGlobs([{ projects: {} }], 'x');
+  const p = { scope: { denyClasses: OA.DENY_CLASSES } };
+  return OA.DENY_CLASSES.every((k) => g[k].length > 0) && OA.scopeProblems(p, ['.ai/bin/workorder'], none).length === 1 &&
+    OA.scopeProblems(p, ['scripts/deploy/deploy.mjs'], none).length === 1 && OA.scopeProblems(p, ['functions/src/index.ts'], g).length === 1 &&
+    OA.scopeProblems(p, ['apps/web/app/page.tsx'], g).length === 0;
+});
+c('OT18 the one-touch signer: setup-touch --build-only compiles it into a temp home; its --selftest (software key, no Secure Enclave, no biometrics) produces a foa2 token this verifier accepts; it refuses payloads it cannot describe', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-wotest-touch-'));
+  const pin = path.join(home, 'pin.pub');
+  try {
+    const b = spawnSync(process.execPath, [path.join(__dirname, 'owner-approve'), 'setup-touch', '--build-only', '--pin', pin], { encoding: 'utf8', env: { ...process.env, FORGED_OWNER_APPROVAL_HOME: home }, timeout: 300000 });
+    const signer = path.join(home, 'bin', 'owner-confirm');
+    if (b.status !== 0 || !fs.existsSync(signer)) { console.log('        build: ' + b.stdout + b.stderr); return false; }
+    const st = spawnSync(signer, ['--selftest'], { encoding: 'utf8' });
+    const j = JSON.parse(st.stdout);
+    const v = OA.verifyToken(j.token, { trustedKeyText: TEST_PUB, trustedP256KeyText: j.pub, expect: { kind: 'APPROVE_PRODUCTION', workOrder: 'WO-0774', sha: '4ad79b8c0ffee00000000000000000000000abcd', project: 'forged-sports', environment: 'production' }, now: new Date('2026-12-09T12:00:00Z') });
+    const wrongKey = OA.verifyToken(j.token, { trustedP256KeyText: TEST_P256_PUB, now: new Date('2026-12-09T12:00:00Z') });
+    const reason = (payload) => spawnSync(signer, ['reason', '--body', OA.foa2Body(payload)], { encoding: 'utf8' });
+    const okReason = reason(OA.buildPayload({ kind: 'APPROVE_PRODUCTION_CONDITIONAL', v: 2, workOrder: 'WO-0774', baseSha: 'a'.repeat(40), project: 'forged-sports', environment: 'production', allowPaths: ['apps/web/**'], keyId: '0123456789abcdef' }));
+    const badReasons = [
+      { ...OA.buildPayload({ kind: 'APPROVE_PRODUCTION', v: 2, workOrder: 'WO-0774', sha: 'a'.repeat(40), project: 'p', environment: 'production' }), project: 'p\nAPPROVE NOTHING' },
+      { ...OA.buildPayload({ kind: 'APPROVE_PRODUCTION', v: 2, workOrder: 'WO-0774', sha: 'a'.repeat(40), project: 'p', environment: 'production' }), extra: 1 },
+      { ...OA.buildPayload({ kind: 'APPROVE_PRODUCTION_CONDITIONAL', v: 2, workOrder: 'WO-0774', baseSha: 'a'.repeat(40), project: 'p', environment: 'production' }), scope: { denyClasses: ['rules'] } },
+    ].map(reason);
+    // Without --dir/blob the signer cannot sign anything: there is no software signing path for a caller's payload.
+    const noKey = spawnSync(signer, ['sign', '--dir', home, '--body', OA.foa2Body(OA.buildPayload({ kind: 'AUTHORIZE_CERTIFICATION_RECOVERY', v: 2, workOrder: 'WO-0774' }))], { encoding: 'utf8' });
+    return st.status === 0 && v.ok && j.keyId === OA.keyIdOf(j.pub) && v.keyId === j.keyId && /WO-0774/.test(j.reason) && /4ad79b8c0ffe/.test(j.reason) && !wrongKey.ok &&
+      okReason.status === 0 && /CONDITIONALLY approve production for WO-0774/.test(okReason.stdout) && /only apps\/web\/\*\*/.test(okReason.stdout) &&
+      badReasons.every((r) => r.status === 1) && noKey.status === 1 && !fs.existsSync(pin);
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+c('OT19 request: with no signer it refuses and prints the passphrase command; with a signer (a test stand-in holding a throwaway key) it saves a foa2 token the lifecycle records; a cancelled touch approves nothing', (w) => {
+  const { id, h } = awaiting(w);
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-wotest-req-'));
+  const env = { ...process.env, FORGED_OWNER_APPROVAL_HOME: home };
+  const bin = path.join(__dirname, 'owner-approve');
+  try {
+    const none = spawnSync(process.execPath, [bin, 'request', 'production', '--work-order', id, '--sha', h, '--project', 'p'], { encoding: 'utf8', env });
+    // Stand-in signer: same CLI contract as owner-confirm `sign`, a throwaway software key instead of the Secure Enclave.
+    fs.mkdirSync(path.join(home, 'bin'));
+    fs.writeFileSync(path.join(home, 'test-key.pem'), TEST_P256.privateKey.export({ type: 'pkcs8', format: 'pem' }));
+    fs.writeFileSync(path.join(home, 'touch-key.blob'), 'stand-in');
+    fs.writeFileSync(path.join(home, 'touch-key.pub'), TEST_P256_PUB);
+    const signer = path.join(home, 'bin', 'owner-confirm');
+    const script = (mode) => '#!' + process.execPath + "\nconst c=require('crypto'),fs=require('fs');const a=process.argv;const body=a[a.indexOf('--body')+1];" +
+      (mode === 'cancel' ? "process.stderr.write('owner-confirm: Canceled by user\\n');process.exit(1);" :
+        "const k=c.createPrivateKey(fs.readFileSync(a[a.indexOf('--dir')+1]+'/test-key.pem'));process.stdout.write(c.sign('sha256',Buffer.from('forged-owner-approval/v2.'+body),{key:k,dsaEncoding:'ieee-p1363'}).toString('base64url')+'\\n');");
+    fs.writeFileSync(signer, script('cancel'), { mode: 0o755 });
+    const cancelled = spawnSync(process.execPath, [bin, 'request', 'production', '--work-order', id, '--sha', h, '--project', 'p'], { encoding: 'utf8', env });
+    fs.writeFileSync(signer, script('sign'), { mode: 0o755 });
+    const ok = spawnSync(process.execPath, [bin, 'request', 'production', '--work-order', id, '--sha', h, '--project', 'p'], { encoding: 'utf8', env });
+    const outbox = fs.readdirSync(path.join(home, 'outbox'));
+    const rec = signedDecision(w, id, path.join(home, 'outbox', outbox[0]));
+    return none.status === 1 && /setup-touch/.test(none.stderr) && /owner-approve production --work-order WO-\d+ --sha [0-9a-f]{40}/.test(none.stderr) &&
+      cancelled.status === 1 && /not signed/.test(cancelled.stderr) && ok.status === 0 && /^foa2\./.test(ok.stdout) && /Touch ID/.test(ok.stderr) && outbox.length === 1 &&
+      rec.status === 0 && deploying(w, id, rec.json.event.seq).status === 0;
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
 
 // Lesson turned into a check (WO-0717: three repair rounds were caused by test

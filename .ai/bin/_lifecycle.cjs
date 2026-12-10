@@ -38,7 +38,7 @@ const OWNER_AUTH_EPOCH = Date.parse('2026-12-04T19:30:00Z');
 const OA = require('./owner-approve-lib.cjs');
 const ASSIGN_ROLES = ['QA', 'REVIEWER', 'ENGINEER'];
 const EVENT_TYPES = ['imported', 'created', 'planned', 'assigned', 'transition', 'evidence', 'certificate', 'finding',
-  'disposition', 'checkpoint', 'usage', 'owner-decision', 'deployed', 'verified', 'note'];
+  'disposition', 'checkpoint', 'usage', 'owner-decision', 'deployed', 'verified', 'note', 'owner-revocation'];
 
 // Forward edges. BLOCKED/PAUSED (from any non-terminal state, back to the state
 // held before), FAILED and CANCELLED (from any non-terminal state) are handled
@@ -283,8 +283,10 @@ function checkTransition(st, events, to, req) {
     err = checkApproval(st, events, bySeq, req, data);
   } else if (to === 'DEPLOYED') {
     const ev = bySeq.get(Number(req.deployedEvent));
-    const appr = bySeq.get(st.approval);
     const since = lastSeq(bySeq, (e) => e.type === 'transition' && e.data.to === 'DEPLOYING');
+    // WO-0774: a conditional approval names no sha; the DEPLOYING transition recorded the exact release it allowed.
+    const auth = since && bySeq.get(since).data.authorization;
+    const appr = auth && auth.releaseSha ? { data: { sha: auth.releaseSha, project: auth.project, environment: auth.environment } } : bySeq.get(st.approval);
     if (!ev || ev.type !== 'deployed') err = '--deployed-event must name a deployed event';
     else if (ev.data.partial) err = 'deployed event ' + ev.seq + ' records a partial release (stage ' + ev.data.stage + '); re-run the release or record FAILED/ROLLED_BACK';
     else if (ev.seq < since) err = 'the deployed event predates this deployment';
@@ -387,6 +389,7 @@ function checkApproval(st, events, bySeq, req, data) {
   const cert = bySeq.get(st.certificate);
   if (!appr || appr.type !== 'owner-decision') return '--approval must name an owner-decision event';
   const a = appr.data;
+  if (a.decision === 'APPROVE_PRODUCTION_CONDITIONAL') return checkConditional(st, events, bySeq, req, data, appr, cert);
   if (a.decision !== 'APPROVE_PRODUCTION') return 'owner decision is ' + a.decision;
   if (!cert || a.sha !== cert.data.head) return 'approval is for ' + a.sha + ', certified head is ' + (cert && cert.data.head);
   if (!a.project || !a.environment) return 'approval must name its project and environment';
@@ -402,7 +405,75 @@ function checkApproval(st, events, bySeq, req, data) {
   if (auth.warning) data.warning = auth.warning;
   const nonce = OA.nonceOf(appr);
   if (nonce && events.some((e) => e.type === 'transition' && e.data.approvalSeq && OA.nonceOf(bySeq.get(e.data.approvalSeq)) === nonce)) return 'the signed approval in event ' + appr.seq + ' (nonce ' + nonce.slice(0, 8) + ') was already used by an earlier deployment';
+  const revoked = OA.revocationOf(events, auth.payload);
+  if (revoked) return revokedMessage(appr, revoked);
   data.approvalSeq = appr.seq;
+  if (auth.payload) data.authorization = { kind: auth.payload.kind, keyId: auth.keyId, nonce: auth.payload.nonce, releaseSha: cert.data.head, project: req.project, environment: req.environment };
+  return null;
+}
+
+const revokedMessage = (appr, rev) => 'the Owner approval in event ' + appr.seq + ' was revoked by event ' + rev.seq + (rev.data.nonce ? ' (nonce ' + rev.data.nonce.slice(0, 8) + ')' : ' (every approval of ' + rev.data.workOrder + ' issued before ' + rev.at + ')') +
+  '; a new Owner approval is needed';
+
+function gitOk(repo, args) {
+  const r = spawnSync('git', args, { cwd: repo, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  return r.error ? { status: null, stdout: '' } : { status: r.status, stdout: r.stdout || '' };
+}
+
+/**
+ * WO-0774: APPROVE_PRODUCTION_CONDITIONAL. The Owner approved, ahead of time, releases of commits that descend from
+ * the reviewed candidate baseSha, within a scope, each only once staging and an independent QA PASS are recorded for
+ * that exact commit. Every condition is checked here, against this work order's own events; anything outside the
+ * scope needs a renewed (exact-sha) Owner approval. req.conditionalGit / req.scopeConfigs: injected by tests only.
+ */
+function checkConditional(st, events, bySeq, req, data, appr, cert) {
+  const a = appr.data;
+  const renew = (why) => why + ' — renewed Owner authorization needed: an exact-sha approval of ' + (cert ? cert.data.head : '<sha>') +
+    ' (`.ai/bin/owner-approve request production --work-order ' + appr.wo + ' --sha ' + (cert ? cert.data.head : '<sha>') + '`) or a new conditional approval';
+  if (!cert) return 'no certificate is current';
+  const S = cert.data.head;
+  if (!req.project || !req.environment) return 'DEPLOYING names --project and --environment, and they must match the approval';
+  if (req.project !== a.project) return 'approval is for project ' + a.project;
+  if (req.environment !== a.environment) return 'approval is for environment ' + a.environment;
+  const auth = ownerAuthCheck(appr, { kind: 'APPROVE_PRODUCTION_CONDITIONAL', workOrder: appr.wo, project: req.project, environment: req.environment }, req);
+  if (auth.error) return auth.error;
+  const p = auth.payload;
+  if (!p) return 'owner-decision ' + appr.seq + ' has no verifiable conditional approval';
+  const revoked = OA.revocationOf(events, p);
+  if (revoked) return revokedMessage(appr, revoked);
+  // Release count: every DEPLOYING that used an approval carrying this nonce.
+  const used = events.filter((e) => e.type === 'transition' && e.data.to === 'DEPLOYING' && e.data.approvalSeq && OA.nonceOf(bySeq.get(e.data.approvalSeq)) === p.nonce).length;
+  if (used >= p.maxReleases) return renew('the conditional approval in event ' + appr.seq + ' allowed ' + p.maxReleases + ' release(s) and ' + used + ' already used it');
+  // independent-qa-pass: the current certificate is for exactly S, by a non-author, with a non-author QA PASS review.
+  const reviews = cert.data.reviews || [];
+  const qa = reviews.find((r) => r.role === 'QA' && r.verdict === 'PASS' && !st.authors.has(r.session));
+  if (st.authors.has(cert.session)) return renew('independent-qa-pass not met: certificate ' + cert.seq + ' for ' + S.slice(0, 7) + ' was written by ' + cert.session + ', an author of this work');
+  if (!qa) return renew('independent-qa-pass not met: certificate ' + cert.seq + ' for ' + S.slice(0, 7) + ' records no QA PASS review by a non-author');
+  // staging-certified: the move to AWAITING_PRODUCTION_APPROVAL after this certificate cites staging evidence for S.
+  const aw = [...events].reverse().find((e) => e.type === 'transition' && e.data.to === 'AWAITING_PRODUCTION_APPROVAL');
+  const stg = aw && aw.seq > cert.seq && aw.data.stagingEvidence ? bySeq.get(aw.data.stagingEvidence) : null;
+  if (!stg || stg.type !== 'evidence' || stg.data.kind !== 'staging' || stg.data.sha !== S) return renew('staging-certified not met: no staging evidence for exactly ' + S.slice(0, 7) + ' is cited by the move to AWAITING_PRODUCTION_APPROVAL');
+  // Descent and paths, in the work order's repository.
+  if (!st.repo) return 'a conditional approval needs a work order planned with --repo (to prove descent from the reviewed commit and list the changed paths)';
+  const g = req.conditionalGit || {
+    isAncestor: (() => { const r = gitOk(st.repo, ['merge-base', '--is-ancestor', p.baseSha, S]); return r.status === 0 ? true : r.status === 1 ? false : null; })(),
+    changed: (() => { const r = gitOk(st.repo, ['-c', 'core.quotepath=off', 'diff', '--name-only', '--no-renames', '-z', p.baseSha, S]); return r.status === 0 ? r.stdout.split('\0').filter(Boolean) : null; })(),
+  };
+  if (g.isAncestor === null) return 'cannot tell whether ' + S.slice(0, 7) + ' descends from the reviewed commit ' + p.baseSha.slice(0, 7) + ' in ' + st.repo + ' (refusing rather than guessing)';
+  if (!g.isAncestor) return renew(S.slice(0, 7) + ' does not descend from the reviewed commit ' + p.baseSha.slice(0, 7));
+  if (!Array.isArray(g.changed)) return 'cannot list the paths changed ' + p.baseSha.slice(0, 7) + '..' + S.slice(0, 7) + ' (refusing rather than guessing)';
+  let configs = req.scopeConfigs;
+  if (configs === undefined) {
+    const sc = OA.scopeConfigStatus();
+    if (sc.problem) return 'a conditional approval needs the committed scope config: ' + sc.problem;
+    configs = [sc.config];
+  }
+  const outOfScope = OA.scopeProblems(p, g.changed, OA.denyGlobs(configs, a.project));
+  if (outOfScope.length) return renew('outside the conditional scope: ' + outOfScope.join('; '));
+  data.approvalSeq = appr.seq;
+  data.authorization = { kind: p.kind, keyId: auth.keyId, nonce: p.nonce, baseSha: p.baseSha, releaseSha: S, project: a.project, environment: a.environment,
+    scope: p.scope, release: used + 1, maxReleases: p.maxReleases, changed: g.changed.length,
+    conditions: { 'independent-qa-pass': { certificate: cert.seq, certifiedBy: cert.session, qa: qa.session }, 'staging-certified': { evidence: stg.seq, ref: stg.data.ref } } };
   return null;
 }
 
@@ -418,9 +489,10 @@ function ownerAuthCheck(event, expect, req = {}) {
   }
   const opts = {};
   if (req.trustedKeyText !== undefined) opts.trustedKeyText = req.trustedKeyText;
+  if (req.trustedP256KeyText !== undefined) opts.trustedP256KeyText = req.trustedP256KeyText;
   if (req.now !== undefined) opts.now = req.now;
-  const why = OA.ownerAuthorization(event, expect, opts);
-  return why ? { error: why } : {};
+  const r = OA.ownerAuthorizationDetail(event, expect, opts);
+  return r.why ? { error: r.why } : { payload: r.payload, keyId: r.keyId };
 }
 
 const DEFAULT_PROTECTED = ['.ai-protected.json', '**/.ai-protected.json', '**/vitest.config.*', '**/vitest.workspace.*',

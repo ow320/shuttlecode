@@ -20,6 +20,10 @@
 //                           WO-0737: an Owner approval signed by `.ai/bin/owner-approve`; decision, sha, project,
 //                           environment, scope, quote and expiry are taken from the signed token. An owner-decision
 //                           without a token is still recorded, but authorizes nothing (DEPLOYING, recovery re-plan).
+//                           WO-0774: foa2 (one-touch) tokens and APPROVE_PRODUCTION_CONDITIONAL are recorded the same way.
+//   workorder event WO-0008 --type owner-revocation --data-json '{"nonce":"<32 hex>","reason":"..."}' --session s-...
+//                           WO-0774: revokes one Owner approval (by nonce) or, without a nonce, every approval of the
+//                           work order issued before now. Any session may record it: a revocation only removes authority.
 //   workorder transition WO-0008 --to <STATE> --session s-... [--head <sha>] [--certificate N] [--approval N]
 //                           [--staging-evidence N] [--deployed-event N] [--verified-event N] [--reason R] [--key K]
 //   workorder state WO-0008         replayed state, allowed next states, what each needs
@@ -219,7 +223,7 @@ function lifecycleWrite(kind) {
     }
   } else if (kind === 'event') {
     const type = opt('type');
-    const allowed = ['finding', 'disposition', 'assigned', 'checkpoint', 'usage', 'certificate', 'owner-decision', 'deployed', 'verified', 'note'];
+    const allowed = ['finding', 'disposition', 'assigned', 'checkpoint', 'usage', 'certificate', 'owner-decision', 'deployed', 'verified', 'note', 'owner-revocation'];
     if (!allowed.includes(type)) die(2, 'INVALID', '--type must be one of ' + allowed.join(', '));
     const data = opt('data-json') ? readJsonArg(opt('data-json')) : {};
     if (!data || typeof data !== 'object' || Array.isArray(data)) die(2, 'INVALID', '--data-json must be an object');
@@ -231,13 +235,21 @@ function lifecycleWrite(kind) {
       try { if (src && fs.existsSync(src)) token = fs.readFileSync(src, 'utf8').trim(); } catch { /* treat as the token itself */ }
       const pin = OA.pinStatus();
       if (pin.problem) die(2, 'INVALID', 'cannot verify the Owner approval token: ' + pin.problem);
-      const v = OA.verifyToken(token, { trustedKeyText: pin.text, expect: { workOrder: arg } });
+      // WO-0774: a foa2 (one-touch) token verifies under the separately pinned P-256 key.
+      let p256 = null;
+      if (OA.decodeToken(token).version === 2) {
+        const p2 = OA.p256PinStatus();
+        if (p2.problem) die(2, 'INVALID', 'cannot verify the Owner approval token: ' + p2.problem);
+        p256 = p2.text;
+      }
+      const v = OA.verifyToken(token, { trustedKeyText: pin.text, trustedP256KeyText: p256, expect: { workOrder: arg } });
       if (!v.ok) die(2, 'INVALID', 'the Owner approval token is not valid for ' + arg + ': ' + v.problems.join('; '));
       const p = v.payload;
       const fromToken = { decision: p.kind, ...(p.kind === 'AUTHORIZE_CERTIFICATION_RECOVERY' ? { scope: p.workOrder } : {}),
-        ...(p.sha ? { sha: p.sha } : {}), ...(p.project ? { project: p.project } : {}), ...(p.environment ? { environment: p.environment } : {}),
-        ...(p.quote ? { quote: p.quote } : {}), expiresAt: p.expiresAt, approvalToken: token, approvalKeyId: OA.keyIdOf(pin.text) };
-      for (const [k, val] of Object.entries(fromToken)) if (k !== 'approvalKeyId' && data[k] !== undefined && data[k] !== val) die(2, 'INVALID', '--data-json says ' + k + ' ' + JSON.stringify(data[k]) + ' but the signed approval says ' + JSON.stringify(val));
+        ...(p.sha ? { sha: p.sha } : {}), ...(p.baseSha ? { baseSha: p.baseSha } : {}), ...(p.project ? { project: p.project } : {}), ...(p.environment ? { environment: p.environment } : {}),
+        ...(p.kind === 'APPROVE_PRODUCTION_CONDITIONAL' ? { conditionalScope: p.scope, conditions: p.conditions, maxReleases: p.maxReleases } : {}),
+        ...(p.quote ? { quote: p.quote } : {}), expiresAt: p.expiresAt, approvalToken: token, approvalKeyId: v.keyId, approvalNonce: p.nonce };
+      for (const [k, val] of Object.entries(fromToken)) if (k !== 'approvalKeyId' && data[k] !== undefined && JSON.stringify(data[k]) !== JSON.stringify(val)) die(2, 'INVALID', '--data-json says ' + k + ' ' + JSON.stringify(data[k]) + ' but the signed approval says ' + JSON.stringify(val));
       Object.assign(data, fromToken);
       if (!data.quote) data.quote = p.quote || '(signed Owner approval ' + p.nonce.slice(0, 8) + ')';
     }
@@ -252,7 +264,16 @@ function lifecycleWrite(kind) {
       data.policyVersion = data.policyVersion || LC.POLICY_VERSION;
     }
     if (type === 'assigned' && !(['QA', 'REVIEWER', 'ENGINEER'].includes(data.role) && /^s-\d{8}-\d{4}-[A-Za-z0-9-]+$/.test(data.session || ''))) die(2, 'INVALID', 'an assigned event names a role (QA/REVIEWER/ENGINEER) and a session id');
-    if (['deployed', 'verified', 'owner-decision'].includes(type) && data.decision !== 'REJECT' && !(data.approvalToken && data.decision === 'AUTHORIZE_CERTIFICATION_RECOVERY') && !(data.sha && data.project && data.environment)) die(2, 'INVALID', 'a ' + type + ' event names the sha, project and environment');
+    if (type === 'owner-revocation') {
+      // WO-0774: revoking only removes authority, so any session may record it; it names what it revokes and why.
+      if (data.workOrder !== undefined && data.workOrder !== arg) die(2, 'INVALID', 'an owner-revocation is recorded on the work order it revokes (' + data.workOrder + ' is not ' + arg + ')');
+      if (data.nonce !== undefined && !/^[0-9a-f]{32}$/.test(data.nonce)) die(2, 'INVALID', 'an owner-revocation nonce is the 32-hex nonce of the approval');
+      if (typeof data.reason !== 'string' || !data.reason.trim()) die(2, 'INVALID', 'an owner-revocation records a reason');
+      for (const k of Object.keys(data)) if (!['workOrder', 'nonce', 'reason'].includes(k)) die(2, 'INVALID', 'an owner-revocation records only workOrder, nonce and reason (not ' + k + ')');
+      data.workOrder = arg;
+    }
+    const conditionalOk = data.approvalToken && data.decision === 'APPROVE_PRODUCTION_CONDITIONAL' && data.baseSha && data.project && data.environment;
+    if (['deployed', 'verified', 'owner-decision'].includes(type) && data.decision !== 'REJECT' && !(data.approvalToken && data.decision === 'AUTHORIZE_CERTIFICATION_RECOVERY') && !conditionalOk && !(data.sha && data.project && data.environment)) die(2, 'INVALID', 'a ' + type + ' event names the sha, project and environment');
     pre = { type, data };
   } else if (kind === 'evidence') {
     const evKind = opt('kind', 'check');
@@ -338,6 +359,8 @@ function lifecycleCriticalInner(kind, session, pre, ran, ctx) {
       // WO-0737: only a signed Owner approval authorizes the recovery; a session-written decision is a record.
       const auth = LC.ownerAuthCheck(a, { kind: 'AUTHORIZE_CERTIFICATION_RECOVERY', workOrder: arg });
       if (auth.error) return bad(auth.error);
+      const revoked = OA.revocationOf(events, auth.payload);
+      if (revoked) return bad('the Owner approval in event ' + a.seq + ' was revoked by event ' + revoked.seq);
       const nonce = OA.nonceOf(a);
       if (nonce && events.some((x) => x.type === 'planned' && x.data.approval && OA.nonceOf(events.find((y) => y.seq === x.data.approval)) === nonce)) return bad('the signed approval in event ' + a.seq + ' was already used by an earlier plan');
     } else if (!['REQUESTED', 'PLANNED', 'FAILED'].includes(st.state)) return { ok: false, code: 2, result: 'INVALID', message: 'acceptance criteria can only be (re)planned in REQUESTED, PLANNED or FAILED, not ' + st.state + ' (after start only with --recovery-approval <owner-decision AUTHORIZE_CERTIFICATION_RECOVERY event>)' };
@@ -384,7 +407,21 @@ function lifecycleCriticalInner(kind, session, pre, ran, ctx) {
   st = persistCache(record, events);
   const e = res.event;
   return { ok: true, payload: { result: res.existing ? 'EXISTING' : 'APPENDED', workOrder: arg, event: e, state: st.state },
-    human: (res.existing ? 'EXISTING  ' : 'OK  ') + arg + '  event ' + e.seq + ' ' + e.type + (e.data && e.data.warning && !res.existing ? ' WARNING: ' + e.data.warning : '') + (e.type === 'evidence' && e.data.outcome ? ' ' + e.data.outcome + ' (exit ' + e.data.exit + ', skipped ' + e.data.skipped + ')' : '') + '  -> state ' + st.state };
+    human: (res.existing ? 'EXISTING  ' : 'OK  ') + arg + '  event ' + e.seq + ' ' + e.type + (e.data && e.data.warning && !res.existing ? ' WARNING: ' + e.data.warning : '') + (e.type === 'evidence' && e.data.outcome ? ' ' + e.data.outcome + ' (exit ' + e.data.exit + ', skipped ' + e.data.skipped + ')' : '') + '  -> state ' + st.state +
+      (e.data && e.data.authorization ? '\n' + authorizationAudit(e.data.authorization) : '') };
+}
+
+/** WO-0774: what authorized a deployment, printed with every DEPLOYING transition. */
+function authorizationAudit(a) {
+  const lines = ['  authorized by ' + a.kind + ' · Owner key ' + a.keyId + ' · nonce ' + a.nonce + ' · release ' + (a.releaseSha || '').slice(0, 12) + ' to ' + a.project + '/' + a.environment];
+  if (a.baseSha) {
+    lines.push('  conditional scope: descends from ' + a.baseSha.slice(0, 12) + ' · ' + a.changed + ' path(s) changed · allowPaths ' + (a.scope && a.scope.allowPaths ? a.scope.allowPaths.join(', ') : '(any)') +
+      ' · denied classes ' + ((a.scope && a.scope.denyClasses) || []).join(', ') + ' · release ' + a.release + ' of ' + a.maxReleases);
+    const c = a.conditions || {};
+    if (c['independent-qa-pass']) lines.push('  condition independent-qa-pass: certificate event ' + c['independent-qa-pass'].certificate + ' by ' + c['independent-qa-pass'].certifiedBy + ', QA PASS by ' + c['independent-qa-pass'].qa);
+    if (c['staging-certified']) lines.push('  condition staging-certified: staging evidence event ' + c['staging-certified'].evidence + ' (' + c['staging-certified'].ref + ')');
+  }
+  return lines.join('\n');
 }
 
 switch (cmd) {

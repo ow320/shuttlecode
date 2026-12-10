@@ -729,6 +729,23 @@ refused as authorization, and the refusal message names the Owner's commands.
 The forged deploy gate verifies the same token against `forged/scripts/deploy/owner-approval.pub`. Design and limits:
 `forged/docs/engineering-engine/owner-approval-authenticity.md`.
 
+**One-touch and conditional approvals (WO-0774).** Additions; the passphrase path above is unchanged and stays in force
+until the Owner switches.
+
+- A `foa2` token is signed by the Owner's Secure Enclave key (Touch ID per signature, no password fallback) and verifies
+  under `.ai/bin/owner-approve-p256.pub`, committed at HEAD like the other pin. A session asks for one with
+  `.ai/bin/owner-approve request production|conditional|recovery …`; the Owner touches the sensor. One-time:
+  `.ai/bin/owner-approve setup-touch` (the Owner).
+- `APPROVE_PRODUCTION_CONDITIONAL` (either envelope) authorizes DEPLOYING of a certified head S, with no new signature, only
+  if S descends from the signed `baseSha`, every path changed `baseSha..S` is inside `allowPaths` (if given) and outside
+  every deny class of `.ai/bin/owner-approve-scope.json` (committed), the current certificate for S is by a non-author with
+  a non-author QA PASS review, the move to AWAITING_PRODUCTION_APPROVAL cites staging evidence for S, the approval is
+  unexpired and unrevoked, and fewer than `maxReleases` DEPLOYING transitions used its nonce. The work order must be
+  planned with `--repo`. The DEPLOYING transition records `authorization` (kind, key, nonce, scope, the evidence of each
+  condition) and DEPLOYED is checked against its `releaseSha`.
+- `owner-revocation` events (`workorder event WO --type owner-revocation`, or `owner-approve revoke`) may be written by any
+  session: with a `nonce` they revoke that approval, without one every approval of the work order issued before the event.
+
 **Protected paths (WO-0721).** The gate is opt-in per work order: without `--repo` on the plan, it does not apply. Plan with `--repo <path>` and the lifecycle records
 the repository HEAD as `base` when work first moves to EXECUTING. At CERTIFIED it
 lists the files changed in `base..head` (renames list both paths; globs match case-insensitively). If the base cannot be read, EXECUTING is refused. Moving to EXECUTING before the first commit of the work is what makes the base true. If any of them is protected, the
