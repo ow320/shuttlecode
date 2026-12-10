@@ -866,7 +866,11 @@ mechanically.
     reviewer were assigned QA/REVIEWER by a planner who is not an author, **or** the certificate was written with the QA
     session's **own owner token** (`proof: token`; anchor, pid and ancestry are shared by every agent of one Claude
     Code process and never count) by a session that is neither an author nor the planner and wrote nothing on the work
-    order with anchor proof, the QA reviewer being that session or one that wrote here with token proof;
+    order with anchor proof, the QA reviewer being that session or one that wrote here with token proof. **Both are
+    procedural, not cryptographic** (WO-0777 QA F5): any process can mint a token session with `claim`, so one agent
+    can satisfy either rule by itself. The token rule is a hygiene barrier, not proof that another agent did the QA;
+  - (WO-0777 QA F2) that certificate also attests **`securityImpact: "none"`** (authorization, identity, PII exposure,
+    rules, secrets), enforced exactly like `financialImpact`;
   - (WO-0777) that certificate attests **`financialImpact: "none"`** (`present` or no attestation is not routine; a
     later certificate for S that does not say `none` overturns it). Money code also lives in shared files such as
     ICON's `functions/src/index.ts`, which a path list cannot see;
@@ -902,14 +906,16 @@ mechanically.
   `forged/docs/engineering-engine/owner-approval-authenticity.md` §9.
 
 **The routine release, step by step (WO-0777).** No Terminal, no Touch ID, no separate approver: the Owner types
-"Approved"; the CTO's Claude Code session (anchor proof, no token) does the rest; an independent QA agent with its
-own registered session and token certifies.
+"Approved"; the CTO's Claude Code session (anchor proof, no token) does the rest; a QA agent, briefed and launched as
+QA, with its own registered session and token, certifies. That separation is procedural: the tooling cannot prove
+that the QA session is a different agent (below).
 
 1. CTO (anchor): `workorder plan WO-N --ac-file … --risk routine --repo <checkout> --session <cto>`, then `PLANNED`,
    `EXECUTING`, the work, `VERIFYING --head S`.
 2. QA (its own session, `AI_SESSION_TOKEN`): check evidence, then
    `workorder event WO-N --type certificate --data-json '{"verdict":"PASS","head":"S","acHash":"…","evidence":[…],
-   "reviews":[{"session":"<qa>","role":"QA","verdict":"PASS"}],"financialImpact":"none"}'`, then `CERTIFIED`.
+   "reviews":[{"session":"<qa>","role":"QA","verdict":"PASS"}],"financialImpact":"none","securityImpact":"none"}'`,
+   then `CERTIFIED`.
 3. CTO (anchor): staging deploy + `workorder evidence WO-N --kind staging --sha S --ref <tag>`,
    `AWAITING_PRODUCTION_APPROVAL --staging-evidence <seq>`, record the delegation
    (`--type owner-decision --approval-token .ai/owner-delegation/delegations/<nonce>.token`), record the Owner's
@@ -917,15 +923,23 @@ own registered session and token certifies.
 4. CTO: the project's release tool (forged `npm run deploy:production`, ICON `npm run ship`) re-verifies everything and
    deploys; then `deployed`, `DEPLOYED`, `verified`, `PRODUCTION_VERIFIED`.
 
-**Why this does not let an agent widen authority.** Authority comes only from (1) the Owner's signature — a
-per-release token or the 90-day delegation, which also signs the scope config's sha256 — plus (2) an independent QA
-certificate for the exact sha written with the QA session's own owner token and attesting `financialImpact: none`,
-plus (3) staging evidence for the exact sha with its tag on origin, plus (4) the deny check against the newest
-release on the canonical origin. What anchor proof gained are records that judge nothing (the author's own steps, the
-chat words) or that carry the Owner's verified signature. An anchor-proved process can never write the certificate
-(certificates need a token) and can never pass a certificate off as independent (the delegation requires token proof
-or an independent planner's assignment). The release tools re-check (1)–(4) themselves. The chat word stays
-unverified: that is the residual risk the Owner accepted on 2026-12-10, bounded as below.
+**What the tooling proves, and what it does not (WO-0777, corrected after QA F5).** Authority comes only from (1) the
+Owner's signature — a per-release token or the 90-day delegation, which also signs the scope config's sha256 (so the
+deny list cannot be widened without the Owner) — plus (2) a QA certificate for the exact sha written with a
+token-proved session and attesting `financialImpact: none` and `securityImpact: none`, plus (3) staging evidence for
+the exact sha with its tag on origin, plus (4) the deny check against the newest release on the canonical origin. The
+release tools re-check (1)–(4) themselves. What anchor proof gained are records that judge nothing (the author's own
+steps, the chat words) or that carry the Owner's verified signature.
+
+**Independence of QA is procedural, not cryptographic.** Any process can mint a token session with `claim`. QA
+reproduced it: from one Claude Code process, the CTO session did plan/PLANNED/EXECUTING/VERIFYING with anchor proof
+and a second, freshly minted session wrote a token-proved certificate that the delegation would accept as
+independent. One agent can therefore satisfy every machine-checked condition of a delegated release (a minted QA
+session, the anchor chat record, a staging tag it pushes). The token rule stays as a hygiene barrier (QA writes
+under its own credential and keeps its writes apart from the author's); it is not proof that a different agent did
+the QA. What actually bounds a delegated release is the Owner's signature over the scope, the hard path deny list
+(ICON's backend is denied by default), the two attestations, staging, revocation and the 90-day expiry. The chat word
+stays unverified: that is the residual risk the Owner accepted on 2026-12-10.
 
 **`ensure-claim` (WO-0777).** Scripts take or confirm a claim with `.ai/bin/ensure-claim <claim arguments>`: exit 0
 iff the claim is held (`ACQUIRED` or `ALREADY_OWNED`), otherwise claim's own exit code (3 when unclear). It decides
@@ -945,9 +959,16 @@ to deploy unless all of these hold. forged-sports (`scripts/deploy/deploy.mjs` +
 - Per-release token: kind, work order, sha, project, environment, expiry, revocations. Delegation: projects
   (`forged-all` via `forgedAll`), environment, expiry (at most 90 days), revocation log and work-order revocations,
   scope sha256 of the workspace's **committed** scope config, the certificate rules above (`financialImpact: none`,
-  independence), staging evidence with its tag on the canonical origin at HEAD, the chat record, and the deny check of
-  the paths changed since the newest strict, annotated release tag on the canonical origin (the project's entry in
-  `delegation.projects` plus `projects.*`).
+  `securityImpact: none`, independence, no certificate or finding recorded after DEPLOYING), staging evidence with
+  its tag on the canonical origin at HEAD, the chat record, and the deny check of the paths changed since the newest
+  strict, annotated release tag on the canonical origin (the project's entry in `delegation.projects` plus
+  `projects.*`; an entry may be `{ glob, except, why }`, whose exceptions apply to that entry only).
+- On **both** paths: refuse a change to a Firestore TTL policy (`fieldOverrides[].ttl` in `firestore.indexes.json`)
+  since the release base unless the work order carries an Owner-signed decision naming TTL (a TTL policy bulk-deletes
+  data); refuse when deployed configuration that git cannot see (ICON: the gitignored functions env file) differs from
+  its committed digest; and refuse a hosting artifact not built from HEAD.
+- Run every child process with `GIT_*` and `NODE_OPTIONS` removed from the environment, call git by absolute path,
+  and refuse when `AI_DIR`/`AI_WORKSPACE_ROOT` point anywhere but the workspace the checkout belongs to.
 - Release tags and staging tags come from the pinned canonical URL; refuse url rewrite rules and a foreign origin;
   network lookups time out and fail closed.
 - Run the gate before any production change, again immediately before the deploy, and from the deploy tool's own

@@ -1,6 +1,6 @@
 {
   "v": 1,
-  "about": "WO-0774: paths a CONDITIONAL Owner approval (APPROVE_PRODUCTION_CONDITIONAL) never covers; a release that changes any of them since the reviewed commit needs a renewed, exact-sha Owner approval. Globs: ** crosses directories, * stays in one segment, case-insensitive. Union only: the '*' entry applies to every project and a project entry adds to it; the verifiers' own files are denied by code even if this file were edited. Two identical copies: workspace .ai/bin/owner-approve-scope.json (the lifecycle) and forged scripts/deploy/owner-approval-scope.json (the deploy gate, read from the last release and HEAD). Both test suites pin the same sha256, so the copies cannot drift silently. WO-0777 (Owner 2026-12-10): icon-badminton no longer denies functions/src/** as a whole; it denies its security controls (firestore.rules), deploy/approval tooling, secrets and service config, and its dedicated money-movement modules by name (on top of the '*' classes), and allows firestore.indexes.json (moved from '*' to forged-sports, whose effective list is unchanged). Because money code also lives in shared files such as functions/src/index.ts, a delegated release additionally needs the independent QA certificate for the exact sha to attest financialImpact 'none'. Name-based: a sensitive change in a file whose path matches nothing here is not caught by the scope (owner-approval-authenticity.md 8.3).",
+  "about": "WO-0774: paths a CONDITIONAL Owner approval (APPROVE_PRODUCTION_CONDITIONAL) never covers; a release that changes any of them since the reviewed commit needs a renewed, exact-sha Owner approval. Globs: ** crosses directories, * stays in one segment, case-insensitive. Union only: the '*' entry applies to every project and a project entry adds to it; the verifiers' own files are denied by code even if this file were edited. Two identical copies: workspace .ai/bin/owner-approve-scope.json (the lifecycle) and forged scripts/deploy/owner-approval-scope.json (the deploy gate, read from the last release and HEAD). Both test suites pin the same sha256, so the copies cannot drift silently. WO-0777 (Owner 2026-12-10; QA remediation): icon-badminton denies its backend by default: functions/src/** is denied except an audited allow-list of modules that move no money, hold no balance, credit or entitlement, carry no authorization or identity logic and make no bulk mutations (an object entry { glob, except, why }: the exceptions apply to that entry only; the floor, the '*' entry and every other entry still apply). functions/src/index.ts, the export hub, stays denied. Its frontend src/** is routine except the Firebase config/app/auth modules, session and identity modules and every '*' class. firestore.indexes.json is denied for every project ('*' rules): a fieldOverrides ttl policy bulk-deletes data. A delegated release additionally needs the independent QA certificate for the exact sha to attest financialImpact 'none' and securityImpact 'none'. Name-based: a sensitive change in a file whose path matches nothing here is not caught by the scope (owner-approval-authenticity.md 8.3).",
   "projects": {
     "*": {
       "deploy-tooling": [
@@ -20,6 +20,7 @@
       ],
       "rules": [
         "**/*.rules",
+        "**/firestore.indexes.json",
         "**/cors*.json"
       ],
       "migrations": [
@@ -124,13 +125,22 @@
         "apps/web/components/coach/ClientActions.tsx",
         "packages/domain/src/offeringEdit.ts",
         "packages/domain/src/programs/joinRequests.ts"
-      ],
-      "rules": [
-        "**/firestore.indexes.json"
       ]
     },
     "icon-badminton": {
       "security": [
+        {
+          "glob": "functions/src/**",
+          "except": [
+            "functions/src/campStudentKey.ts",
+            "functions/src/campAttendanceProgress.ts",
+            "functions/src/classLifecycleView.ts",
+            "functions/src/perfTiming.ts",
+            "functions/src/**/*.test.ts",
+            "functions/src/test/**"
+          ],
+          "why": "backend code is denied by default; only the audited allow-list (owner-approve-scope.json except) is routine"
+        },
         "firestore.rules",
         "functions/src/staffPins.ts",
         "functions/src/accountVerification.ts",
@@ -140,7 +150,14 @@
         "functions/src/identityModel.ts",
         "functions/src/clientIp.ts",
         "functions/src/testSeams.ts",
-        "functions/src/appOrigin.ts"
+        "functions/src/appOrigin.ts",
+        "src/lib/firebase*.ts",
+        "src/context/**",
+        "src/lib/dashboardSession.ts",
+        "src/lib/sessionEpoch.ts",
+        "src/lib/personLogins.ts",
+        "src/lib/qaAccounts.ts",
+        "src/lib/*Identity*.ts"
       ],
       "financial": [
         "src/lib/constants.ts",
@@ -170,14 +187,39 @@
         "functions/src/subscriptionProbe.ts",
         "functions/src/unlimitedMembership.ts",
         "functions/src/unlimitedPayer.ts",
-        "functions/src/wo0141Correction.ts"
+        "functions/src/wo0141Correction.ts",
+        "functions/src/participants.ts",
+        "functions/src/campRegistration.ts",
+        "functions/src/passSharing.ts",
+        "functions/src/passShareGroup.ts",
+        "functions/src/passSharingDesk.ts",
+        "functions/src/passHome.ts",
+        "functions/src/makeupRelease.ts",
+        "functions/src/activityRestore.ts",
+        "functions/src/timetableAdmin.ts",
+        "functions/src/promotion.ts",
+        "functions/src/courtPromotions.ts",
+        "functions/src/organizerPromotions.ts",
+        "functions/src/organizerPromotionRules.ts",
+        "functions/src/promotionsAdmin.ts",
+        "functions/src/siblingRank.ts",
+        "functions/src/groupReservations.ts",
+        "functions/src/reservationGroups.ts",
+        "functions/src/exceptionGate.ts",
+        "functions/src/programRegistration.ts",
+        "functions/src/termEnrollment.ts",
+        "functions/src/membershipPlacement.ts",
+        "functions/src/shared.ts"
       ],
       "deploy-tooling": [
         "scripts/**",
         "release/**",
         "qa/productionSmoke.mjs",
         "functions/.env*",
-        "storage.rules"
+        "storage.rules",
+        "functions/*",
+        "functions/scripts/**",
+        "tsconfig*.json"
       ]
     }
   },

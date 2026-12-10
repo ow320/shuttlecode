@@ -374,6 +374,62 @@ c('E5 anchor closes only from PRODUCTION_VERIFIED; cancel with open findings or 
   } finally { await A.stop(); fs.rmSync(w.ws, { recursive: true, force: true }); }
 });
 
+c('E6 WO-0777 QA follow-up: anchor DEPLOYING with an approval that carries no verified Owner signature is refused and writes nothing (gate, plus the keyId guard in depth); disposition, verified and REPAIR_REQUIRED need the token', async () => {
+  const w = e2eWorld(); const A = w.start(w.rt[0]);
+  const LC = require('./_lifecycle.cjs');
+  const crypto = require('crypto');
+  try {
+    const W = (args, tok) => A.run(tool('workorder', [...args, '--json']), tok ? { AI_SESSION_TOKEN: tok } : undefined);
+    const C = 's-20261209-1008-c2c2';
+    const mkWo = async () => json(await W(['new', '--title', 'scope'])).workOrder;
+    const first = await mkWo();
+    const tokC = json(await A.run(tool('claim', ['--session', C, '--work-order', first, '--repo', 'app', '--path', 'c/**', '--mode', 'WRITE', '--json']))).ownerToken;
+    // Fixture logs, chained and anchored as workorder would leave them; `backdate` moves one event before the WO-0737
+    // epoch (a historical, unsigned owner-decision, which the lifecycle still honours with a warning) and re-chains.
+    const at = async (events, backdate = {}) => {
+      const id = await mkWo(); const evs = [];
+      LC.appendEvent(w.ai, id, evs, 'created', C, { title: 'x' });
+      for (const [type, data] of events) LC.appendEvent(w.ai, id, evs, type, C, data);
+      const ef = path.join(w.ai, 'work-orders', id + '.events.jsonl');
+      const lines = fs.readFileSync(ef, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+      let prev = null; const out = [];
+      for (const e of lines) { if (backdate[e.seq]) e.at = backdate[e.seq]; e.prev = prev; const line = JSON.stringify(e); out.push(line); prev = crypto.createHash('sha256').update(line).digest('hex'); }
+      fs.writeFileSync(ef, out.join('\n') + '\n');
+      const rf = path.join(w.ai, 'work-orders', id + '.json'); const rec = JSON.parse(fs.readFileSync(rf, 'utf8'));
+      rec.lifecycle = { anchor: LC.anchorOf(w.ai, id) }; fs.writeFileSync(rf, JSON.stringify(rec));
+      return id;
+    };
+    const scoped = (r) => r.status === 2 && /authorizes routine work-order administration only/.test(r.stdout);
+    const H = 'b'.repeat(40);
+    const legacy = await at([
+      ['certificate', { verdict: 'PASS', head: H, acHash: 'x', evidence: [1], reviews: [{ session: 's-20261209-1009-q3q3', role: 'QA', verdict: 'PASS' }] }],
+      ['transition', { from: 'VERIFYING', to: 'CERTIFIED', certificateSeq: 2 }],
+      ['owner-decision', { decision: 'APPROVE_PRODUCTION', quote: 'ship it', sha: H, project: 'p', environment: 'production' }],
+      ['transition', { from: 'CERTIFIED', to: 'AWAITING_PRODUCTION_APPROVAL', noStagingReason: 'fixture' }],
+    ], { 4: '2026-12-01T00:00:00.000Z' });
+    const dep = () => W(['transition', legacy, '--to', 'DEPLOYING', '--session', C, '--approval', '4', '--project', 'p', '--environment', 'production']);
+    const of = await at([['transition', { from: 'EXECUTING', to: 'VERIFYING', head: H }], ['finding', { criterion: 'AC1', location: 'a:1' }]]);
+    const file = (name, obj) => { const f = path.join(w.ws, name); fs.writeFileSync(f, JSON.stringify(obj)); return f; };
+    const r = {};
+    // Since WO-0737 the gate itself refuses an unsigned approval at transition time (the pre-epoch allowance applies only
+    // when an old log is re-read), so no current gate path reaches the anchor keyId guard: it is defence in depth. What
+    // must hold: the anchor's DEPLOYING is refused and nothing is written, and the guard is in place for any future gate
+    // path that authorizes without a verified Owner signature.
+    const d1 = await dep();
+    const after = json(await W(['state', legacy]));
+    const src = fs.readFileSync(path.join(__dirname, 'workorder'), 'utf8');
+    r.unsignedDeployingAnchorRefused = d1.status !== 0 && /carries no Owner approval signature|no verified Owner signature/.test(d1.stdout) && after.state === 'AWAITING_PRODUCTION_APPROVAL';
+    r.keyIdGuardPresent = /ACT_PROOF === 'anchor' && opt\('to'\) === 'DEPLOYING' && !\(chk\.data\.authorization && chk\.data\.authorization\.keyId\)/.test(src);
+    r.dispositionAnchor = scoped(await W(['event', of, '--type', 'disposition', '--data-json', file('d.json', { finding: 3, disposition: 'RESOLVED', reason: 'fixed' }), '--session', C]));
+    r.verifiedAnchor = scoped(await W(['event', of, '--type', 'verified', '--data-json', file('v.json', { sha: H, project: 'p', environment: 'production' }), '--session', C]));
+    r.repairAnchor = scoped(await W(['transition', of, '--to', 'REPAIR_REQUIRED', '--session', C]));
+    r.repairToken = (await W(['transition', of, '--to', 'REPAIR_REQUIRED', '--session', C], tokC)).status === 0;
+    const pass = Object.values(r).every(Boolean);
+    if (!pass) console.log('        ', JSON.stringify({ r, d1: (d1.stdout || '').slice(0, 300) }));
+    return pass;
+  } finally { await A.stop(); fs.rmSync(w.ws, { recursive: true, force: true }); }
+});
+
 (async () => {
   let failed = 0;
   console.log('SESSION ANCHOR TESTS (WO-0775)');

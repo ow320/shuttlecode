@@ -360,16 +360,28 @@ function globRe(g) {
   }
   return new RegExp('^' + re + '$', 'is');
 }
-/** The deny globs of each class for a project: the floor, the config's "*" entry and the project's entry (union only). */
+/**
+ * WO-0777 (QA F2): a deny entry is a glob string, or { glob, except: [globs], why? }: the glob minus its own exceptions
+ * (an exception never reaches past its entry: the floor, the '*' entry and every other entry still apply to the path).
+ * Any other shape is malformed and matches EVERY path (fail closed).
+ */
+function denyEntryMatches(entry, f) {
+  if (typeof entry === 'string') return globRe(entry).test(f);
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry) || typeof entry.glob !== 'string' || !Array.isArray(entry.except || []) ||
+    !(entry.except || []).every((e) => typeof e === 'string')) return true;
+  return globRe(entry.glob).test(f) && !(entry.except || []).some((e) => globRe(e).test(f));
+}
+const denyEntryLabel = (entry) => (entry && typeof entry === 'object' && typeof entry.why === 'string' ? ' (' + entry.why + ')' : '');
+/** The deny entries of each class for a project: the floor, the config's "*" entry and the project's entry (union only). */
 function denyGlobs(configs, project) {
   const out = {};
   for (const c of DENY_CLASSES) {
-    const set = new Set(DENY_FLOOR[c] || []);
+    const set = new Map((DENY_FLOOR[c] || []).map((g) => [JSON.stringify(g), g]));
     for (const cfg of configs) {
       const projects = (cfg && cfg.projects) || {};
-      for (const key of ['*', project]) for (const g of ((projects[key] || {})[c] || [])) if (typeof g === 'string') set.add(g);
+      for (const key of ['*', project]) for (const g of ((projects[key] || {})[c] || [])) if (g !== null && g !== undefined) set.set(JSON.stringify(g), g);
     }
-    out[c] = [...set];
+    out[c] = [...set.values()];
   }
   return out;
 }
@@ -382,7 +394,10 @@ function scopeProblems(payload, changed, globsByClass) {
   const allow = payload.scope && payload.scope.allowPaths ? payload.scope.allowPaths.map(globRe) : null;
   for (const f of changed) {
     if (allow && !allow.some((r) => r.test(f))) out.push(f + ' is outside the approved allowPaths');
-    for (const c of DENY_CLASSES) if ((globsByClass[c] || []).some((g) => globRe(g).test(f))) { out.push(f + ' is in the denied class ' + c); break; }
+    for (const c of DENY_CLASSES) {
+      const hit = (globsByClass[c] || []).find((g) => denyEntryMatches(g, f));
+      if (hit !== undefined) { out.push(f + ' is in the denied class ' + c + denyEntryLabel(hit)); break; }
+    }
   }
   return out;
 }
@@ -466,5 +481,5 @@ module.exports = { DELEGATE, MAX_DELEGATION_DAYS, MAX_DELEGATION_MS, buildDelega
   readDelegationRevocations, parseDelegationRevocations, delegationRevocationOf, CLOCK_SKEW_MS, lowS, isLowS, PREFIX, CONTEXT, PREFIX2, CONTEXT2, KINDS, DENY_CLASSES, CONDITIONS, MAX_RELEASES, DENY_FLOOR, MAX_LIFETIME_MS,
   PINNED_KEY_FILE, PINNED_P256_KEY_FILE, SCOPE_FILE, publicKeyOf, p256KeyOf, keyIdOf, buildPayload, signToken, signToken2, foa2Body,
   foa2Token, decodeToken, verifyToken, trustedKeyText, trustedP256KeyText, pinStatus, p256PinStatus, scopeConfigStatus, globRe,
-  denyGlobs, scopeProblems, revocationOf, ownerAuthorization, ownerAuthorizationDetail, nonceOf, howTo, encryptPrivateKey,
+  denyGlobs, denyEntryMatches, scopeProblems, revocationOf, ownerAuthorization, ownerAuthorizationDetail, nonceOf, howTo, encryptPrivateKey,
   decryptPrivateKey };

@@ -202,7 +202,11 @@ const STRONG_PROOF = new Set(['self', 'token', 'parent', 'pid', 'ancestry', 'anc
 //   - DEPLOYING: only when the transition's gate authorizes it with a verified Owner signature (a per-release token
 //     or the standing delegation); an unsigned legacy approval still needs owner proof.
 // Assignments, findings, dispositions, certificates and the CERTIFIED transition still need owner-token proof, and a
-// delegated release counts a certificate as independent only if it was written with the QA session's own token.
+// delegated release counts a certificate as independent only if it was written with a token-proved session.
+// That is a HYGIENE barrier, not an independence proof (WO-0777 QA F5): any process can mint a token session with
+// `claim`, so one agent can write the CTO's anchor steps and, from a second minted session, a token-proved certificate.
+// Independence of QA is procedural (who was briefed and launched as QA), not cryptographic; the authority remains the
+// Owner's signature, which binds the scope, plus the release tools' own re-checks (owner-approval-authenticity.md 10).
 const ANCHOR_EVENTS = new Set(['note', 'checkpoint', 'usage', 'deployed', 'owner-chat-approval']);
 const ANCHOR_TRANSITIONS = new Set(['BLOCKED', 'PAUSED', 'FAILED', 'CANCELLED', 'ROLLED_BACK',
   'AWAITING_PRODUCTION_APPROVAL', 'DEPLOYED', 'PRODUCTION_VERIFIED', 'CLOSED', 'PLANNED', 'EXECUTING', 'VERIFYING', 'DEPLOYING']);
@@ -318,6 +322,8 @@ function lifecycleWrite(kind) {
       if (data.verdict === 'PASS' && !(Array.isArray(data.evidence) && data.evidence.length)) die(2, 'INVALID', 'a PASS certificate cites at least one evidence event');
       // WO-0777: the QA's attestation of whether the certified commit changes how money moves (a delegated release needs 'none').
       if (data.financialImpact !== undefined && !['none', 'present'].includes(data.financialImpact)) die(2, 'INVALID', 'a certificate financialImpact is none or present');
+      // WO-0777 QA F2: and whether it changes a security control (authorization, identity, PII exposure, rules, secrets).
+      if (data.securityImpact !== undefined && !['none', 'present'].includes(data.securityImpact)) die(2, 'INVALID', 'a certificate securityImpact is none or present');
       data.policyVersion = data.policyVersion || LC.POLICY_VERSION;
     }
     if (type === 'assigned' && !(['QA', 'REVIEWER', 'ENGINEER'].includes(data.role) && /^s-\d{8}-\d{4}-[A-Za-z0-9-]+$/.test(data.session || ''))) die(2, 'INVALID', 'an assigned event names a role (QA/REVIEWER/ENGINEER) and a session id');

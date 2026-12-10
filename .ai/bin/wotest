@@ -816,7 +816,7 @@ const DUP_VECTORS = [
 const rawToken2 = (json, key = TEST_P256.privateKey) => { const b = Buffer.from(json).toString('base64url'); return 'foa2.' + b + '.' + OA.lowS(crypto.sign('sha256', Buffer.from(OA.CONTEXT2 + b), { key, dsaEncoding: 'ieee-p1363' })).toString('base64url'); };
 const rawToken1 = (json, key = TEST_KEY.privateKey) => { const b = Buffer.from(json.replace('"v":2', '"v":1')).toString('base64url'); return 'foa1.' + b + '.' + crypto.sign(null, Buffer.from(OA.CONTEXT + b), key).toString('base64url'); };
 // QA774-F2: the scope config is identical in both repositories; forged's tests pin the same digest.
-const SCOPE_SHA256 = '9e6a9124626f3a35ae2cabc135b643b87a185b9f4e17eb9ec5594376d2d2d84f'; // WO-0774 revision: + the delegation section (QA B1/FU3 patterns)
+const SCOPE_SHA256 = '0d61985adffaeaab778df57e2ef3fa27d903746d69029ab13cd218abd1a99203'; // WO-0774 revision: + the delegation section (QA B1/FU3 patterns)
 const token2 = (fields, key = TEST_P256.privateKey) => OA.signToken2(OA.buildPayload({ hours: 24, v: 2, ...fields }), key);
 const prodToken2 = (id, sha, extra = {}) => token2({ kind: 'APPROVE_PRODUCTION', workOrder: id, sha, project: 'p', environment: 'production', ...extra });
 const condToken = (id, baseSha, extra = {}, key) => (extra.v === 1 ? token : token2)({ kind: 'APPROVE_PRODUCTION_CONDITIONAL', workOrder: id, baseSha, project: 'p', environment: 'production', ...extra }, key);
@@ -845,7 +845,7 @@ function conditionalFlow(w, files = { 'src/app.txt': 'fix' }, opts = {}) {
   const certifier = opts.certifier || B;
   if (certifier !== A && opts.assign === undefined) assign(w, id, certifier);
   const cert = ev(w, id, 'certificate', { verdict: 'PASS', head: S, acHash: acHashOf(w, id), evidence: [passCheck(w, id)],
-    reviews: opts.reviews || [{ session: B, role: 'QA', verdict: 'PASS' }], ...(opts.financialImpact === null ? {} : { financialImpact: opts.financialImpact || 'none' }), ...(opts.protectedReviewed ? { protectedPathsReviewed: opts.protectedReviewed } : {}) }, certifier).json.event.seq;
+    reviews: opts.reviews || [{ session: B, role: 'QA', verdict: 'PASS' }], ...(opts.financialImpact === null ? {} : { financialImpact: opts.financialImpact || 'none' }), ...(opts.securityImpact === null ? {} : { securityImpact: opts.securityImpact || 'none' }), ...(opts.protectedReviewed ? { protectedPathsReviewed: opts.protectedReviewed } : {}) }, certifier).json.event.seq;
   if (opts.assign === 'late') assign(w, id, certifier);
   const ct = tr(w, id, 'CERTIFIED', certifier, ['--certificate', String(cert)]);
   if (ct.status !== 0) throw new Error('setup: CERTIFIED: ' + ct.stdout);
@@ -1034,9 +1034,15 @@ c('OT17 the scope config shipped with the tools parses, names every class, and t
       'functions/src/balanceChargeHold.ts', 'functions/src/refunds.ts', 'functions/src/squareSdk.ts', 'functions/src/accountLedger.ts', 'functions/src/compensationEngine.ts', 'functions/src/financialControls.ts',
       'functions/src/etransferInbox.ts', 'functions/src/paymentTruth.ts', 'functions/src/invoices.ts', 'functions/src/creditPurchase.ts', 'functions/src/courtPricing.ts', 'functions/src/tokens.ts', 'functions/src/staffPins.ts',
       'functions/src/membership-placement-migration.ts', 'functions/package.json'], icon) &&
-    // WO-0777: routine ICON backend work is in scope (money in shared files is caught by the certificate's financialImpact).
-    ['functions/src/index.ts', 'functions/src/coachSchedule.ts', 'functions/src/lessonReminders.ts', 'firestore.indexes.json', 'src/app/page.tsx'].every((f) => OA.scopeProblems(p, [f], icon).length === 0) &&
-    denied(['firestore.indexes.json'], g) &&
+    // WO-0777 QA F2/F3: ICON's backend is denied by default; only the audited allow-list (and tests, which never deploy)
+    // is routine. The exceptions belong to the functions/src/** entry only: a money- or auth-named test is still denied.
+    ['functions/src/campStudentKey.ts', 'functions/src/campAttendanceProgress.ts', 'functions/src/classLifecycleView.ts', 'functions/src/perfTiming.ts',
+      'functions/src/coachSchedule.test.ts', 'functions/src/test/campFinanceOracle/a.ts', 'src/app/page.tsx', 'src/components/Hero.tsx'].every((f) => OA.scopeProblems(p, [f], icon).length === 0) &&
+    denied(['functions/src/index.ts', 'functions/src/coachSchedule.ts', 'functions/src/lessonReminders.ts', 'functions/src/shared.ts', 'functions/src/family.ts', 'functions/src/memberDirectory.ts',
+      'functions/src/forged/identity/tenantProvision.ts', 'functions/src/participants.ts', 'functions/src/campRegistration.ts', 'functions/src/creditPurchase.test.ts', 'firestore.indexes.json',
+      'src/lib/firebaseConfig.ts', 'src/lib/firebaseFunctions.ts', 'src/context/AuthContext.tsx', 'src/lib/sessionEpoch.ts', 'src/lib/checkoutIdentity.ts', 'functions/tsconfig.json', 'functions/scripts/remediateWo0141.ts', 'tsconfig.json'], icon) &&
+    /backend code is denied by default/.test(OA.scopeProblems(p, ['functions/src/coachSchedule.ts'], icon)[0]) &&
+    denied(['firestore.indexes.json'], g) && denied(['firestore.indexes.json'], OA.denyGlobs([cfg], 'any-project')) &&
     OA.DENY_CLASSES.every((k) => g[k].length > 0) && OA.scopeProblems(p, ['.ai/bin/workorder'], none).length === 1 &&
     OA.scopeProblems(p, ['scripts/deploy/deploy.mjs'], none).length === 1 && OA.scopeProblems(p, ['functions/src/index.ts'], g).length === 1 &&
     OA.scopeProblems(p, ['apps/web/app/page.tsx'], g).length === 0;
@@ -1224,7 +1230,7 @@ function delegationFlow(w, opts = {}) {
   const certifier = opts.certifier || B;
   if (certifier !== A && !opts.noAssign) assign(w, id, certifier);
   const cert = ev(w, id, 'certificate', { verdict: 'PASS', head: S, acHash: acHashOf(w, id), evidence: [passCheck(w, id)],
-    reviews: opts.reviews || [{ session: B, role: 'QA', verdict: 'PASS' }], ...(opts.financialImpact === null ? {} : { financialImpact: opts.financialImpact || 'none' }), ...(opts.protectedReviewed ? { protectedPathsReviewed: opts.protectedReviewed } : {}) }, certifier).json.event.seq;
+    reviews: opts.reviews || [{ session: B, role: 'QA', verdict: 'PASS' }], ...(opts.financialImpact === null ? {} : { financialImpact: opts.financialImpact || 'none' }), ...(opts.securityImpact === null ? {} : { securityImpact: opts.securityImpact || 'none' }), ...(opts.protectedReviewed ? { protectedPathsReviewed: opts.protectedReviewed } : {}) }, certifier).json.event.seq;
   const ct = tr(w, id, 'CERTIFIED', certifier, ['--certificate', String(cert)]);
   if (ct.status !== 0) throw new Error('setup: CERTIFIED: ' + ct.stdout);
   let aw;
@@ -1492,7 +1498,7 @@ c('D24 QA-FU2 a chat record without a sha must be newer than the current certifi
   tr(w, f.id, 'ROLLED_BACK', C, ['--reason', 'x']); tr(w, f.id, 'EXECUTING', A);
   const S2 = commitFiles(w, { 'src/app.txt': 'fix 2 unrelated to what the Owner saw' });
   tr(w, f.id, 'VERIFYING', A, ['--head', S2]);
-  tr(w, f.id, 'CERTIFIED', B, ['--certificate', String(certify(w, f.id, B, [passCheck(w, f.id)], { financialImpact: 'none' }))]);
+  tr(w, f.id, 'CERTIFIED', B, ['--certificate', String(certify(w, f.id, B, [passCheck(w, f.id)], { financialImpact: 'none', securityImpact: 'none' }))]);
   const stg = wo(w, ['evidence', f.id, '--kind', 'staging', '--sha', S2, '--ref', 'staging/gcboxing-staging/2', '--session', C]).json.event.seq;
   tr(w, f.id, 'AWAITING_PRODUCTION_APPROVAL', C, ['--staging-evidence', String(stg)]);
   const old = deployingFs(w, f.id, f.decision);
@@ -1557,19 +1563,23 @@ c('D28 QA-R3-F1 no environment variable redirects the origin: the former test ov
 
 // ---- WO-0777 (Owner 2026-12-10): narrowed ICON scope, financialImpact attestation, token-proven QA independence ----
 const icFlow = (w, opts = {}) => delegationFlow(w, { tok: delTok({ projects: ['icon-badminton'] }), originUrl: ICON_URL, tagName: 'wo0001-production-20261201', ...opts });
-c('D29 WO-0777 routine ICON backend work (functions/src/index.ts, an ordinary functions module, firestore.indexes.json) is authorized under the delegation; the audit records financialImpact none and token independence', (w) => {
-  const f = icFlow(w, { files: { 'functions/src/index.ts': 'export const x = 2;', 'functions/src/coachSchedule.ts': 'schedule fix', 'firestore.indexes.json': '{"indexes":[]}' } });
+c('D29 WO-0777 routine ICON work on the audited backend allow-list (camp attendance progress, class lifecycle view), its tests and the frontend is authorized under the delegation; the audit records both attestations none and token independence', (w) => {
+  const f = icFlow(w, { files: { 'functions/src/campAttendanceProgress.ts': 'export const n = 2;', 'functions/src/classLifecycleView.ts': 'view fix', 'functions/src/campAttendanceProgress.wo0790.test.ts': 'test', 'src/app/page.tsx': 'page' } });
   const r = icRelease(w, f);
   const q = r.json && r.json.event.data.authorization.conditions['independent-qa-pass'];
-  return r.status === 0 && q.financialImpact === 'none' && q.independence === 'token' && r.json.event.data.authorization.changed === 3;
+  return r.status === 0 && q.financialImpact === 'none' && q.securityImpact === 'none' && q.independence === 'token' && r.json.event.data.authorization.changed === 4;
 });
-c('D30 WO-0777 ICON denied: a dedicated money module, the security rules, deploy tooling, secrets/service config, a destructive migration marker', (w) => {
-  const cases = [['functions/src/balanceChargeHold.ts', /functions\/src\/balanceChargeHold.ts is in the denied class financial/], ['functions/src/refunds.ts', /in the denied class financial/],
+c('D30 WO-0777 ICON denied: a dedicated money module, the security rules, deploy tooling, secrets/service config, a destructive migration marker, the indexes, the backend outside the allow-list, the frontend Firebase config', (w) => {
+  // (The backend's default deny is the first class checked, so a money module under functions/src reports class security.)
+  const cases = [['functions/src/balanceChargeHold.ts', /functions\/src\/balanceChargeHold.ts is in the denied class (security|financial)/], ['src/lib/square.ts', /src\/lib\/square.ts is in the denied class financial/],
     ['firestore.rules', /firestore.rules is in the denied class (rules|security)/], ['scripts/ship.sh', /scripts\/ship.sh is in the denied class deploy-tooling/],
-    ['firebase.json', /firebase.json is in the denied class deploy-tooling/], ['functions/.env.icon-badminton', /denied class (security|deploy-tooling)/], ['functions/src/fooBackfill.ts', /denied class migrations/]];
+    ['firebase.json', /firebase.json is in the denied class deploy-tooling/], ['functions/.env.icon-badminton', /denied class (security|deploy-tooling)/], ['functions/src/fooBackfill.ts', /denied class (security|migrations)/],
+    // QA F1: a TTL policy in the indexes bulk-deletes data; QA F2: the backend outside the allow-list, incl. the export hub and the authorization core.
+    ['firestore.indexes.json', /firestore.indexes.json is in the denied class rules/], ['functions/src/index.ts', /functions\/src\/index.ts is in the denied class security \(backend code is denied by default/],
+    ['functions/src/shared.ts', /functions\/src\/shared.ts is in the denied class security/], ['src/lib/firebaseConfig.ts', /denied class security/]];
   return cases.every(([file, re], i) => {
     const wx = i === 0 ? w : world();
-    try { const f = icFlow(wx, { files: { [file]: 'change ' + i }, protectedReviewed: [file] }); return refused(icRelease(wx, f), re); } finally { if (wx !== w) fs.rmSync(wx.ws, { recursive: true, force: true }); }
+    try { const f = icFlow(wx, { files: { [file]: 'change ' + i }, protectedReviewed: [file] }); const r = icRelease(wx, f); const ok = refused(r, re); if (!ok) console.log('        D30 ' + file + ': ' + (r.stdout || '').slice(0, 400)); return ok; } finally { if (wx !== w) fs.rmSync(wx.ws, { recursive: true, force: true }); }
   });
 });
 c('D31 WO-0777 the QA certificate must attest financialImpact none: present is refused, no attestation is refused, a later certificate for the same commit saying present overturns it; an invalid value is refused at record time', (w) => {
@@ -1582,6 +1592,27 @@ c('D31 WO-0777 the QA certificate must attest financialImpact none: present is r
   const bad = ev(w, present.id, 'certificate', { verdict: 'PASS', head: present.S, acHash: acHashOf(w, present.id), evidence: [passCheck(w, present.id)], financialImpact: 'maybe' }, B);
   return refused(rp, /attests financialImpact: present/) && refused(rm, /does not attest financialImpact \(none\|present\)/) && refused(rl, /does not attest financialImpact none/) &&
     bad.status === 2 && /financialImpact is none or present/.test(bad.stdout) && /owner-approve production --work-order/.test(rp.stdout);
+});
+c('D33 WO-0777 QA F2 securityImpact is required exactly like financialImpact: present is refused, no attestation is refused, a later certificate for the same commit saying present overturns it; an invalid value is refused at record time', (w) => {
+  const present = icFlow(w, { securityImpact: 'present' });
+  const rp = icRelease(w, present);
+  const w2 = world(); const missing = icFlow(w2, { securityImpact: null }); const rm = icRelease(w2, missing); fs.rmSync(w2.ws, { recursive: true, force: true });
+  const w3 = world(); const later = icFlow(w3);
+  ev(w3, later.id, 'certificate', { verdict: 'PASS', head: later.S, acHash: acHashOf(w3, later.id), evidence: [passCheck(w3, later.id)], reviews: [{ session: B, role: 'QA', verdict: 'PASS' }], financialImpact: 'none', securityImpact: 'present' }, B);
+  const rl = icRelease(w3, later); fs.rmSync(w3.ws, { recursive: true, force: true });
+  const bad = ev(w, present.id, 'certificate', { verdict: 'PASS', head: present.S, acHash: acHashOf(w, present.id), evidence: [passCheck(w, present.id)], financialImpact: 'none', securityImpact: 'unknown' }, B);
+  return refused(rp, /attests securityImpact: present \(a security-control change\)/) && refused(rm, /does not attest securityImpact \(none\|present\)/) && refused(rl, /does not attest securityImpact none/) &&
+    bad.status === 2 && /securityImpact is none or present/.test(bad.stdout);
+});
+c('D34 WO-0777 QA F2 a deny entry { glob, except } subtracts its exceptions from itself only: the floor, the * entry and other entries still deny; a malformed entry denies every path', () => {
+  const p = { scope: {} };
+  const cfg = { projects: { '*': { financial: ['**/*credit*'] }, x: { security: [{ glob: '**', except: ['scripts/**', 'lib/**', 'lib/creditNote.ts'] }] } } };
+  const g = OA.denyGlobs([cfg], 'x');
+  const bad = OA.denyGlobs([{ projects: { x: { security: [{ glob: 'a/**', except: 'b' }], financial: [7] } } }], 'x');
+  return OA.scopeProblems(p, ['lib/ok.ts'], g).length === 0 && OA.scopeProblems(p, ['src/x.ts'], g).length === 1 &&
+    /denied class deploy-tooling/.test(OA.scopeProblems(p, ['scripts/deploy/deploy.mjs'], g)[0] || '') && OA.scopeProblems(p, ['scripts/other.sh'], g).length === 0 &&
+    /denied class financial/.test(OA.scopeProblems(p, ['lib/creditNote.ts'], g)[0] || '') &&
+    OA.scopeProblems(p, ['anything/at/all.ts'], bad).length === 1 && OA.scopeProblems(p, ['README.md'], bad).length === 1;
 });
 c('D32 WO-0777 a delegated release does not need a planner assignment when the QA certificate is proven by the QA session\'s own token; the planner certifying its own plan is not independent', (w) => {
   const f = delegationFlow(w, { risk: 'routine', certifier: B, reviews: [{ session: B, role: 'QA', verdict: 'PASS' }], noAssign: true });

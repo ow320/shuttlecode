@@ -262,7 +262,7 @@ switch (cmd) {
     const fd = openTty();
     fs.writeSync(fd, '\nYou are delegating ROUTINE production releases:\n  ' + payload.kind + '\n  projects     ' + payload.projects.join(', ') + '\n  environment  production\n  valid until  ' + payload.expiresAt +
       '\n  scope config sha256 ' + payload.scopeSha256 + '\n  key          ' + payload.keyId +
-      '\nEach release still needs: independent QA PASS (financialImpact none) and staging for the exact commit, no denied path since the last release, and your chat approval on record.\n' +
+      '\nEach release still needs: a QA PASS attesting financialImpact none and securityImpact none and staging for the exact commit, no denied path since the last release, and your chat approval on record.\n' +
       'This signature binds the scope config above: if it ever changes, this delegation stops authorizing until you run this command again.\n' +
       'You can revoke at any time: .ai/bin/owner-approve revoke-delegation --all --reason "..."\n');
     const pass = ask(fd, 'Passphrase to sign (Ctrl-C to cancel): ', true);

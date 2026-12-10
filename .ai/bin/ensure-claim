@@ -19,10 +19,14 @@ const HELD = new Set(['ACQUIRED', 'ALREADY_OWNED']);
 const argv = process.argv.slice(2);
 const asJson = argv.includes('--json');
 const args = argv.filter((a) => a !== '--json');
-if (!args.length || args.includes('--help') || args.includes('-h')) {
-  process.stdout.write('usage: .ai/bin/ensure-claim --session <id> --work-order WO-NNNN --repo <key> --path <glob> --mode <MODE> [--env <env>] [--json]\n' +
-    'exit 0 iff the claim is held (ACQUIRED or ALREADY_OWNED); otherwise the claim exit code (3 if unclear)\n');
-  process.exit(args.length ? 0 : 2);
+const USAGE = 'usage: .ai/bin/ensure-claim --session <id> --work-order WO-NNNN --repo <key> --path <glob> --mode <MODE> [--env <env>] [--json]\n' +
+  'exit 0 iff the claim is held (ACQUIRED or ALREADY_OWNED); otherwise the claim exit code (3 if unclear)\n';
+// WO-0777 QA: help exits 0 only when it is the SOLE argument. Anywhere else (`--path --help`) it would read as "held"
+// to a script that checks the exit code, so it fails closed instead.
+if (argv.length === 1 && (argv[0] === '--help' || argv[0] === '-h')) { process.stdout.write(USAGE); process.exit(0); }
+if (!args.length || argv.includes('--help') || argv.includes('-h')) {
+  process.stderr.write('ensure-claim: REFUSED — ' + (args.length ? '--help/-h is accepted only as the sole argument' : 'no claim arguments') + '\n' + USAGE);
+  process.exit(2);
 }
 
 const r = spawnSync(process.execPath, [path.join(__dirname, 'claim'), ...args, '--json'], { encoding: 'utf8', env: process.env, maxBuffer: 16 * 1024 * 1024 });

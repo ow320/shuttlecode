@@ -439,11 +439,14 @@ function qaAndStaging(st, events, bySeq, cert) {
   const planEv = events.filter((e) => e.type === 'planned').pop();
   const planner = planEv && planEv.session;
   const assignedOk = (sid) => events.some((e) => e.type === 'assigned' && e.seq < cert.seq && e.data.session === sid && ['QA', 'REVIEWER'].includes(e.data.role) && e.session === planner && e.session !== sid);
-  // Independence is either ASSIGNED (by a planner who is not an author: QA774-F3) or, since WO-0777, PROVEN by the QA's
-  // own credential: the certificate was written with OWNER-TOKEN proof (not anchor, pid or process ancestry, which
-  // every agent of one Claude Code process shares), by a session that is neither an author nor the planner and that
-  // wrote nothing on this work order with anchor proof; the QA reviewer is that session or one that wrote here with
-  // token proof before the certificate. An anchor-proved process (the CTO and its builders) cannot produce either.
+  // Independence is either ASSIGNED (by a planner who is not an author: QA774-F3) or, since WO-0777, TOKEN-PROVED: the
+  // certificate was written with OWNER-TOKEN proof (not anchor, pid or process ancestry, which every agent of one
+  // Claude Code process shares), by a session that is neither an author nor the planner and that wrote nothing on this
+  // work order with anchor proof; the QA reviewer is that session or one that wrote here with token proof before the
+  // certificate. Both are PROCEDURAL, not cryptographic (WO-0777 QA F5): any process can mint a token session with
+  // `claim`, so the anchor-proved CTO process can mint a second session and write a token-proved certificate from it.
+  // The token rule is a hygiene barrier (a session must hold its own credential and keep its writes apart); it does not
+  // prove that a different agent did the QA. The authority is the Owner's signature plus the release tools' re-checks.
   const tokenWrote = (sid) => events.some((e) => e.session === sid && e.proof === 'token' && e.seq <= cert.seq);
   const anchorWrote = (sid) => events.some((e) => e.session === sid && e.proof === 'anchor');
   const proven = cert.proof === 'token' && cert.session !== planner && !anchorWrote(cert.session) &&
@@ -505,10 +508,13 @@ function checkDelegation(st, events, bySeq, req, data, appr, cert) {
   if (qs.why) return fallback(qs.why);
   // WO-0777: money code also lives in shared files (functions/src/index.ts), which a path list cannot see. The independent
   // QA certificate for exactly S must attest financialImpact 'none'; 'present' or no attestation is not routine.
-  const fi = cert.data.financialImpact;
-  if (fi !== 'none') return fallback('the independent QA certificate ' + cert.seq + ' for ' + S.slice(0, 7) + (fi === 'present' ? ' attests financialImpact: present (a money change)' : ' does not attest financialImpact (none|present)'));
-  const fiLater = events.find((e) => e.type === 'certificate' && e.seq > cert.seq && (e.data || {}).head === S && e.data.financialImpact !== 'none');
-  if (fiLater) return fallback('certificate event ' + fiLater.seq + ' for ' + S.slice(0, 7) + ' does not attest financialImpact none');
+  // QA F2: and securityImpact 'none' (authorization, identity, PII exposure, rules, secrets), enforced the same way.
+  for (const [k, what] of [['financialImpact', 'a money change'], ['securityImpact', 'a security-control change']]) {
+    const v = cert.data[k];
+    if (v !== 'none') return fallback('the independent QA certificate ' + cert.seq + ' for ' + S.slice(0, 7) + (v === 'present' ? ' attests ' + k + ': present (' + what + ')' : ' does not attest ' + k + ' (none|present)'));
+    const later = events.find((e) => e.type === 'certificate' && e.seq > cert.seq && (e.data || {}).head === S && e.data[k] !== 'none');
+    if (later) return fallback('certificate event ' + later.seq + ' for ' + S.slice(0, 7) + ' does not attest ' + k + ' none');
+  }
   if (!st.repo) return 'a delegated release needs a work order planned with --repo (to list the paths changed since the last release)';
   const g = releaseBase(st.repo, pc, S);
   if (g.why) return fallback(g.why);
@@ -520,7 +526,7 @@ function checkDelegation(st, events, bySeq, req, data, appr, cert) {
   data.approvalSeq = appr.seq;
   data.authorization = { kind: p.kind, keyId: auth.keyId, nonce: p.nonce, releaseSha: S, project: req.project, environment: req.environment, projects: p.projects,
     expiresAt: p.expiresAt, scopeSha256: p.scopeSha256, releaseTag: g.tag, changed: g.changed.length,
-    conditions: { 'independent-qa-pass': { certificate: cert.seq, certifiedBy: cert.session, qa: qs.qa.session, independence: qs.independence, financialImpact: 'none' }, 'staging-certified': { evidence: qs.stg.seq, ref: qs.stg.data.ref },
+    conditions: { 'independent-qa-pass': { certificate: cert.seq, certifiedBy: cert.session, qa: qs.qa.session, independence: qs.independence, financialImpact: 'none', securityImpact: 'none' }, 'staging-certified': { evidence: qs.stg.seq, ref: qs.stg.data.ref },
       'owner-chat-approval': { event: chat.seq, quote: chat.data.quote, ...(chat.data.sha ? { sha: chat.data.sha } : {}), ...(chat.data.condition ? { condition: chat.data.condition } : {}) } } };
   return null;
 }

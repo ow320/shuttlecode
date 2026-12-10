@@ -698,7 +698,7 @@ const claimCases = [
     },
   },
     {
-    id: 'EC', name: 'ensure-claim (WO-0777): ACQUIRED and ALREADY_OWNED are both success; BLOCKED, malformed and DEPLOY without env are refused with claim\'s own exit code',
+    id: 'EC', name: 'ensure-claim (WO-0777): ACQUIRED and ALREADY_OWNED are both success; BLOCKED, malformed and DEPLOY without env are refused with claim\'s own exit code; --help succeeds only alone',
     run(root) {
       wo(root, 'WO-9989');
       const args = (sid, extra = []) => ['--session', sid, '--work-order', 'WO-9989', '--repo', '.', '--paths', 'ensure-claim-fixture/**', '--mode', 'WRITE', ...extra];
@@ -710,12 +710,17 @@ const claimCases = [
       const deployNoEnv = spawn('ensure-claim', root, ['--session', S1, '--work-order', 'WO-9989', '--repo', '.', '--paths', 'ensure-deploy/**', '--mode', 'DEPLOY']);
       const deploy = spawn('ensure-claim', root, ['--session', S1, '--work-order', 'WO-9989', '--repo', '.', '--paths', 'ensure-deploy/**', '--mode', 'DEPLOY', '--env', 'production']);
       const deployAgain = spawn('ensure-claim', root, ['--session', S1, '--work-order', 'WO-9989', '--repo', '.', '--paths', 'ensure-deploy/**', '--mode', 'DEPLOY', '--env', 'production']);
+      // QA follow-up 5: help exits 0 only as the sole argument; anywhere else it fails closed (never reads as "held").
+      const helpOnly = spawn('ensure-claim', root, ['--help']);
+      const helpInside = spawn('ensure-claim', root, [...args(S2), '--help']);
+      const helpAsValue = spawn('ensure-claim', root, ['--session', S2, '--work-order', 'WO-9989', '--repo', '.', '--paths', '-h', '--mode', 'WRITE']);
       const j = (() => { try { return JSON.parse(againJson.stdout); } catch { return {}; } })();
       return {
-        pass: first.status === 0 && /^HELD ACQUIRED /.test(first.stdout) && again.status === 0 && /^HELD ALREADY_OWNED /.test(again.stdout) &&
+        pass: helpOnly.status === 0 && /usage:/.test(helpOnly.stdout) && helpInside.status === 2 && helpAsValue.status === 2 &&
+          first.status === 0 && /^HELD ACQUIRED /.test(first.stdout) && again.status === 0 && /^HELD ALREADY_OWNED /.test(again.stdout) &&
           againJson.status === 0 && j.held === true && j.result === 'ALREADY_OWNED' && other.status === 10 && /^REFUSED BLOCKED/.test(other.stderr) &&
           malformed.status === 2 && deployNoEnv.status === 2 && deploy.status === 0 && deployAgain.status === 0 && /ALREADY_OWNED/.test(deployAgain.stdout),
-        detail: [first, again, other, malformed, deployNoEnv, deploy, deployAgain].map((r) => r.status).join(',') + ' ' + (first.stdout + again.stdout + other.stderr).replace(/\s+/g, ' ').slice(0, 200),
+        detail: [helpOnly, helpInside, helpAsValue, first, again, other, malformed, deployNoEnv, deploy, deployAgain].map((r) => r.status).join(',') + ' ' + (first.stdout + again.stdout + other.stderr).replace(/\s+/g, ' ').slice(0, 200),
       };
     },
   },
