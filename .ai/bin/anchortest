@@ -152,6 +152,22 @@ c('U13 a nested runtime (claude -p from a Bash call) or a spoofed runtime in bet
     argv0.every(Boolean) && L.anchorStatus(s.anchor, 552, t) === 'foreign' && L.anchorStatus(s.anchor, 562, t) === 'foreign' &&
     L.anchorStatus(s.anchor, 512, t) === 'ok';
 });
+c('U13b reverse: a worker under a nested runtime never records the OUTER runtime as its anchor', () => {
+  return ['claude', 'claude.exe', '/Users/x/.local/share/claude/versions/2.1.335'].every((nested) => {
+    const t = fakeTable();
+    t.set(510, { ppid: 500, etimeSec: 5, command: '/bin/zsh' }); t.set(515, { ppid: 510, etimeSec: 5, command: 'node' });
+    t.set(550, { ppid: 515, etimeSec: 4, command: nested }); t.set(551, { ppid: 550, etimeSec: 1, command: '/bin/zsh' }); t.set(552, { ppid: 551, etimeSec: 0, command: 'node' });
+    const recorded = L.findAnchor(552, t);
+    const worker = { sessionId: 's-20261209-0007-wrkr', status: 'ACTIVE', pid: deadPid(), ownershipRule: 3, ownerTokenHash: L.tokenHash('w'), anchor: recorded };
+    const asCto = own(worker, t, 502); const asSelf = own(worker, t, 552);
+    const strict = L.isAgentRuntime(nested);
+    // recordable nested runtime: it is the anchor, the worker passes, the CTO is refused;
+    // unrecordable (argv0 forms): no anchor at all -> nobody gets anchor proof (token fallback)
+    return strict
+      ? recorded && recorded.pid === 550 && asSelf.proof === 'anchor' && !asCto.ok
+      : recorded === null && asCto.proof !== 'anchor' && !STRONG.has(asCto.proof) && asSelf.proof !== 'anchor';
+  });
+});
 c('U12 a session with an explicit --pid or a live recorded pid keeps pid ownership (no anchor)', () => {
   const t = fakeTable();
   const fresh = L.anchorToRecord(null, { ok: true, proof: 'new-session', recordedLive: false }, () => t, 512);

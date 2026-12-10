@@ -554,6 +554,10 @@ rule 2.
   **Limit:** macOS `ps` reports argv[0], so a launcher that spawns a nested
   runtime with argv0 renamed is invisible to the barrier. Dispatchers
   (`company/dispatch.mjs`, launchers) must never rename the child's argv0.
+  Recording uses the same barrier: a session records an anchor only if its
+  nearest boundary is a recordable runtime; under a nested runtime seen only as
+  bare `claude`/`claude.exe` it records none (the token is its proof), never the
+  outer runtime.
 - **Per process, not per conversation.** The anchor is the Claude Code
   *process*, which can outlive a conversation: `/clear` (or any new
   conversation in the same process) keeps the process, so the new conversation

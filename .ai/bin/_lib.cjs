@@ -892,7 +892,13 @@ const anchorFingerprint = (command) => crypto.createHash('sha256').update(String
 /** The nearest Claude Code ancestor of `pid`, as an anchor record, or null. */
 function findAnchor(pid, table, nowMs = Date.now()) {
   if (String(process.env.AI_SESSION_ANCHOR || '').toLowerCase() === 'off') return null;
-  return nearestRuntime(pid, table, nowMs);
+  // Record only the caller's NEAREST boundary, and only if it is recordable. A
+  // nested runtime seen as bare `claude`/`claude.exe` is a boundary but not
+  // recordable: then record nothing (token fallback) -- never the OUTER runtime,
+  // which would let the outer session act as this one and lock this one out.
+  const b = nearestBoundary(pid, table);
+  const r = nearestRuntime(pid, table, nowMs);
+  return r && r.pid === b ? r : null;
 }
 // The barrier, deliberately LOOSER than isAgentRuntime (which decides what may be
 // RECORDED as an anchor). macOS `ps comm=` is argv[0], so a nested runtime started
