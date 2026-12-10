@@ -498,7 +498,7 @@ function checkDelegation(st, events, bySeq, req, data, appr, cert) {
   if (!chat) return fallback('no owner-chat-approval covering ' + S.slice(0, 7) + ' is recorded for ' + appr.wo + ' (a record without --sha must be newer than the current certificate ' + cert.seq + '; record the Owner\'s words: `.ai/bin/owner-approve record-chat --work-order ' + appr.wo + ' --quote "<exact words>" --session <id>`)');
   data.approvalSeq = appr.seq;
   data.authorization = { kind: p.kind, keyId: auth.keyId, nonce: p.nonce, releaseSha: S, project: req.project, environment: req.environment, projects: p.projects,
-    expiresAt: p.expiresAt, scopeSha256: p.scopeSha256, releaseTag: g.tag, changed: g.changed.length,
+    expiresAt: p.expiresAt, scopeSha256: p.scopeSha256, releaseTag: g.tag, changed: g.changed.length, ...(g.testOrigin ? { testOrigin: g.testOrigin } : {}),
     conditions: { 'independent-qa-pass': { certificate: cert.seq, certifiedBy: cert.session, qa: qs.qa.session }, 'staging-certified': { evidence: qs.stg.seq, ref: qs.stg.data.ref },
       'owner-chat-approval': { event: chat.seq, quote: chat.data.quote, ...(chat.data.sha ? { sha: chat.data.sha } : {}), ...(chat.data.condition ? { condition: chat.data.condition } : {}) } } };
   return null;
@@ -527,10 +527,24 @@ function chatApprovalFor(events, S, certSeq, isAncestor) {
 function releaseBase(repo, pc, S) {
   let originRe; let tagRe;
   try { originRe = new RegExp(pc.originPattern); tagRe = new RegExp(pc.releaseTagPattern); } catch { return { why: 'the scope config has an invalid originPattern/releaseTagPattern' }; }
-  const url = gitOk(repo, ['config', '--get', 'remote.origin.url']);
-  const origin = url.status === 0 ? url.stdout.trim() : '';
-  if (!originRe.test(origin)) return { why: 'the work order repository ' + repo + ' (origin ' + (origin || 'none') + ') is not the repository of this project (' + pc.originPattern + ')' };
-  const ls = gitOk(repo, ['ls-remote', '--tags', 'origin']);
+  if (typeof pc.originUrl !== 'string' || !originRe.test(pc.originUrl)) return { why: 'the scope config names no canonical originUrl matching its originPattern' };
+  // QA R2-F1: no url.*.insteadOf / pushInsteadOf rule (any config scope) may rewrite the origin or the canonical URL.
+  const raw = gitOk(repo, ['config', '--get', 'remote.origin.url']);
+  const rawUrl = raw.status === 0 ? raw.stdout.trim() : '';
+  const rules = gitOk(repo, ['config', '--get-regexp', '^url\\..*\\.(insteadof|pushinsteadof)$']);
+  if (rules.status !== 0 && rules.status !== 1) return { why: 'cannot read the git url rewrite rules of ' + repo + ' (refusing rather than guessing)' };
+  const rewrites = rules.status === 0 ? rules.stdout.split('\n').map((l) => l.trim()).filter(Boolean).map((l) => ({ key: l.split(' ')[0], prefix: l.slice(l.indexOf(' ') + 1) })) : [];
+  const hit = rewrites.find((r) => r.prefix && (pc.originUrl.startsWith(r.prefix) || (rawUrl && rawUrl.startsWith(r.prefix))));
+  if (hit) return { why: 'a git url rewrite rule (' + hit.key + ' ' + hit.prefix + ') would redirect the origin of ' + repo + '; remove it (a release base is read only from the canonical origin)' };
+  // The effective origin (after any rewrite) must be this project's repository.
+  const eff = gitOk(repo, ['ls-remote', '--get-url', 'origin']);
+  const origin = eff.status === 0 ? eff.stdout.trim() : '';
+  if (!originRe.test(origin) || !originRe.test(rawUrl)) return { why: 'the work order repository ' + repo + ' (origin ' + (origin || 'none') + ') is not the repository of this project (' + pc.originPattern + ')' };
+  // Tags are read from the pinned canonical URL, never through the remote name. Test-only override: see testOriginFor.
+  const t = testOriginFor(pc.originUrl);
+  if (t && t.refuse) return { why: t.refuse };
+  const target = t ? t.path : pc.originUrl;
+  const ls = gitOk(repo, ['ls-remote', '--tags', target], 60 * 1000);
   if (ls.status !== 0) return { why: 'origin could not be reached to confirm the release tags (a local tag is not trusted); retry when it is' };
   const peeled = new Map();
   for (const line of ls.stdout.split('\n')) {
@@ -546,12 +560,33 @@ function releaseBase(repo, pc, S) {
   if (anc.status !== 0) return { why: anc.status === 1 ? S.slice(0, 7) + ' does not contain the newest release ' + tag : 'cannot tell whether ' + S.slice(0, 7) + ' contains the newest release ' + tag };
   const diff = gitOk(repo, ['-c', 'core.quotepath=off', 'diff', '--name-only', '--no-renames', '-z', commit, S]);
   if (diff.status !== 0) return { why: 'cannot list the paths changed ' + tag + '..' + S.slice(0, 7) + ' (refusing rather than guessing)' };
-  return { why: null, tag, commit, changed: diff.stdout.split('\0').filter(Boolean) };
+  return { why: null, tag, commit, changed: diff.stdout.split('\0').filter(Boolean), ...(target !== pc.originUrl ? { testOrigin: target } : {}) };
 }
 
-function gitOk(repo, args) {
-  const r = spawnSync('git', args, { cwd: repo, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
-  return r.error ? { status: null, stdout: '' } : { status: r.status, stdout: r.stdout || '' };
+/**
+ * QA R2-F1 tests only: the wotest harness has no network, so it maps a canonical origin URL to a local bare repository
+ * through FORGED_DELEGATION_TEST_ORIGINS (JSON { canonicalUrl: path }). Honoured ONLY when the existing harness flag
+ * FORGED_OWNER_APPROVAL_TEST_SIGNER=1 is also set, ONLY for an absolute path inside the OS temp directory, and every
+ * use is recorded in the DEPLOYING authorization (testOrigin). It is never a config file knob, and the forged deploy
+ * gate (authoritative for forged-sports) has no such override.
+ */
+function testOriginFor(url) {
+  // Set but not honoured: refused outright (never silently falls back to the network, never redirects in production).
+  const no = { refuse: 'FORGED_DELEGATION_TEST_ORIGINS is set but not honoured (test harness only: needs FORGED_OWNER_APPROVAL_TEST_SIGNER=1 and a temp-directory path); unset it' };
+  if (!process.env.FORGED_DELEGATION_TEST_ORIGINS) return null;
+  if (process.env.FORGED_OWNER_APPROVAL_TEST_SIGNER !== '1') return no;
+  let map; try { map = JSON.parse(process.env.FORGED_DELEGATION_TEST_ORIGINS); } catch { return no; }
+  const p = map && typeof map[url] === 'string' ? map[url] : null;
+  if (!p || !path.isAbsolute(p)) return no;
+  let tmp; try { tmp = fs.realpathSync(require('os').tmpdir()); } catch { return no; }
+  let real; try { real = fs.realpathSync(p); } catch { try { real = path.join(fs.realpathSync(path.dirname(p)), path.basename(p)); } catch { return no; } }
+  return real.startsWith(tmp + path.sep) ? { path: real } : no;
+}
+
+function gitOk(repo, args, timeout) {
+  // QA R2 (QBP3): a network call has a timeout; a timed-out call has status null, which every caller treats as refused.
+  const r = spawnSync('git', args, { cwd: repo, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }, ...(timeout ? { timeout, killSignal: 'SIGKILL' } : {}) });
+  return r.error || r.signal ? { status: null, stdout: '' } : { status: r.status, stdout: r.stdout || '' };
 }
 
 /**

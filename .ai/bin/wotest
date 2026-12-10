@@ -76,7 +76,7 @@ function wo(w, args, input) {
   const si = args.indexOf('--session');
   const as = w.actAs !== undefined ? w.actAs : (si === -1 ? null : args[si + 1]);
   const r = spawnSync(process.execPath, [w.bin || WO_BIN, ...full], { encoding: 'utf8', input,
-    env: { ...process.env, AI_DIR: w.ai, AI_WORKSPACE_ROOT: w.ws, AI_SESSION_TOKEN: as ? tokenOf(as) : '' } });
+    env: { ...process.env, AI_DIR: w.ai, AI_WORKSPACE_ROOT: w.ws, AI_SESSION_TOKEN: as ? tokenOf(as) : '', ...testOriginEnv(w) } });
   let json = null; try { json = JSON.parse(r.stdout); } catch { /* */ }
   return { status: r.status, json, stdout: r.stdout, stderr: r.stderr };
 }
@@ -816,7 +816,7 @@ const DUP_VECTORS = [
 const rawToken2 = (json, key = TEST_P256.privateKey) => { const b = Buffer.from(json).toString('base64url'); return 'foa2.' + b + '.' + OA.lowS(crypto.sign('sha256', Buffer.from(OA.CONTEXT2 + b), { key, dsaEncoding: 'ieee-p1363' })).toString('base64url'); };
 const rawToken1 = (json, key = TEST_KEY.privateKey) => { const b = Buffer.from(json.replace('"v":2', '"v":1')).toString('base64url'); return 'foa1.' + b + '.' + crypto.sign(null, Buffer.from(OA.CONTEXT + b), key).toString('base64url'); };
 // QA774-F2: the scope config is identical in both repositories; forged's tests pin the same digest.
-const SCOPE_SHA256 = 'bce61887ce8fef240142b2c7cecef9daef952c87c836e5a3589d486a7458dc6c'; // WO-0774 revision: + the delegation section (QA B1/FU3 patterns)
+const SCOPE_SHA256 = 'ca5e4061e902e8409f549ba3ff9e6e75f33d18997fb14b092398b40ec9c6d785'; // WO-0774 revision: + the delegation section (QA B1/FU3 patterns)
 const token2 = (fields, key = TEST_P256.privateKey) => OA.signToken2(OA.buildPayload({ hours: 24, v: 2, ...fields }), key);
 const prodToken2 = (id, sha, extra = {}) => token2({ kind: 'APPROVE_PRODUCTION', workOrder: id, sha, project: 'p', environment: 'production', ...extra });
 const condToken = (id, baseSha, extra = {}, key) => (extra.v === 1 ? token : token2)({ kind: 'APPROVE_PRODUCTION_CONDITIONAL', workOrder: id, baseSha, project: 'p', environment: 'production', ...extra }, key);
@@ -1169,8 +1169,9 @@ const oa = (w, args, extraEnv = {}) => {
   let json = null; try { json = JSON.parse(r.stdout); } catch { /* */ }
   return { status: r.status, stdout: r.stdout, stderr: r.stderr, json };
 };
-// QA B1: release tags count only when annotated AND on origin. The test origin is a bare repository reached through the
-// SHIPPED project URL (git `insteadOf`), so the scope config's originPattern is exercised as committed.
+// QA B1: release tags count only when annotated AND on origin. The work-order repository's origin is the SHIPPED
+// canonical URL (no rewrite rules: R2-F1 refuses them); the harness maps that URL to a local bare repository with the
+// test-only FORGED_DELEGATION_TEST_ORIGINS, honoured only under FORGED_OWNER_APPROVAL_TEST_SIGNER=1 (_lifecycle.cjs testOriginFor).
 const FORGED_URL = 'https://github.com/ow320/forged.git';
 const ICON_URL = 'https://github.com/ow320/icon-badminton.git';
 function setOrigin(w, url = FORGED_URL) {
@@ -1178,14 +1179,18 @@ function setOrigin(w, url = FORGED_URL) {
   if (!fs.existsSync(bare)) execFileSync('git', ['init', '--bare', '-q', bare]);
   spawnSync('git', ['remote', 'remove', 'origin'], { cwd: w.repo, stdio: 'ignore' });
   execFileSync('git', ['remote', 'add', 'origin', url], { cwd: w.repo });
-  execFileSync('git', ['config', 'url.' + bare + '.insteadOf', url], { cwd: w.repo });
+  w.bare = bare;
+  w.testOrigins = { ...(w.testOrigins || {}), [url]: bare };
+}
+function testOriginEnv(w) {
+  return w.testOrigins ? { FORGED_OWNER_APPROVAL_TEST_SIGNER: '1', FORGED_DELEGATION_TEST_ORIGINS: JSON.stringify(w.testOrigins) } : {};
 }
 const hasOrigin = (w) => spawnSync('git', ['config', '--get', 'remote.origin.url'], { cwd: w.repo }).status === 0;
 /** opts: annotated (default true), push (default true) */
 function tagRelease(w, name = 'prod/forged-sports/20261201T000000Z', at = 'HEAD', opts = {}) {
   if (!hasOrigin(w)) setOrigin(w);
   execFileSync('git', ['tag', ...(opts.annotated === false ? [] : ['-a', '-m', 'release ' + name]), name, at], { cwd: w.repo, env: gitEnv });
-  if (opts.push !== false) execFileSync('git', ['push', '-q', 'origin', 'refs/tags/' + name], { cwd: w.repo, env: gitEnv, stdio: 'ignore' });
+  if (opts.push !== false) execFileSync('git', ['push', '-q', w.bare, 'refs/tags/' + name], { cwd: w.repo, env: gitEnv, stdio: 'ignore' });
 }
 /**
  * A routine release under the delegation: the last release is tagged, the fix S is made, independently certified
@@ -1236,7 +1241,7 @@ c('D1 a routine release under the standing delegation (QA PASS + staging for the
 });
 c('D1b the DEPLOYING transition prints the delegation audit (projects, expiry, conditions, chat words as evidence)', (w) => {
   const f = delegationFlow(w);
-  const r = spawnSync(process.execPath, [WO_BIN, 'transition', f.id, '--to', 'DEPLOYING', '--session', C, '--approval', String(f.decision), ...FSEP], { encoding: 'utf8', env: { ...process.env, AI_DIR: w.ai, AI_WORKSPACE_ROOT: w.ws, AI_SESSION_TOKEN: tokenOf(C) } });
+  const r = spawnSync(process.execPath, [WO_BIN, 'transition', f.id, '--to', 'DEPLOYING', '--session', C, '--approval', String(f.decision), ...FSEP], { encoding: 'utf8', env: { ...process.env, AI_DIR: w.ai, AI_WORKSPACE_ROOT: w.ws, AI_SESSION_TOKEN: tokenOf(C), ...testOriginEnv(w) } });
   return r.status === 0 && /authorized by DELEGATE_PRODUCTION_RELEASES/.test(r.stdout) && /standing release delegation: projects forged-sports · valid until/.test(r.stdout) &&
     /owner chat approval \(evidence, not authority\): event \d+ "Approved"/.test(r.stdout);
 });
@@ -1495,6 +1500,43 @@ c('D26 QA-N1 revocation entries need an ISO time in a plausible range and exactl
     '{"at":"2026-12-10T00:00:00Z","all":"true"}', '{"at":"2026-12-10T00:00:00Z","all":true,"nonce":"' + 'a'.repeat(32) + '"}', '{"at":"2026-12-10T00:00:00Z","nonce":"' + 'A'.repeat(32) + '"}', '[1]', 'null'];
   const good = ['{"at":"2026-12-10T00:00:00Z","all":true}', '{"at":"2026-12-10T00:00:00.123Z","nonce":"' + 'a'.repeat(32) + '","reason":"x"}'];
   return bad.every((t) => OA.parseDelegationRevocations(t).problem) && good.every((t) => !OA.parseDelegationRevocations(t).problem);
+});
+
+c('D27 QA-R2-F1 a url insteadOf rule (local or via GIT_CONFIG env), set-url to a fake origin, and the override without the harness flag are all refused; an unreachable origin fails closed', (w) => {
+  const f = delegationFlow(w, { files: { 'packages/payment-providers/stripe.ts': 'money change' } });
+  const den = /packages\/payment-providers\/stripe.ts is in the denied class financial/;
+  const fake = path.join(w.ws, 'fake.git'); execFileSync('git', ['init', '--bare', '-q', fake]);
+  execFileSync('git', ['tag', '-a', '-m', 'planted', 'prod/forged-sports/20261209T000000Z', f.S], { cwd: w.repo, env: gitEnv });
+  execFileSync('git', ['push', '-q', fake, 'refs/tags/prod/forged-sports/20261209T000000Z'], { cwd: w.repo, env: gitEnv, stdio: 'ignore' });
+  const base = deployingFs(w, f.id, f.decision);
+  execFileSync('git', ['config', 'url.' + fake + '.insteadOf', FORGED_URL], { cwd: w.repo });
+  const local = deployingFs(w, f.id, f.decision);
+  execFileSync('git', ['config', '--unset-all', 'url.' + fake + '.insteadOf'], { cwd: w.repo });
+  const saved = process.env.GIT_CONFIG_COUNT;
+  Object.assign(process.env, { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'url.' + fake + '.pushInsteadOf', GIT_CONFIG_VALUE_0: 'https://github.com/' });
+  const envRule = deployingFs(w, f.id, f.decision);
+  delete process.env.GIT_CONFIG_COUNT; delete process.env.GIT_CONFIG_KEY_0; delete process.env.GIT_CONFIG_VALUE_0; if (saved !== undefined) process.env.GIT_CONFIG_COUNT = saved;
+  execFileSync('git', ['remote', 'set-url', 'origin', fake], { cwd: w.repo });
+  const setUrl = deployingFs(w, f.id, f.decision);
+  execFileSync('git', ['remote', 'set-url', 'origin', FORGED_URL], { cwd: w.repo });
+  const keep = w.testOrigins;
+  w.testOrigins = { [FORGED_URL]: path.join(w.ws, 'missing.git') };
+  const unreachable = deployingFs(w, f.id, f.decision);
+  w.testOrigins = keep;
+  const r = spawnSync(process.execPath, [WO_BIN, 'transition', f.id, '--to', 'DEPLOYING', '--session', C, '--approval', String(f.decision), ...FSEP, '--json'], { encoding: 'utf8',
+    env: { ...process.env, AI_DIR: w.ai, AI_WORKSPACE_ROOT: w.ws, AI_SESSION_TOKEN: tokenOf(C), FORGED_DELEGATION_TEST_ORIGINS: JSON.stringify(keep) } });
+  return refused(base, den) && refused(local, /a git url rewrite rule \(url\..*\.insteadof https:\/\/github.com\/ow320\/forged.git\) would redirect the origin/) &&
+    refused(envRule, /a git url rewrite rule \(url\..*\.pushinsteadof https:\/\/github.com\/\) would redirect/) && refused(setUrl, /is not the repository of this project/) &&
+    refused(unreachable, /origin could not be reached/) && r.status === 6 && /FORGED_DELEGATION_TEST_ORIGINS is set but not honoured/.test(r.stdout);
+});
+c('D28 QA-R2-F1 the test origin override is recorded in the authorization and refused outside the temp directory', (w) => {
+  const f = delegationFlow(w);
+  const keep = w.testOrigins;
+  w.testOrigins = { [FORGED_URL]: '/etc' };
+  const outside = deployingFs(w, f.id, f.decision);
+  w.testOrigins = keep;
+  const ok = deployingFs(w, f.id, f.decision);
+  return refused(outside, /FORGED_DELEGATION_TEST_ORIGINS is set but not honoured/) && ok.status === 0 && typeof ok.json.event.data.authorization.testOrigin === 'string';
 });
 
 // Lesson turned into a check (WO-0717: three repair rounds were caused by test

@@ -782,7 +782,9 @@ mechanically.
   - an independent QA PASS for exactly the certified sha S, with the conditional-approval QA-assignment rules, and not
     overturned: no open finding, and no FAIL certificate or FAIL review for S (conditional approvals too);
   - staging evidence for exactly S is cited by the move to AWAITING_PRODUCTION_APPROVAL;
-  - the work order's `--repo` is P's repository: its `remote.origin.url` matches `delegation.projects.<P>.originPattern`;
+  - the work order's `--repo` is P's repository: its effective origin (`git ls-remote --get-url origin`) and raw
+    `remote.origin.url` match `delegation.projects.<P>.originPattern`. No `url.*.insteadOf` or `pushInsteadOf` rule,
+    in any config scope, may rewrite them. Tags are read from the pinned `originUrl`, never from the remote name;
   - S contains, and is not, P's newest release: the newest tag that matches the strict `releaseTagPattern`, is annotated
     and is confirmed on origin (rc, candidate, lightweight and local-only tags never count);
   - no path changed since that tag is in a deny class;

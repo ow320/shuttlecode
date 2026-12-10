@@ -145,17 +145,19 @@
     }
   },
   "delegation": {
-    "about": "WO-0774 standing release delegation (DELEGATE_PRODUCTION_RELEASES). A delegation names projects from this list only; 'forged-all' expands to forgedAll. Each project names its repository (originPattern: the raw remote.origin.url of the work order's --repo must match, so a work order in one repository cannot be released as another project) and its release tags (releaseTagPattern: anchored; capture group 1 sorts chronologically). A delegated release is diffed against the newest tag that matches the pattern, is ANNOTATED and is CONFIRMED ON ORIGIN (rc/candidate tags, lightweight tags and local-only tags never qualify); nothing changed since it may be in a denied class above, and a release whose base is the candidate itself is refused. Adding a project (or changing anything in this file) is a security-control change: it changes this file's sha256, which every delegation signs, so every existing delegation stops authorizing until the Owner signs a new one. To add a project: add an entry under 'projects' and to 'forgedAll' through a work order, ship it with a per-release APPROVE_PRODUCTION token, then the Owner re-signs the delegation.",
+    "about": "WO-0774 standing release delegation (DELEGATE_PRODUCTION_RELEASES). A delegation names projects from this list only; 'forged-all' expands to forgedAll. Each project names its repository: originUrl is the canonical URL the release tags are read from (git ls-remote <originUrl>, never the remote name), and the work order's --repo must have an effective origin URL (git ls-remote --get-url origin) matching originPattern, with no url.*.insteadOf/pushInsteadOf rule that would rewrite either, so a work order in one repository cannot be released as another project and a local rule cannot redirect the lookup and its release tags (releaseTagPattern: anchored; capture group 1 sorts chronologically). A delegated release is diffed against the newest tag that matches the pattern, is ANNOTATED and is CONFIRMED ON ORIGIN (rc/candidate tags, lightweight tags and local-only tags never qualify); nothing changed since it may be in a denied class above, and a release whose base is the candidate itself is refused. Adding a project (or changing anything in this file) is a security-control change: it changes this file's sha256, which every delegation signs, so every existing delegation stops authorizing until the Owner signs a new one. To add a project: add an entry under 'projects' and to 'forgedAll' through a work order, ship it with a per-release APPROVE_PRODUCTION token, then the Owner re-signs the delegation.",
     "forgedAll": [
       "forged-sports",
       "icon-badminton"
     ],
     "projects": {
       "forged-sports": {
+        "originUrl": "https://github.com/ow320/forged.git",
         "originPattern": "^(https://github\\.com/|git@github\\.com:)ow320/forged(\\.git)?$",
         "releaseTagPattern": "^prod/forged-sports/(\\d{8}T\\d{6}Z)$"
       },
       "icon-badminton": {
+        "originUrl": "https://github.com/ow320/icon-badminton.git",
         "originPattern": "^(https://github\\.com/|git@github\\.com:)ow320/icon-badminton(\\.git)?$",
         "releaseTagPattern": "^wo\\d{4}-production-(\\d{8})$"
       }
