@@ -677,6 +677,8 @@ function pinnedFirestoreProblems(repo, S, project) {
     if (!e || typeof e !== 'object' || Array.isArray(e)) { out.push(pin.config + ' has a firestore entry that is not an object'); continue; }
     const db = e.database !== undefined ? ' (database ' + JSON.stringify(e.database) + ')' : '';
     if (typeof e.indexes !== 'string' || !e.indexes) { out.push(pin.config + ' has a firestore entry' + db + ' with no indexes path, not the pinned ' + pin.indexes.join(', ')); continue; }
+    // QA N1: path.posix.join would strip a leading "/", but firebase-tools reads an absolute path from the filesystem root.
+    if (path.posix.isAbsolute(e.indexes)) { out.push(pin.config + ' deploys Firestore indexes' + db + ' from the absolute path ' + e.indexes + ', not the pinned ' + pin.indexes.join(', ')); continue; }
     const p = path.posix.normalize(path.posix.join(path.posix.dirname(pin.config), e.indexes));
     if (!pin.indexes.includes(p)) out.push(pin.config + ' deploys Firestore indexes' + db + ' from ' + p + ', not the pinned ' + pin.indexes.join(', '));
   }

@@ -1802,7 +1802,7 @@ c('D46 WO-0804 QA B1 V1: the pointer form ("firestore": "fs.json", which firebas
   return refused(r1, /firebase\.json uses the pointer form \(\\"firestore\\": \\"fs\.json\\"\)/) && refused(r2, /TTL policy changes since .*\(payments\.createdAt\)/) &&
     refused(r3, /deploy\/p\.json points firestore at \.\.\/nowhere\.json, which is not a tracked file/);
 });
-c('D47 WO-0804 QA B1 pinned Firestore configs: unreadable, no firestore entry, an entry with no indexes, another indexes path (one of two databases), an unknown project are refused; the committed forged, League, Growth and ICON configs pass', (w) => {
+c('D47 WO-0804 QA B1 pinned Firestore configs: unreadable, no firestore entry, an entry with no indexes, another indexes path (one of two databases), an absolute indexes path (QA N1), an unknown project are refused; the committed forged, League, Growth and ICON configs pass', (w) => {
   const LC = require('./_lifecycle.cjs');
   const at = (files) => commitFiles(w, files);
   const P = (S, proj) => LC.pinnedFirestoreProblems(w.repo, S, proj).join('; ');
@@ -1819,6 +1819,8 @@ c('D47 WO-0804 QA B1 pinned Firestore configs: unreadable, no firestore entry, a
     [P(at({ 'firebase.json': '{"hosting":{}}' }), 'forged-sports'), /has no firestore entry/],
     [P(at({ 'firebase.json': '{"firestore":{"rules":"r"}}' }), 'forged-sports'), /with no indexes path/],
     [P(w.head(), 'some-project'), /some-project has no pinned Firestore deploy config/],
+    [P(at({ 'firebase.json': JSON.stringify({ firestore: { indexes: '/infra/firestore.indexes.json' } }) }), 'forged-sports'), /from the absolute path \/infra\/firestore\.indexes\.json, not the pinned/],
+    [P(at({ 'infra/league/firebase.json': JSON.stringify({ firestore: { indexes: '/firestore.indexes.json' } }) }), 'forged-league-production'), /from the absolute path \/firestore\.indexes\.json/],
   ];
   // The real committed configs (when the repositories are present in this workspace).
   const real = [];
