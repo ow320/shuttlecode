@@ -1727,15 +1727,16 @@ c('D41 WO-0804 QA R2 a non-firebase-named config naming ../idx.txt (new, or alre
   for (const x of [w2, w3]) fs.rmSync(x.ws, { recursive: true, force: true });
   return refused(r1, /TTL policy changes since .*\(payments\.createdAt\)/) && refused(r2, /TTL policy changes since .*\(payments\.createdAt\)/) && r3.status === 0;
 });
-c('D42 WO-0804 a changed .ts/.md that only mentions a ttl: key or an unrelated \\u escape passes the delegation; unparseable text containing fieldOverrides, or a \\u-escaped fieldOverrides holding TTL, still refuses', (w) => {
+c('D42 WO-0804 a changed .ts/.md that only mentions a ttl: key or an unrelated \\u escape passes the delegation; unparseable non-source text containing fieldOverrides, or a \\u-escaped fieldOverrides holding TTL, still refuses (WO-0809: markdown mentioning fieldOverrides passes)', (w) => {
   const f = icFlow(w, { beforeTag: icBase, ...pr({ 'functions/src/memberDirectoryModel.ts': 'export const cache = { ttl: 300, dash: "\\u2014" };\n', 'docs/DEPLOYMENT.md': 'Set `ttl: true` only with a signed TTL decision.\n' }) });
   const ok = icRelease(w, f);
-  const w2 = world(); const g = icFlow(w2, { beforeTag: icBase, ...pr({ 'docs/notes.md': 'fieldOverrides with a ttl policy go in the indexes file\n' }) }); const no = icRelease(w2, g);
+  const w2 = world(); const g = icFlow(w2, { beforeTag: icBase, ...pr({ 'docs/notes.txt': 'fieldOverrides with a ttl policy go in the indexes file\n' }) }); const no = icRelease(w2, g);
+  const w4 = world(); const k = icFlow(w4, { beforeTag: icBase, ...pr({ 'docs/notes.md': 'fieldOverrides with a ttl policy go in the indexes file\n' }) }); const md = icRelease(w4, k);
   // A TTL policy spelled with \u escapes ("\u0066ieldOverrides") is decoded and still caught.
   const w3 = world(); const h = icFlow(w3, { beforeTag: icBase, ...pr({ 'data/x.txt': '{"\\u0066ieldOverrides":[{"collectionGroup":"payments","fieldPath":"createdAt","ttl":true}]}' }) }); const esc = icRelease(w3, h);
-  for (const x of [w2, w3]) fs.rmSync(x.ws, { recursive: true, force: true });
-  return ok.status === 0 && ok.json.event.data.authorization.ttl.changes.length === 0 && refused(no, /docs\/notes\.md could hold a Firestore TTL policy/) &&
-    refused(esc, /TTL policy changes since .*\(payments\.createdAt\)/);
+  for (const x of [w2, w3, w4]) fs.rmSync(x.ws, { recursive: true, force: true });
+  return ok.status === 0 && ok.json.event.data.authorization.ttl.changes.length === 0 && refused(no, /docs\/notes\.txt could hold a Firestore TTL policy/) &&
+    refused(esc, /TTL policy changes since .*\(payments\.createdAt\)/) && md.status === 0;
 });
 // WO-0804 QA T1: firebase-tools' cjson 0.3.3 treats any `"` after a backslash as escaped, so `"x\\"` leaves it "in a string"
 // and it strips "comments" inside real strings. The lifecycle reads with an exact port and a string-aware reader; they must agree.
@@ -1852,6 +1853,67 @@ c('D39 WO-0804 QA F2 data migrations and backfills are a destructive class the d
   const r3 = deployingFs(w, f.id, exact);
   return refused(r1, /fooBackfill\.ts is in the destructive class migrations \(data migration\/backfill\)/) && /owner-approve production --work-order/.test(r1.stdout) &&
     refused(r2, /functions\/migrations\/001-split\.ts is in the destructive class migrations/) && r3.status === 0;
+});
+
+// ---- WO-0809: the destructive name class counts only what the project deploys; the TTL content rule reads only what firebase-tools can load ----
+const runFlow = (flow, release, opts) => { const wx = world(); try { const f = flow(wx, opts); return release(wx, f); } finally { fs.rmSync(wx.ws, { recursive: true, force: true }); } };
+const gcRelease = (wx, f) => deployingFs(wx, f.id, f.decision);
+// The WO-0808 false positive: Property Management, Growth and League trees, docs markdown, QA reports and tests named *migrat*/*backfill*.
+const WO0808_FILES = ['apps/property-management/src/migration/importLegacy.ts', 'packages/property-management-server/src/migration/run.ts', 'packages/property-management/src/migration/schema.ts',
+  'packages/growth-server/src/migrate.ts', 'packages/growth/src/backfillLeads.ts', 'scripts/property-management/migrate-store.mjs', 'scripts/growth/migrate-mailbox-keys.mjs',
+  'scripts/league/discovery-backfill.mjs', 'packages/league-server/src/identity-migration.ts', 'infra/property-management-migrate.test.ts', 'infra/qa-wo0311-migrate.test.ts',
+  'infra/property-management/migrate-store.emulator.test.ts', 'docs/property-management/MIGRATION.md', 'qa/reports/wo0808/migration-evidence.md'];
+c('D49 WO-0809 forged-sports: migration/backfill names in the PM, Growth and League trees, docs markdown, QA reports and tests (the WO-0808 false positive) pass the delegation and are recorded; a migration in apps/web or functions, or a backfill-named docs script, still refuses', (w) => {
+  const f = delegationFlow(w, { files: { ...Object.fromEntries(WO0808_FILES.map((x) => [x, 'x'])), 'apps/web/app/page.tsx': 'page' } });
+  const ok = gcRelease(w, f);
+  const a = ok.json && ok.json.event.data.authorization;
+  const files = (extra) => ({ files: { ...Object.fromEntries(WO0808_FILES.map((x) => [x, 'x'])), ...extra } });
+  const web = runFlow(delegationFlow, gcRelease, files({ 'apps/web/lib/migrations/001-split.ts': 'x' }));
+  const fn = runFlow(delegationFlow, gcRelease, files({ 'functions/src/memberBackfill.ts': 'x' }));
+  const pkg = runFlow(delegationFlow, gcRelease, files({ 'packages/domain/src/migrateBookings.ts': 'x' }));
+  const docScript = runFlow(delegationFlow, gcRelease, files({ 'docs/runbooks/backfill.mjs': 'x' }));
+  if (ok.status !== 0) console.log('        D49: ' + (ok.stdout || '').slice(0, 400));
+  const only = (r, p) => refused(r, new RegExp(p + ' is in the destructive class migrations')) && !/apps\/property-management|packages\/growth-server|docs\/property-management/.test(r.stdout);
+  return ok.status === 0 && a.destructiveNotCounted.length === WO0808_FILES.length && WO0808_FILES.every((x) => a.destructiveNotCounted.includes(x)) && !a.destructiveNotCounted.includes('apps/web/app/page.tsx') &&
+    only(web, 'apps/web/lib/migrations/001-split\\.ts') && only(fn, 'functions/src/memberBackfill\\.ts') && only(pkg, 'packages/domain/src/migrateBookings\\.ts') && only(docScript, 'docs/runbooks/backfill\\.mjs');
+});
+c('D50 WO-0809 icon-badminton (single product): another product\'s tree name still refuses; a backfill script under scripts/ refuses; its test, docs markdown and QA reports pass', (w) => {
+  const f = icFlow(w, { files: { 'scripts/memberBackfill.test.mjs': 'x', 'docs/MIGRATION.md': 'x', 'qa/reports/wo0815/backfill.txt': 'x', 'src/app/page.tsx': 'x' } });
+  const ok = icRelease(w, f);
+  const sc = runFlow(icFlow, icRelease, { files: { 'scripts/memberBackfill.mjs': 'x' } });
+  const pm = runFlow(icFlow, icRelease, { files: { 'apps/property-management/migration/x.ts': 'x' } });
+  return ok.status === 0 && ok.json.event.data.authorization.destructiveNotCounted.length === 3 && refused(sc, /scripts\/memberBackfill\.mjs is in the destructive class migrations/) &&
+    refused(pm, /apps\/property-management\/migration\/x\.ts is in the destructive class migrations/);
+});
+c('D51 WO-0809 the per-project destructive scope: League and Growth skip each other and PM, never forged-sports trees; globs are case-sensitive; tests, docs markdown and QA reports are skipped everywhere; docs code is counted', () => {
+  const LC = require('./_lifecycle.cjs');
+  const cnt = (p, f) => LC.destructiveScope([f], p).counted.length === 1;
+  const expectTrees = { 'property-management': ['apps/property-management/**', 'packages/property-management*/**', 'scripts/property-management/**', 'infra/property-management/**'],
+    growth: ['apps/growth*/**', 'packages/growth*/**', 'scripts/growth/**', 'infra/growth/**'], league: ['apps/league*/**', 'packages/league*/**', 'scripts/league/**', 'infra/league/**'] };
+  return JSON.stringify(LC.DESTRUCTIVE_PRODUCT_TREES) === JSON.stringify(expectTrees) && JSON.stringify(LC.DESTRUCTIVE_NOT_DEPLOYED) === JSON.stringify(['docs/**/*.md', 'qa/reports/**']) &&
+    JSON.stringify(LC.DESTRUCTIVE_EXCLUDED_PRODUCTS) === JSON.stringify({ 'forged-sports': ['property-management', 'growth', 'league'], 'forged-league-production': ['property-management', 'growth'], 'oscar-web-studio': ['property-management', 'league'] }) &&
+    !cnt('forged-league-production', 'packages/growth-server/src/migrate.ts') && !cnt('forged-league-production', 'apps/property-management/migration/x.ts') &&
+    cnt('forged-league-production', 'scripts/league/discovery-backfill.mjs') && cnt('forged-league-production', 'packages/domain/src/migrate.ts') && cnt('forged-league-production', 'apps/web/migrations/1.ts') &&
+    !cnt('oscar-web-studio', 'scripts/league/discovery-backfill.mjs') && cnt('oscar-web-studio', 'scripts/growth/migrate-mailbox-keys.mjs') && cnt('oscar-web-studio', 'functions/src/backfill.ts') &&
+    cnt('forged-sports', 'Apps/Property-Management/migrate.ts') && cnt('forged-sports', 'DOCS/MIGRATION.md') && cnt('forged-sports', 'docs/backfill.mjs') && cnt('forged-sports', 'apps/web/docs/MIGRATION.md') &&
+    !cnt('forged-sports', 'functions/src/migrate.test.ts') && !cnt('forged-sports', 'apps/web/migrate.spec.tsx') && !cnt('icon-badminton', 'qa/reports/x/backfill.mjs') &&
+    cnt('icon-badminton', 'scripts/league/backfill.mjs') && cnt('icon-badminton', 'functions/src/migrate.test-helpers.ts') && cnt('nope', 'apps/growth/migrate.ts');
+});
+c('D52 WO-0809 TTL content rule: the ICON gate .mjs and its test mentioning fieldOverrides (the WO-0815 false positive) and a .ts mentioning it pass; a TTL in the indexes file, in a .json the pinned config is changed to name, in a source-named file a changed config names, or behind a config only firebase-tools can read, still refuses', (w) => {
+  const gate = '// reads firebase.json: fieldOverrides[].ttl needs a signed TTL decision\nconst fo = j.fieldOverrides || [];\n';
+  const f = icFlow(w, { beforeTag: icBase, ...pr({ 'scripts/production-approval-gate.mjs': gate, 'scripts/production-approval-gate.test.mjs': 'it("ttl", () => { fieldOverrides: [{ ttl: true }] })\n', 'functions/src/ttl.ts': 'export const k = "fieldOverrides";\n' }) });
+  const ok = icRelease(w, f);
+  const idx = runFlow(icFlow, icRelease, { beforeTag: icBase, ...pr({ 'firestore.indexes.json': IDX_TTL1 }) });
+  const pinned = runFlow(icFlow, icRelease, { beforeTag: icBase, ...pr({ 'firebase.json': FBJ('infra/ttl.json'), 'infra/ttl.json': IDX_TTL1 }) });
+  const named = runFlow(icFlow, icRelease, { beforeTag: icBase, ...pr({ 'deploy/prod.json': JSON.stringify({ firestore: { indexes: '../idx.mjs' } }), 'idx.mjs': IDX_TTL1 }) });
+  const quirk = runFlow(icFlow, icRelease, { beforeTag: icBase, ...pr({ 'deploy/prod.js': '{"note":"x\\\\","firestore":{"indexes":"../idx.mjs"},"k/**/x":1}', 'idx.mjs': IDX_TTL1 }) });
+  const gc = runFlow(delegationFlow, gcRelease, { files: { 'infra/firestore.indexes.json': IDX_TTL1 } });
+  const gcTs = runFlow(delegationFlow, gcRelease, { files: { 'packages/server/src/ttl.ts': 'const x = { fieldOverrides: [ { ttl: true } ] ' } });
+  if (ok.status !== 0) console.log('        D52: ' + (ok.stdout || '').slice(0, 400));
+  return ok.status === 0 && ok.json.event.data.authorization.ttl.changes.length === 0 &&
+    refused(idx, /TTL policy changes since .*\(payments\.createdAt\)/) && refused(pinned, /firebase\.json deploys Firestore indexes from infra\/ttl\.json, not the pinned firestore\.indexes\.json/) &&
+    refused(named, /TTL policy changes since .*\(payments\.createdAt\)/) && refused(quirk, /deploy\/prod\.js cannot be parsed/) &&
+    refused(gc, /TTL policy changes since .*\(payments\.createdAt\)/) && gcTs.status === 0;
 });
 
 // Lesson turned into a check (WO-0717: three repair rounds were caused by test
