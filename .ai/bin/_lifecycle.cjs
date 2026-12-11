@@ -520,7 +520,11 @@ function checkDelegation(st, events, bySeq, req, data, appr, cert) {
   const g = releaseBase(st.repo, pc, S);
   if (g.why) return fallback(g.why);
   // WO-0804 QA F2: data migrations and backfills are destructive-capable: never under the delegation.
-  const destructive = OA.destructiveProblems(g.changed, configs, req.project);
+  // WO-0809: counted over the paths this project deploys or runs (another product's tree in the forged monorepo,
+  // docs markdown, QA reports and test files never run in this project's deploy); everything else still counts.
+  const dscope = destructiveScope(g.changed, req.project);
+  const destructive = OA.destructiveProblems(dscope.counted, configs, req.project);
+  const destructiveNotCounted = dscope.notCounted.filter((f) => OA.destructiveProblems([f], configs, req.project).length);
   if (destructive.length) return fallback('a destructive change since ' + g.tag + ' needs a per-release Owner approval: ' + destructive.join('; '));
   // WO-0804 QA F1: a Firestore TTL policy bulk-deletes production data. Checked HERE (the release does not ship this
   // code, so it cannot drop the check together with the change), between the release base and S, over every indexes
@@ -528,7 +532,7 @@ function checkDelegation(st, events, bySeq, req, data, appr, cert) {
   // WO-0804 QA B1: the project deploys Firestore indexes only from its pinned config and file(s) (the forged design).
   const pin = pinnedFirestoreProblems(st.repo, S, req.project);
   if (pin.length) return fallback('the Firestore deploy config is not the pinned one, so the deployed indexes (and any TTL policy) cannot be bounded: ' + pin.join('; '));
-  const ttl = ttlChangesBetween(st.repo, g.commit, S, g.changed);
+  const ttl = ttlChangesBetween(st.repo, g.commit, S, g.changed, req.project);
   if (ttl.why) return fallback(ttl.why);
   let ttlApproval = null;
   if (ttl.changes.length) {
@@ -541,6 +545,7 @@ function checkDelegation(st, events, bySeq, req, data, appr, cert) {
   data.approvalSeq = appr.seq;
   data.authorization = { kind: p.kind, keyId: auth.keyId, nonce: p.nonce, releaseSha: S, project: req.project, environment: req.environment, projects: p.projects,
     expiresAt: p.expiresAt, scopeSha256: p.scopeSha256, releaseTag: g.tag, changed: g.changed.length,
+    ...(destructiveNotCounted.length ? { destructiveNotCounted } : {}),
     ttl: { indexFiles: ttl.files, changes: ttl.changes, ...(ttlApproval ? { approval: ttlApproval } : {}), ...(ttl.unresolved.length ? { unresolved: ttl.unresolved } : {}) },
     conditions: { 'independent-qa-pass': { certificate: cert.seq, certifiedBy: cert.session, qa: qs.qa.session, independence: qs.independence, financialImpact, securityImpact }, 'staging-certified': { evidence: qs.stg.seq, ref: qs.stg.data.ref },
       'owner-chat-approval': { event: chat.seq, quote: chat.data.quote, ...(chat.data.sha ? { sha: chat.data.sha } : {}), ...(chat.data.condition ? { condition: chat.data.condition } : {}) } } };
@@ -656,6 +661,46 @@ const FIRESTORE_PINS = Object.freeze({
   'forged-league-production': Object.freeze({ config: 'infra/league/firebase.json', indexes: Object.freeze(['infra/league/firestore.indexes.json']) }),
   'oscar-web-studio': Object.freeze({ config: 'infra/growth/firebase.deploy.json', indexes: Object.freeze(['infra/growth/firestore.indexes.json']) }),
 });
+
+/**
+ * WO-0809: the destructive class (data migrations/backfills, by file NAME) is counted over the paths a project deploys
+ * or runs. The forged monorepo holds several products; each product's tree is listed here, and a delegable forged
+ * project does not count the trees of the products it does not deploy (forged-sports deploys apps/web, functions,
+ * sites and the shared packages; League builds packages/domain, league, league-server, rankings; Growth builds
+ * packages/growth, growth-server; none imports another product's tree; checked 2026-12-11). Every project also skips
+ * docs markdown, QA reports and test files (*.test.*, *.spec.*): none runs in a deploy. Everything else still counts
+ * (an unknown project gets only the common skip). Globs are case-SENSITIVE (a path in any other case still counts).
+ * Mirrored by forged scripts/deploy/release-approval.mjs (DESTRUCTIVE_PRODUCT_TREES / destructiveScope).
+ */
+const DESTRUCTIVE_PRODUCT_TREES = Object.freeze({
+  'property-management': Object.freeze(['apps/property-management/**', 'packages/property-management*/**', 'scripts/property-management/**', 'infra/property-management/**']),
+  growth: Object.freeze(['apps/growth*/**', 'packages/growth*/**', 'scripts/growth/**', 'infra/growth/**']),
+  league: Object.freeze(['apps/league*/**', 'packages/league*/**', 'scripts/league/**', 'infra/league/**']),
+});
+const DESTRUCTIVE_EXCLUDED_PRODUCTS = Object.freeze({
+  'forged-sports': Object.freeze(['property-management', 'growth', 'league']),
+  'forged-league-production': Object.freeze(['property-management', 'growth']),
+  'oscar-web-studio': Object.freeze(['property-management', 'league']),
+});
+const DESTRUCTIVE_NOT_DEPLOYED = Object.freeze(['docs/**/*.md', 'qa/reports/**']);
+const TEST_FILE = /\.(?:test|spec)\.[^/]+$/;
+const exactGlobRe = (g) => new RegExp(globRe(g).source, 's');
+/** @returns {{ counted: string[], notCounted: string[] }} */
+function destructiveScope(changed, project) {
+  const globs = [...DESTRUCTIVE_NOT_DEPLOYED, ...(DESTRUCTIVE_EXCLUDED_PRODUCTS[project] || []).flatMap((k) => DESTRUCTIVE_PRODUCT_TREES[k])].map(exactGlobRe);
+  const counted = []; const notCounted = [];
+  for (const f of changed) (TEST_FILE.test(f) || globs.some((r) => r.test(f)) ? notCounted : counted).push(f);
+  return { counted, notCounted };
+}
+/**
+ * WO-0809: the TTL content rule reads a changed file only if firebase-tools could load it as a Firestore config or
+ * indexes file for the project: anything but a source/markdown file (fail closed: .json, .jsonc, .txt, no extension...
+ * all stay in scope), plus, whatever its extension, the pinned config and indexes file(s) and every path any config
+ * names (an indexes path or a firestore pointer target, at the base or at S). firebase-tools reads JSON only from a
+ * config it is given; the pin refuses a pinned config naming any other path, and the deployed-set rule reads every
+ * file any changed config names.
+ */
+const TTL_SOURCE_EXT = /\.(?:js|mjs|cjs|jsx|ts|mts|cts|tsx|sh|md)$/i;
 /**
  * WO-0804 QA B1: the pinned config at S, read as firebase-tools reads it, must have a firestore entry (object or list,
  * never the string pointer form) whose every entry names a pinned indexes file. @returns {string[]} problems
@@ -700,7 +745,14 @@ function firestoreConfigsAt(repo, commit, extra) {
   for (const f of configs) {
     const text = gitShow(repo, commit, f);
     if (text === null) continue; // WO-0804 QA B1: no binary/NUL skip (cjson strips a NUL inside a comment)
-    let cfg; try { cfg = cjsonParse(text); } catch (e) { if (isFirebase(f)) problems.push({ file: f, why: f + ' cannot be parsed (' + e.message + ')' }); continue; }
+    let cfg; try { cfg = cjsonParse(text); } catch (e) {
+      // WO-0809: firebase-tools can be given any file as its config (-c); one that firebase-tools reads as a config with
+      // a firestore entry but the string-aware reader cannot confirm is a problem (the TTL content rule no longer reads
+      // source files, so the indexes file such a config names must be found here).
+      let exact = null; try { exact = JSON.parse(cjsonDecommentExact(String(text).replace(/\uFEFF/g, ''))); } catch { /* not a config firebase-tools can read */ }
+      if (isFirebase(f) || (exact && typeof exact === 'object' && !Array.isArray(exact) && exact.firestore !== undefined)) problems.push({ file: f, why: f + ' cannot be parsed (' + e.message + ')' });
+      continue;
+    }
     let fsCfg = cfg && typeof cfg === 'object' ? cfg.firestore : undefined;
     // WO-0804 QA B1 (V1): firebase-tools Config.materialize loads a string `firestore` as a .json file (resolved against the
     // config's directory) and unwraps a single { firestore: ... } key.
@@ -737,7 +789,7 @@ function gitShow(repo, commit, f) { const r = gitOk(repo, ['show', commit + ':' 
  * untracked path; a changed indexes file that cannot be parsed. Older such problems are recorded only.
  * @returns {{ why: string } | { why: null, files: string[], changes: string[], unresolved: string[] }}
  */
-function ttlChangesBetween(repo, base, S, changed) {
+function ttlChangesBetween(repo, base, S, changed, project) {
   const A = firestoreConfigsAt(repo, base, changed); const B = firestoreConfigsAt(repo, S, changed);
   if (A.error || B.error) return { why: 'cannot read the Firestore indexes (' + (A.error || B.error) + '); a TTL policy change cannot be ruled out (refusing rather than guessing)' };
   const moved = new Set(changed);
@@ -747,7 +799,11 @@ function ttlChangesBetween(repo, base, S, changed) {
   const addDiff = (ka, kb) => { const sa = new Set(ka); const sb = new Set(kb); for (const k of [...sa, ...sb]) if (sa.has(k) !== sb.has(k)) diff.add(k.split('\u0001')[0]); };
   // (1) content rule.
   const scanned = [];
+  // WO-0809: only a file firebase-tools could load as a Firestore config or indexes file (TTL_SOURCE_EXT).
+  const pin = FIRESTORE_PINS[project];
+  const loadable = new Set([...(pin ? [pin.config, ...pin.indexes] : []), ...(A.error ? [] : [...A.named, ...A.pointers]), ...[...B.named, ...B.pointers]]);
   for (const f of changed) {
+    if (TTL_SOURCE_EXT.test(f) && !loadable.has(f)) continue;
     const tb = gitShow(repo, base, f); const ts = gitShow(repo, S, f);
     if (tb === null && ts === null) continue; // WO-0804 QA B1: every changed text is read (no binary/NUL skip)
     if (!MENTIONS_TTL.test(tb || '') && !MENTIONS_TTL.test(ts || '')) continue;
@@ -956,4 +1012,4 @@ function lastSeq(bySeq, pred) {
 
 module.exports = { OWNER_AUTH_EPOCH, ownerAuthCheck, PLANNER_RULE_EPOCH,checkAssignment, DEFAULT_PROTECTED, protectedTouched, globRe, ANCHOR_EPOCH, anchorOf, checkAnchor, noTests, POLICY_VERSION, RISKS, STATES, TERMINAL, EVENT_TYPES, LEGACY, FROM_LEGACY, ChainError,
   sha256, eventsFile, readEvents, appendEvent, replay, allowedNext, checkTransition, runEvidence, countSkips, gitHead,
-  cjsonDecommentExact, cjsonParse, MENTIONS_TTL, FIRESTORE_PINS, pinnedFirestoreProblems };
+  cjsonDecommentExact, cjsonParse, MENTIONS_TTL, FIRESTORE_PINS, pinnedFirestoreProblems, DESTRUCTIVE_PRODUCT_TREES, DESTRUCTIVE_EXCLUDED_PRODUCTS, DESTRUCTIVE_NOT_DEPLOYED, destructiveScope, TTL_SOURCE_EXT };
