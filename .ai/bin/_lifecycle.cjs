@@ -525,6 +525,9 @@ function checkDelegation(st, events, bySeq, req, data, appr, cert) {
   // WO-0804 QA F1: a Firestore TTL policy bulk-deletes production data. Checked HERE (the release does not ship this
   // code, so it cannot drop the check together with the change), between the release base and S, over every indexes
   // file any firebase*.json names plus every tracked firestore*.indexes*.json.
+  // WO-0804 QA B1: the project deploys Firestore indexes only from its pinned config and file(s) (the forged design).
+  const pin = pinnedFirestoreProblems(st.repo, S, req.project);
+  if (pin.length) return fallback('the Firestore deploy config is not the pinned one, so the deployed indexes (and any TTL policy) cannot be bounded: ' + pin.join('; '));
   const ttl = ttlChangesBetween(st.repo, g.commit, S, g.changed);
   if (ttl.why) return fallback(ttl.why);
   let ttlApproval = null;
@@ -644,6 +647,42 @@ function ttlPolicyKeys(doc) {
 }
 
 /**
+ * WO-0804 QA B1: per delegable project, the Firebase config its release deploys Firestore with and the indexes file(s)
+ * that config may name (paths from each repository root; mirrors forged's RELEASE_TARGETS and ICON's gate).
+ */
+const FIRESTORE_PINS = Object.freeze({
+  'icon-badminton': Object.freeze({ config: 'firebase.json', indexes: Object.freeze(['firestore.indexes.json']) }),
+  'forged-sports': Object.freeze({ config: 'firebase.json', indexes: Object.freeze(['infra/firestore.indexes.json']) }),
+  'forged-league-production': Object.freeze({ config: 'infra/league/firebase.json', indexes: Object.freeze(['infra/league/firestore.indexes.json']) }),
+  'oscar-web-studio': Object.freeze({ config: 'infra/growth/firebase.deploy.json', indexes: Object.freeze(['infra/growth/firestore.indexes.json']) }),
+});
+/**
+ * WO-0804 QA B1: the pinned config at S, read as firebase-tools reads it, must have a firestore entry (object or list,
+ * never the string pointer form) whose every entry names a pinned indexes file. @returns {string[]} problems
+ */
+function pinnedFirestoreProblems(repo, S, project) {
+  const pin = FIRESTORE_PINS[project];
+  if (!pin) return [project + ' has no pinned Firestore deploy config in the lifecycle (known: ' + Object.keys(FIRESTORE_PINS).join(', ') + ')'];
+  const text = gitShow(repo, S, pin.config);
+  if (text === null) return [pin.config + ' is not a tracked file at ' + S.slice(0, 7)];
+  let cfg; try { cfg = cjsonParse(text); } catch (e) { return [pin.config + ' cannot be read the way firebase-tools reads it (' + e.message + ')']; }
+  if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return [pin.config + ' is not a JSON object'];
+  const fsCfg = cfg.firestore;
+  if (fsCfg === undefined) return [pin.config + ' has no firestore entry; the pinned ' + pin.indexes.join(', ') + ' would not be what is deployed'];
+  if (typeof fsCfg === 'string') return [pin.config + ' uses the pointer form ("firestore": ' + JSON.stringify(fsCfg) + '), which firebase-tools follows to another file; refused under the delegation'];
+  const entries = Array.isArray(fsCfg) ? fsCfg : [fsCfg];
+  if (!entries.length) return [pin.config + ' has an empty firestore list'];
+  const out = [];
+  for (const e of entries) {
+    if (!e || typeof e !== 'object' || Array.isArray(e)) { out.push(pin.config + ' has a firestore entry that is not an object'); continue; }
+    const db = e.database !== undefined ? ' (database ' + JSON.stringify(e.database) + ')' : '';
+    if (typeof e.indexes !== 'string' || !e.indexes) { out.push(pin.config + ' has a firestore entry' + db + ' with no indexes path, not the pinned ' + pin.indexes.join(', ')); continue; }
+    const p = path.posix.normalize(path.posix.join(path.posix.dirname(pin.config), e.indexes));
+    if (!pin.indexes.includes(p)) out.push(pin.config + ' deploys Firestore indexes' + db + ' from ' + p + ', not the pinned ' + pin.indexes.join(', '));
+  }
+  return out;
+}
+/**
  * WO-0804 QA F1/R2: the files of a commit and the Firestore indexes paths that its deploy configs name: every
  * firebase*.json, plus every `extra` file (the files changed since the base, any name) that parses as a config with a
  * firestore entry (single or per-database array; paths resolved against that config's directory).
@@ -653,14 +692,24 @@ function firestoreConfigsAt(repo, commit, extra) {
   const ls = gitOk(repo, ['-c', 'core.quotepath=off', 'ls-tree', '-r', '--name-only', '-z', commit]);
   if (ls.status !== 0) return { error: 'cannot list the files of ' + commit.slice(0, 7) };
   const files = new Set(ls.stdout.split('\0').filter(Boolean));
-  const problems = []; const named = new Set();
+  const problems = []; const named = new Set(); const pointers = new Set();
   const isFirebase = (x) => /^firebase[^/]*\.json$/i.test(path.posix.basename(x));
   const configs = new Set([...[...files].filter(isFirebase), ...extra.filter((x) => files.has(x))]);
   for (const f of configs) {
     const text = gitShow(repo, commit, f);
-    if (text === null || text.includes('\0')) continue;
+    if (text === null) continue; // WO-0804 QA B1: no binary/NUL skip (cjson strips a NUL inside a comment)
     let cfg; try { cfg = cjsonParse(text); } catch (e) { if (isFirebase(f)) problems.push({ file: f, why: f + ' cannot be parsed (' + e.message + ')' }); continue; }
-    const fsCfg = cfg && typeof cfg === 'object' ? cfg.firestore : undefined;
+    let fsCfg = cfg && typeof cfg === 'object' ? cfg.firestore : undefined;
+    // WO-0804 QA B1 (V1): firebase-tools Config.materialize loads a string `firestore` as a .json file (resolved against the
+    // config's directory) and unwraps a single { firestore: ... } key.
+    if (typeof fsCfg === 'string') {
+      const ptr = path.posix.normalize(path.posix.join(path.posix.dirname(f), fsCfg));
+      const pt = ptr.startsWith('../') || ptr === '..' || path.posix.isAbsolute(ptr) || !files.has(ptr) ? null : gitShow(repo, commit, ptr);
+      if (pt === null) { problems.push({ file: f, also: ptr, why: f + ' points firestore at ' + fsCfg + ', which is not a tracked file of the repository' }); continue; }
+      try { fsCfg = cjsonParse(pt); } catch (e) { problems.push({ file: f, also: ptr, why: f + ' points firestore at ' + ptr + ', which cannot be parsed (' + e.message + ')' }); continue; }
+      if (fsCfg && typeof fsCfg === 'object' && !Array.isArray(fsCfg) && Object.keys(fsCfg).length === 1 && fsCfg.firestore) fsCfg = fsCfg.firestore;
+      pointers.add(ptr);
+    }
     for (const e of Array.isArray(fsCfg) ? fsCfg : fsCfg && typeof fsCfg === 'object' ? [fsCfg] : []) {
       if (!e || e.indexes === undefined) continue;
       if (typeof e.indexes !== 'string') { problems.push({ file: f, why: f + ' names a non-string firestore indexes path' }); continue; }
@@ -669,7 +718,7 @@ function firestoreConfigsAt(repo, commit, extra) {
       named.add(p);
     }
   }
-  return { files, named, problems };
+  return { files, named, problems, pointers };
 }
 function gitShow(repo, commit, f) { const r = gitOk(repo, ['show', commit + ':' + f]); return r.status === 0 ? r.stdout : null; }
 
@@ -698,11 +747,11 @@ function ttlChangesBetween(repo, base, S, changed) {
   const scanned = [];
   for (const f of changed) {
     const tb = gitShow(repo, base, f); const ts = gitShow(repo, S, f);
-    if ((tb === null || tb.includes('\0')) && (ts === null || ts.includes('\0'))) continue;
+    if (tb === null && ts === null) continue; // WO-0804 QA B1: every changed text is read (no binary/NUL skip)
     if (!MENTIONS_TTL.test(tb || '') && !MENTIONS_TTL.test(ts || '')) continue;
     scanned.push(f);
     const keysOf = (text, side) => {
-      if (text === null || text.includes('\0')) return [];
+      if (text === null) return [];
       let doc; try { doc = cjsonParse(text); } catch (e) { hard.push(f + ' could hold a Firestore TTL policy (it mentions fieldOverrides) but cannot be parsed at ' + side + ' (' + e.message + ')'); return []; }
       const k = ttlPolicyKeys(doc);
       if (k.bad) { hard.push(f + ' ' + k.bad + ' at ' + side); return []; }
@@ -905,4 +954,4 @@ function lastSeq(bySeq, pred) {
 
 module.exports = { OWNER_AUTH_EPOCH, ownerAuthCheck, PLANNER_RULE_EPOCH,checkAssignment, DEFAULT_PROTECTED, protectedTouched, globRe, ANCHOR_EPOCH, anchorOf, checkAnchor, noTests, POLICY_VERSION, RISKS, STATES, TERMINAL, EVENT_TYPES, LEGACY, FROM_LEGACY, ChainError,
   sha256, eventsFile, readEvents, appendEvent, replay, allowedNext, checkTransition, runEvidence, countSkips, gitHead,
-  cjsonDecommentExact, cjsonParse, MENTIONS_TTL };
+  cjsonDecommentExact, cjsonParse, MENTIONS_TTL, FIRESTORE_PINS, pinnedFirestoreProblems };

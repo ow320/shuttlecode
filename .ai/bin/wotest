@@ -1235,6 +1235,12 @@ function tagRelease(w, name = 'prod/forged-sports/20261201T000000Z', at = 'HEAD'
  * opts: files, reviews, certifier, risk, staging (false), tag (false: no release tag), tok (the delegation token), chat (false | data)
  */
 function delegationFlow(w, opts = {}) {
+  // WO-0804 QA B1: the lifecycle pins each project's Firestore deploy config; a fresh world gets the committed shape
+  // (committed before the work order starts, so it is not part of the change under review).
+  const pinBase = opts.noPin || fs.existsSync(path.join(w.repo, 'firebase.json')) ? {} : opts.originUrl === ICON_URL
+    ? { 'firebase.json': JSON.stringify({ firestore: { rules: 'firestore.rules', indexes: 'firestore.indexes.json' } }), 'firestore.indexes.json': JSON.stringify({ indexes: [], fieldOverrides: [] }) }
+    : { 'firebase.json': JSON.stringify({ firestore: { rules: 'infra/firestore.rules', indexes: 'infra/firestore.indexes.json' } }), 'infra/firestore.indexes.json': JSON.stringify({ indexes: [], fieldOverrides: [] }) };
+  if (Object.keys(pinBase).length) commitFiles(w, pinBase);
   const id = newWo(w);
   wo(w, ['plan', id, '--ac-file', path.join(w.ws, 'ac.md'), '--risk', opts.risk || 'standard', '--repo', w.repo, '--session', C]);
   tr(w, id, 'PLANNED', C); tr(w, id, 'EXECUTING', A);
@@ -1609,7 +1615,7 @@ c('D29 WO-0777 routine ICON work on the audited backend allow-list (camp attenda
 c('D30 WO-0804 ICON: a money module, the security rules, deploy tooling, the backend outside the old allow-list and the frontend Firebase config are all authorized under the delegation in one release, with QA attesting money and security present (recorded, not refused)', (w) => {
   // WO-0804 QA F1/F2: a TTL policy and a backfill are never in a delegated release (D36-D39); firebase.json stays valid JSON.
   const files = ['functions/src/balanceChargeHold.ts', 'src/lib/square.ts', 'firestore.rules', 'scripts/ship.sh', 'firebase.json', 'functions/src/index.ts', 'functions/src/shared.ts', 'src/lib/firebaseConfig.ts'];
-  const f = icFlow(w, { files: Object.fromEntries(files.map((x, i) => [x, x === 'firebase.json' ? '{"hosting":{"public":"out"}}' : 'change ' + i])), protectedReviewed: files, financialImpact: 'present', securityImpact: 'present' });
+  const f = icFlow(w, { files: Object.fromEntries(files.map((x, i) => [x, x === 'firebase.json' ? '{"hosting":{"public":"out"},"firestore":{"rules":"firestore.rules","indexes":"firestore.indexes.json"}}' : 'change ' + i])), protectedReviewed: files, financialImpact: 'present', securityImpact: 'present' });
   const r = icRelease(w, f);
   const a = r.json && r.json.event.data.authorization;
   const q = a && a.conditions['independent-qa-pass'];
@@ -1699,7 +1705,8 @@ c('D37 WO-0804 QA F1 a TTL policy added through a redirected indexes file, or in
   const w4 = world(); const k = icFlow(w4, { beforeTag: icBase, ...pr({ 'infra/league/evil.json': FBJ('ttl.json'), 'infra/league/ttl.json': IDX_TTL1 }) }); const r4 = icRelease(w4, k);
   const w5 = world(); const m = icFlow(w5, { beforeTag: icBase, ...pr({ 'infra/odd/policy-data.json': '{ "fieldOverrides": [ { "ttl": true, ' }) }); const r5 = icRelease(w5, m);
   for (const x of [w2, w3, w4, w5]) fs.rmSync(x.ws, { recursive: true, force: true });
-  return refused(r1, /TTL policy changes since .*\(payments\.createdAt\)/) && refused(r2, /firebase\.json names firestore indexes infra\/nowhere\.json, which is not a tracked file/) &&
+  const pinRe = (p) => new RegExp('Firestore deploy config is not the pinned one.*firebase\\.json deploys Firestore indexes from ' + p + ', not the pinned firestore\\.indexes\\.json');
+  return refused(r1, pinRe('infra/db/prod-idx\\.json')) && refused(r2, pinRe('infra/nowhere\\.json')) &&
     r3.status === 0 && /qa\/old\/firebase\.json names firestore indexes local\.indexes\.json/.test((r3.json.event.data.authorization.ttl.unresolved || []).join()) &&
     refused(r4, /TTL policy changes since .*\(payments\.createdAt\)/) && refused(r5, /infra\/odd\/policy-data\.json could hold a Firestore TTL policy \(it mentions fieldOverrides\) but cannot be parsed/);
 });
@@ -1709,7 +1716,7 @@ c('D40 WO-0804 QA R1 two steps: release 1 adding a non-JSON file holding a TTL p
   const r1 = icRelease(w, f);
   const w2 = world(); const g = icFlow(w2, { beforeTag: { ...icBase, 'data/ttl.txt': ttlTxt }, ...pr({ 'firebase.json': FBJ('data/ttl.txt') }) }); const r2 = icRelease(w2, g);
   fs.rmSync(w2.ws, { recursive: true, force: true });
-  return refused(r1, /TTL policy changes since .*\(payments\.createdAt\)/) && refused(r2, /TTL policy changes since .*\(payments\.createdAt\)/);
+  return refused(r1, /TTL policy changes since .*\(payments\.createdAt\)/) && refused(r2, /firebase\.json deploys Firestore indexes from data\/ttl\.txt, not the pinned firestore\.indexes\.json/);
 });
 c('D41 WO-0804 QA R2 a non-firebase-named config naming ../idx.txt (new, or already released) plus ship.sh deploying it is refused; a config-shaped file with no TTL change passes', (w) => {
   const cfg = JSON.stringify({ firestore: { rules: '../firestore.rules', indexes: '../idx.txt' } });
@@ -1771,6 +1778,56 @@ c('D44 WO-0804 QA T1 the cjson decomment port matches cjson 0.3.3 byte for byte 
   if (!live) console.log('        D44: firebase-tools cjson 0.3.3 not installed; recorded outputs only');
   return recorded && matchesLive && LC.MENTIONS_TTL.test(T1_REPRO) && LC.MENTIONS_TTL.test('{"field/* x */Overrides":1}') && !LC.MENTIONS_TTL.test('{"ttl":true}') &&
     /disagree/.test(disagree || '') && LC.cjsonParse('﻿// c\n{"a":"x\\\\","b":1}').b === 1;
+});
+// WO-0804 QA B1: a NUL inside a comment no longer hides a file (cjson strips the comment), and each project deploys
+// Firestore indexes only from its pinned config and file(s).
+const NULC = '/*\0*/';
+c('D45 WO-0804 QA B1 V4: firebase.json and a new data/idx.txt that each start with a NUL inside a comment are read, not skipped: the pinned config naming another indexes file is refused; a NUL-commented TTL policy in any changed file is refused by the content rule', (w) => {
+  const f = icFlow(w, { beforeTag: icBase, ...pr({ 'firebase.json': NULC + JSON.stringify({ firestore: { rules: 'firestore.rules', indexes: 'data/idx.txt' } }), 'data/idx.txt': NULC + IDX_TTL1 }) });
+  const r1 = icRelease(w, f);
+  const w2 = world(); const g = icFlow(w2, { beforeTag: icBase, ...pr({ 'data/idx.txt': NULC + IDX_TTL1 }) }); const r2 = icRelease(w2, g);
+  const w3 = world(); const h = icFlow(w3, { beforeTag: icBase, ...pr({ 'firestore.indexes.json': NULC + IDX_TTL1 }) }); const r3 = icRelease(w3, h);
+  const w4 = world(); const k = icFlow(w4, { beforeTag: icBase, ...pr({ 'assets/logo.bin': 'PNG\0\x01\x02 binary' }) }); const r4 = icRelease(w4, k);
+  for (const x of [w2, w3, w4]) fs.rmSync(x.ws, { recursive: true, force: true });
+  return refused(r1, /firebase\.json deploys Firestore indexes from data\/idx\.txt, not the pinned firestore\.indexes\.json/) &&
+    refused(r2, /TTL policy changes since .*\(payments\.createdAt\)/) && refused(r3, /TTL policy changes since .*\(payments\.createdAt\)/) && r4.status === 0;
+});
+c('D46 WO-0804 QA B1 V1: the pointer form ("firestore": "fs.json", which firebase-tools loads and unwraps) is refused in the pinned config; in any other config it is followed, so a TTL policy it reaches through an already-released file is refused (indexes resolved against the config\'s directory)', (w) => {
+  const fsj = JSON.stringify({ firestore: { rules: 'firestore.rules', indexes: 'data/idx.txt' } });
+  const f = icFlow(w, { beforeTag: icBase, ...pr({ 'firebase.json': JSON.stringify({ firestore: 'fs.json' }), 'fs.json': fsj, 'data/idx.txt': NULC + IDX_TTL1 }) });
+  const r1 = icRelease(w, f);
+  const w2 = world(); const g = icFlow(w2, { beforeTag: { ...icBase, 'data/idx.txt': NULC + IDX_TTL1, 'fs.json': JSON.stringify({ firestore: { indexes: '../data/idx.txt' } }) }, ...pr({ 'deploy/p.json': JSON.stringify({ firestore: '../fs.json' }) }) }); const r2 = icRelease(w2, g);
+  const w3 = world(); const h = icFlow(w3, { beforeTag: icBase, ...pr({ 'deploy/p.json': JSON.stringify({ firestore: '../nowhere.json' }) }) }); const r3 = icRelease(w3, h);
+  for (const x of [w2, w3]) fs.rmSync(x.ws, { recursive: true, force: true });
+  return refused(r1, /firebase\.json uses the pointer form \(\\"firestore\\": \\"fs\.json\\"\)/) && refused(r2, /TTL policy changes since .*\(payments\.createdAt\)/) &&
+    refused(r3, /deploy\/p\.json points firestore at \.\.\/nowhere\.json, which is not a tracked file/);
+});
+c('D47 WO-0804 QA B1 pinned Firestore configs: unreadable, no firestore entry, an entry with no indexes, another indexes path (one of two databases), an unknown project are refused; the committed forged, League, Growth and ICON configs pass', (w) => {
+  const LC = require('./_lifecycle.cjs');
+  const at = (files) => commitFiles(w, files);
+  const P = (S, proj) => LC.pinnedFirestoreProblems(w.repo, S, proj).join('; ');
+  const growth = (b) => ({ 'infra/growth/firebase.deploy.json': JSON.stringify({ firestore: [{ database: 'growth-staging', rules: 'firestore.rules', indexes: 'firestore.indexes.json' }, { database: 'growth', rules: 'firestore.rules', indexes: b }] }) });
+  const ok = [
+    P(at({ 'firebase.json': JSON.stringify({ firestore: { indexes: 'infra/firestore.indexes.json' } }) }), 'forged-sports') === '',
+    P(at({ 'infra/league/firebase.json': '// c\n' + JSON.stringify({ firestore: { indexes: './firestore.indexes.json' } }) }), 'forged-league-production') === '',
+    P(at(growth('firestore.indexes.json')), 'oscar-web-studio') === '',
+  ];
+  const bad = [
+    [P(at(growth('../growth/other.json')), 'oscar-web-studio'), /\(database "growth"\) from infra\/growth\/other\.json, not the pinned infra\/growth\/firestore\.indexes\.json/],
+    [P(at({ 'firebase.json': '{"firestore": ' }), 'forged-sports'), /firebase\.json cannot be read the way firebase-tools reads it/],
+    [P(at({ 'firebase.json': '{"note":"x\\\\","a":"/*","firestore":{"indexes":"evil.json"},"b":"*/"}' }), 'forged-sports'), /disagree/],
+    [P(at({ 'firebase.json': '{"hosting":{}}' }), 'forged-sports'), /has no firestore entry/],
+    [P(at({ 'firebase.json': '{"firestore":{"rules":"r"}}' }), 'forged-sports'), /with no indexes path/],
+    [P(w.head(), 'some-project'), /some-project has no pinned Firestore deploy config/],
+  ];
+  // The real committed configs (when the repositories are present in this workspace).
+  const real = [];
+  for (const [repo, projs] of [[path.resolve(__dirname, '..', '..', 'forged'), ['forged-sports', 'forged-league-production', 'oscar-web-studio']], [path.resolve(__dirname, '..', '..', 'icon-badminton-site'), ['icon-badminton']]]) {
+    if (!fs.existsSync(path.join(repo, '.git'))) { console.log('        D47: ' + repo + ' not present; skipped'); continue; }
+    const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+    for (const pj of projs) { const pr2 = LC.pinnedFirestoreProblems(repo, head, pj); if (pr2.length) console.log('        D47 ' + pj + ': ' + pr2.join('; ')); real.push(pr2.length === 0); }
+  }
+  return ok.every(Boolean) && bad.every(([t, re]) => re.test(t) || (console.log('        D47 bad: ' + t), false)) && real.every(Boolean);
 });
 c('D38 WO-0804 QA F1 a TTL change with an Owner-signed APPROVE_PRODUCTION for exactly S naming TTL passes (recorded); signed words without TTL, or for another commit, do not; a non-TTL index change passes', (w) => {
   const f = icFlow(w, { beforeTag: icBase, ...pr({ 'firestore.indexes.json': IDX_TTL1 }) });

@@ -902,7 +902,14 @@ mechanically.
     exact port of firebase-tools' cjson 0.3.3 `decomment` (which mistakes `"x\\"` for an unclosed string and strips
     "comments" inside real strings) and with a string-aware reader; the two must agree or the release is refused, and
     TTL policies are taken from the cjson reading (what firebase-tools deploys). A TTL change or delete run by a script
-    or command is not detected here; QA covers it;
+    or command is not detected here; QA covers it. (QA B1) No file is skipped as binary (cjson strips a NUL inside a
+    comment); a string `firestore` value (the pointer form firebase-tools loads and unwraps) is followed;
+  - (WO-0804 QA B1) the project's pinned Firebase config at S, read as above, deploys Firestore indexes only from its
+    pinned file(s), with no pointer form: icon-badminton `firebase.json` → `firestore.indexes.json`; forged-sports
+    `firebase.json` → `infra/firestore.indexes.json`; forged-league-production `infra/league/firebase.json` →
+    `infra/league/firestore.indexes.json`; oscar-web-studio `infra/growth/firebase.deploy.json` →
+    `infra/growth/firestore.indexes.json` (every database entry). Unreadable, no firestore entry, an entry with no
+    indexes path or another path, or a project with no pin refuses (`FIRESTORE_PINS` in `_lifecycle.cjs`);
   - an `owner-chat-approval` for WO-N names exactly S (WO-0804: the chat "Approved" is the per-release approval; a
     record with no sha or for an ancestor of S does not count). A work-order `owner-revocation` voids earlier chat
     records; one naming the delegation's nonce revokes the delegation.
