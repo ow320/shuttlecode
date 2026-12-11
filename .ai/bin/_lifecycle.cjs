@@ -680,7 +680,13 @@ const DESTRUCTIVE_PRODUCT_TREES = Object.freeze({
 const DESTRUCTIVE_EXCLUDED_PRODUCTS = Object.freeze({
   'forged-sports': Object.freeze(['property-management', 'growth', 'league']),
   'forged-league-production': Object.freeze(['property-management', 'growth']),
-  'oscar-web-studio': Object.freeze(['property-management', 'league']),
+  // WO-0809 QA F2: Property Management deploys INTO oscar-web-studio (infra/property-management/Dockerfile), so its tree
+  // is counted there; PM is never a delegated release (pm-release calls no gate).
+  'oscar-web-studio': Object.freeze(['league']),
+});
+/** WO-0809 QA F3: paths a project runs against production although test-named (ICON ship runs qa/browser production-smoke specs). */
+const DESTRUCTIVE_ALWAYS_COUNTED = Object.freeze({
+  'icon-badminton': Object.freeze(['qa/browser/**']),
 });
 const DESTRUCTIVE_NOT_DEPLOYED = Object.freeze(['docs/**/*.md', 'qa/reports/**']);
 const TEST_FILE = /\.(?:test|spec)\.[^/]+$/;
@@ -688,17 +694,17 @@ const exactGlobRe = (g) => new RegExp(globRe(g).source, 's');
 /** @returns {{ counted: string[], notCounted: string[] }} */
 function destructiveScope(changed, project) {
   const globs = [...DESTRUCTIVE_NOT_DEPLOYED, ...(DESTRUCTIVE_EXCLUDED_PRODUCTS[project] || []).flatMap((k) => DESTRUCTIVE_PRODUCT_TREES[k])].map(exactGlobRe);
+  const always = (DESTRUCTIVE_ALWAYS_COUNTED[project] || []).map(exactGlobRe);
   const counted = []; const notCounted = [];
-  for (const f of changed) (TEST_FILE.test(f) || globs.some((r) => r.test(f)) ? notCounted : counted).push(f);
+  for (const f of changed) (!always.some((r) => r.test(f)) && (TEST_FILE.test(f) || globs.some((r) => r.test(f))) ? notCounted : counted).push(f);
   return { counted, notCounted };
 }
 /**
- * WO-0809: the TTL content rule reads a changed file only if firebase-tools could load it as a Firestore config or
- * indexes file for the project: anything but a source/markdown file (fail closed: .json, .jsonc, .txt, no extension...
- * all stay in scope), plus, whatever its extension, the pinned config and indexes file(s) and every path any config
- * names (an indexes path or a firestore pointer target, at the base or at S). firebase-tools reads JSON only from a
- * config it is given; the pin refuses a pinned config naming any other path, and the deployed-set rule reads every
- * file any changed config names.
+ * WO-0809 (QA F1 fix): the TTL content rule still reads EVERY changed file that mentions fieldOverrides. A source or
+ * markdown file (this extension list) that is not the pinned config/indexes nor named by a parsed config is only
+ * excused when it does not parse as a JSON document (it is code or prose, not an indexes document); if it parses, its
+ * TTL policies count exactly like any indexes file (a .ts/.md holding indexes JSON can be copied over the pinned file
+ * or named by an unchanged non-firebase config). Every other file refuses on a parse failure, as before.
  */
 const TTL_SOURCE_EXT = /\.(?:js|mjs|cjs|jsx|ts|mts|cts|tsx|sh|md)$/i;
 /**
@@ -799,23 +805,24 @@ function ttlChangesBetween(repo, base, S, changed, project) {
   const addDiff = (ka, kb) => { const sa = new Set(ka); const sb = new Set(kb); for (const k of [...sa, ...sb]) if (sa.has(k) !== sb.has(k)) diff.add(k.split('\u0001')[0]); };
   // (1) content rule.
   const scanned = [];
-  // WO-0809: only a file firebase-tools could load as a Firestore config or indexes file (TTL_SOURCE_EXT).
+  // WO-0809: a source/markdown file not known to be loadable is excused only when it does not parse (QA F1).
   const pin = FIRESTORE_PINS[project];
   const loadable = new Set([...(pin ? [pin.config, ...pin.indexes] : []), ...(A.error ? [] : [...A.named, ...A.pointers]), ...[...B.named, ...B.pointers]]);
   for (const f of changed) {
-    if (TTL_SOURCE_EXT.test(f) && !loadable.has(f)) continue;
+    const lenient = TTL_SOURCE_EXT.test(f) && !loadable.has(f);
     const tb = gitShow(repo, base, f); const ts = gitShow(repo, S, f);
     if (tb === null && ts === null) continue; // WO-0804 QA B1: every changed text is read (no binary/NUL skip)
     if (!MENTIONS_TTL.test(tb || '') && !MENTIONS_TTL.test(ts || '')) continue;
-    scanned.push(f);
     const keysOf = (text, side) => {
       if (text === null) return [];
-      let doc; try { doc = cjsonParse(text); } catch (e) { hard.push(f + ' could hold a Firestore TTL policy (it mentions fieldOverrides) but cannot be parsed at ' + side + ' (' + e.message + ')'); return []; }
+      let doc; try { doc = cjsonParse(text); } catch (e) { if (lenient) return []; hard.push(f + ' could hold a Firestore TTL policy (it mentions fieldOverrides) but cannot be parsed at ' + side + ' (' + e.message + ')'); return []; }
       const k = ttlPolicyKeys(doc);
       if (k.bad) { hard.push(f + ' ' + k.bad + ' at ' + side); return []; }
       return k.keys;
     };
-    addDiff(keysOf(tb, 'the release base'), keysOf(ts, S.slice(0, 7)));
+    const kb = keysOf(tb, 'the release base'); const ks = keysOf(ts, S.slice(0, 7));
+    if (!lenient || kb.length || ks.length || hard.length) scanned.push(f);
+    addDiff(kb, ks);
   }
   // (2) deployed sets.
   const isIdx = (f) => /^firestore[^/]*\.indexes[^/]*\.json$/i.test(path.posix.basename(f));
@@ -1012,4 +1019,4 @@ function lastSeq(bySeq, pred) {
 
 module.exports = { OWNER_AUTH_EPOCH, ownerAuthCheck, PLANNER_RULE_EPOCH,checkAssignment, DEFAULT_PROTECTED, protectedTouched, globRe, ANCHOR_EPOCH, anchorOf, checkAnchor, noTests, POLICY_VERSION, RISKS, STATES, TERMINAL, EVENT_TYPES, LEGACY, FROM_LEGACY, ChainError,
   sha256, eventsFile, readEvents, appendEvent, replay, allowedNext, checkTransition, runEvidence, countSkips, gitHead,
-  cjsonDecommentExact, cjsonParse, MENTIONS_TTL, FIRESTORE_PINS, pinnedFirestoreProblems, DESTRUCTIVE_PRODUCT_TREES, DESTRUCTIVE_EXCLUDED_PRODUCTS, DESTRUCTIVE_NOT_DEPLOYED, destructiveScope, TTL_SOURCE_EXT };
+  cjsonDecommentExact, cjsonParse, MENTIONS_TTL, FIRESTORE_PINS, pinnedFirestoreProblems, DESTRUCTIVE_PRODUCT_TREES, DESTRUCTIVE_EXCLUDED_PRODUCTS, DESTRUCTIVE_NOT_DEPLOYED, DESTRUCTIVE_ALWAYS_COUNTED, destructiveScope, TTL_SOURCE_EXT };

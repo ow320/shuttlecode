@@ -276,9 +276,11 @@ switch (cmd) {
       '   signature, its expiry and revocation are cryptographic limits: an agent holding this live delegation can release\n' +
       '   anything that passes QA and staging.\n' +
       '3. QA independence is procedural, not cryptographic: the tools cannot prove a different agent did the QA.\n' +
-      '4. Firestore TTL policies declared in indexes files (detected by their content) and data migrations/backfills\n' +
-      '   (detected by file name) always need your per-release signed approval. A TTL change or delete run by a script or\n' +
-      '   command, or a destructive job under another name, is caught only by QA.\n' +
+      '4. Firestore TTL policies written as indexes JSON in any changed file (detected by content) and data\n' +
+      '   migrations/backfills (detected by file name) need your per-release signed approval. Not counted as migrations:\n' +
+      '   docs markdown, qa/reports, test files (except ICON production-smoke specs) and other products\' trees in the\n' +
+      '   forged monorepo. A TTL change or delete run by a script or command, a TTL policy hidden by obfuscation, or a\n' +
+      '   destructive job under another name, is caught only by QA.\n' +
       '5. A release may change its own release tooling (the deploy scripts and gates).\n' +
       '6. Revoke at any time: .ai/bin/owner-approve revoke-delegation --all --reason "..."\n' +
       'If the scope config above changes, this delegation stops working until you sign again.\n');

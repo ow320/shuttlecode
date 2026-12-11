@@ -1891,10 +1891,13 @@ c('D51 WO-0809 the per-project destructive scope: League and Growth skip each ot
   const expectTrees = { 'property-management': ['apps/property-management/**', 'packages/property-management*/**', 'scripts/property-management/**', 'infra/property-management/**'],
     growth: ['apps/growth*/**', 'packages/growth*/**', 'scripts/growth/**', 'infra/growth/**'], league: ['apps/league*/**', 'packages/league*/**', 'scripts/league/**', 'infra/league/**'] };
   return JSON.stringify(LC.DESTRUCTIVE_PRODUCT_TREES) === JSON.stringify(expectTrees) && JSON.stringify(LC.DESTRUCTIVE_NOT_DEPLOYED) === JSON.stringify(['docs/**/*.md', 'qa/reports/**']) &&
-    JSON.stringify(LC.DESTRUCTIVE_EXCLUDED_PRODUCTS) === JSON.stringify({ 'forged-sports': ['property-management', 'growth', 'league'], 'forged-league-production': ['property-management', 'growth'], 'oscar-web-studio': ['property-management', 'league'] }) &&
+    JSON.stringify(LC.DESTRUCTIVE_EXCLUDED_PRODUCTS) === JSON.stringify({ 'forged-sports': ['property-management', 'growth', 'league'], 'forged-league-production': ['property-management', 'growth'], 'oscar-web-studio': ['league'] }) &&
+    JSON.stringify(LC.DESTRUCTIVE_ALWAYS_COUNTED) === JSON.stringify({ 'icon-badminton': ['qa/browser/**'] }) &&
     !cnt('forged-league-production', 'packages/growth-server/src/migrate.ts') && !cnt('forged-league-production', 'apps/property-management/migration/x.ts') &&
     cnt('forged-league-production', 'scripts/league/discovery-backfill.mjs') && cnt('forged-league-production', 'packages/domain/src/migrate.ts') && cnt('forged-league-production', 'apps/web/migrations/1.ts') &&
     !cnt('oscar-web-studio', 'scripts/league/discovery-backfill.mjs') && cnt('oscar-web-studio', 'scripts/growth/migrate-mailbox-keys.mjs') && cnt('oscar-web-studio', 'functions/src/backfill.ts') &&
+    cnt('oscar-web-studio', 'scripts/property-management/migrate-store.mjs') && cnt('oscar-web-studio', 'packages/property-management-server/src/migration/run.ts') &&
+    cnt('icon-badminton', 'qa/browser/memberBackfill.spec.ts') && !cnt('forged-sports', 'qa/browser/memberBackfill.spec.ts') && !cnt('icon-badminton', 'qa/memberBackfill.spec.ts') &&
     cnt('forged-sports', 'Apps/Property-Management/migrate.ts') && cnt('forged-sports', 'DOCS/MIGRATION.md') && cnt('forged-sports', 'docs/backfill.mjs') && cnt('forged-sports', 'apps/web/docs/MIGRATION.md') &&
     !cnt('forged-sports', 'functions/src/migrate.test.ts') && !cnt('forged-sports', 'apps/web/migrate.spec.tsx') && !cnt('icon-badminton', 'qa/reports/x/backfill.mjs') &&
     cnt('icon-badminton', 'scripts/league/backfill.mjs') && cnt('icon-badminton', 'functions/src/migrate.test-helpers.ts') && cnt('nope', 'apps/growth/migrate.ts');
@@ -1914,6 +1917,19 @@ c('D52 WO-0809 TTL content rule: the ICON gate .mjs and its test mentioning fiel
     refused(idx, /TTL policy changes since .*\(payments\.createdAt\)/) && refused(pinned, /firebase\.json deploys Firestore indexes from infra\/ttl\.json, not the pinned firestore\.indexes\.json/) &&
     refused(named, /TTL policy changes since .*\(payments\.createdAt\)/) && refused(quirk, /deploy\/prod\.js cannot be parsed/) &&
     refused(gc, /TTL policy changes since .*\(payments\.createdAt\)/) && gcTs.status === 0;
+});
+
+c('D53 WO-0809 QA F1: a TTL policy written as indexes JSON in a source/markdown-named file still refuses (variant A: an unchanged non-firebase config names a .ts that changes; variant B: a .md copied over the pinned file by a deploy step), forged and ICON; source that does not parse passes', (w) => {
+  const cfgA = { 'tools/deploy-config.json': JSON.stringify({ firestore: { indexes: 'idx.ts' } }), 'tools/idx.ts': JSON.stringify({ indexes: [], fieldOverrides: [] }) };
+  const f = icFlow(w, { beforeTag: { ...icBase, ...cfgA }, ...pr({ 'tools/idx.ts': IDX_TTL1 }) });
+  const a = icRelease(w, f);
+  const gcA = runFlow(delegationFlow, gcRelease, { beforeTag: cfgA, files: { 'tools/idx.ts': IDX_TTL1 } });
+  const gcB = runFlow(delegationFlow, gcRelease, { files: { 'tools/indexes-next.md': IDX_TTL1, 'scripts/deploy/deploy.mjs': 'fs.copyFileSync("tools/indexes-next.md", "infra/firestore.indexes.json")\n' }, protectedReviewed: ['tools/indexes-next.md', 'scripts/deploy/deploy.mjs'] });
+  const icB = runFlow(icFlow, icRelease, { beforeTag: icBase, ...pr({ 'docs/indexes-next.md': IDX_TTL1 }) });
+  const code = runFlow(delegationFlow, gcRelease, { files: { 'packages/server/src/ttl.ts': 'export const fieldOverrides = [{ ttl: true }];\n', 'docs/TTL.md': '# fieldOverrides\nUse `ttl: true`.\n' } });
+  if (code.status !== 0) console.log('        D53: ' + (code.stdout || '').slice(0, 400));
+  return refused(a, /TTL policy changes since .*\(payments\.createdAt\)/) && refused(gcA, /TTL policy changes since .*\(payments\.createdAt\)/) &&
+    refused(gcB, /TTL policy changes since .*\(payments\.createdAt\)/) && refused(icB, /TTL policy changes since .*\(payments\.createdAt\)/) && code.status === 0;
 });
 
 // Lesson turned into a check (WO-0717: three repair rounds were caused by test

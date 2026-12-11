@@ -884,7 +884,15 @@ mechanically.
     and is confirmed on origin (rc, candidate, lightweight and local-only tags never count);
   - (WO-0804) no path list refuses, except the **destructive class** (WO-0804 QA F2): a data migration or backfill
     (`**/migrations/**`, `**/*migrat*`, `**/*backfill*`, plus the scope config's `migrations` entries) changed since
-    that tag needs a per-release Owner approval. Other changed paths are only counted in the audit;
+    that tag needs a per-release Owner approval. Other changed paths are only counted in the audit. (WO-0809) Counted
+    only over paths P deploys or runs (`destructiveScope`, case-sensitive, mirrored by forged `release-approval.mjs`):
+    every project skips `docs/**/*.md`, `qa/reports/**` and test files (`*.test.*`, `*.spec.*`); a forged project also
+    skips the other products' trees of the monorepo (forged-sports: Property Management, Growth and League;
+    forged-league-production: Property Management and Growth; oscar-web-studio: League only, because Property
+    Management deploys into oscar-web-studio and is never a delegated release; each tree is `apps/<p>*/**`,
+    `packages/<p>*/**`, `scripts/<p>/**`, `infra/<p>/**`). icon-badminton always counts `qa/browser/**` (its ship runs
+    production-smoke specs against production). Everything else still refuses; the skipped migration-named paths are
+    recorded (`destructiveNotCounted`). Residual risk, QA only: a skipped file imported by deployed code is bundled;
   - (WO-0804 QA F1) no Firestore TTL policy changes between that tag and S, unless an Owner-signed `APPROVE_PRODUCTION`
     for exactly S and P whose signed words name TTL is recorded on the work order. Checked here, in the lifecycle (a
     release does not ship this code, so it cannot drop the check together with the change), over every indexes file
@@ -897,8 +905,14 @@ mechanically.
     indexes files the deploy configs name (every `firebase*.json` and every changed file that is a config with a
     `firestore` entry, any name) must be the same at the base and at S. Refused as unknowable: such a file that does not
     parse, a changed config that cannot be parsed or names an untracked indexes file. Older problems are recorded
-    (`ttl.unresolved`). A bare `ttl:` key in code or docs is out of scope; a changed non-JSON file that mentions
-    `fieldOverrides` (a doc, a script) refuses (fail closed). (QA T1) Every such parse reads the text twice, with an
+    (`ttl.unresolved`). A bare `ttl:` key in code or docs is out of scope. (WO-0809, QA F1) Rule (1) still reads every changed
+    file that mentions `fieldOverrides`. A source or markdown file (`.js .mjs .cjs .jsx .ts .mts .cts .tsx .sh .md`)
+    that is not the pinned config or indexes file nor a path a parsed config names is excused only when it does not
+    parse as JSON (code or prose); if it parses, its TTL policies count like any indexes file (it could be copied over
+    the pinned file by a deploy step, or named by an unchanged config that is not parsed). Every other file (`.json`,
+    `.txt`, no extension, ...) that mentions `fieldOverrides` and does not parse still refuses (fail closed). A TTL
+    policy obfuscated in code (split strings, encoding) is caught only by QA. A changed file that
+    firebase-tools would read as a config with a `firestore` entry but the string-aware reader cannot confirm refuses. (QA T1) Every such parse reads the text twice, with an
     exact port of firebase-tools' cjson 0.3.3 `decomment` (which mistakes `"x\\"` for an unclosed string and strips
     "comments" inside real strings) and with a string-aware reader; the two must agree or the release is refused, and
     TTL policies are taken from the cjson reading (what firebase-tools deploys). A TTL change or delete run by a script
