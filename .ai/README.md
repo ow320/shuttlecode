@@ -891,12 +891,13 @@ mechanically.
     any tracked `firebase*.json` names (all database entries), every tracked `firestore*.indexes*.json`, and (forged
     QA FU-1/R1/R2: a deploy can name any file, and firebase-tools reads configs and indexes as cjson with any
     extension) two content rules: (1) **every file changed since the base**, any extension, whose text could hold a
-    TTL policy (`fieldOverrides`, a `ttl` key, or an escaped ASCII letter) is parsed as cjson at both sides; it must
+    TTL policy (it contains `fieldOverrides`, any case, after decoding JSON `\uXXXX` escapes) is parsed as cjson at both sides; it must
     parse and its TTL policies must be identical (new or removed policies count); (2) the union of TTL policies in the
     indexes files the deploy configs name (every `firebase*.json` and every changed file that is a config with a
     `firestore` entry, any name) must be the same at the base and at S. Refused as unknowable: such a file that does not
     parse, a changed config that cannot be parsed or names an untracked indexes file. Older problems are recorded
-    (`ttl.unresolved`). A changed source or doc file that merely mentions a `ttl:` key also refuses (fail closed);
+    (`ttl.unresolved`). A bare `ttl:` key in code or docs is out of scope; a changed non-JSON file that mentions
+    `fieldOverrides` (a doc, a script) refuses (fail closed);
   - an `owner-chat-approval` for WO-N names exactly S (WO-0804: the chat "Approved" is the per-release approval; a
     record with no sha or for an ancestor of S does not count). A work-order `owner-revocation` voids earlier chat
     records; one naming the delegation's nonce revokes the delegation.

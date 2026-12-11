@@ -560,8 +560,12 @@ function cjsonParse(text) {
   }
   return JSON.parse(out);
 }
-/** A text that could hold a Firestore TTL policy: fieldOverrides, a ttl key (quoted or not), or an escaped ASCII letter. */
-const MENTIONS_TTL = /fieldoverrides|(^|[^a-z0-9_$])["']?ttl["']?\s*:|\\u00[2-7][0-9a-f]/i;
+/**
+ * A text that could hold a Firestore TTL policy: a TTL policy exists only inside fieldOverrides, so the text, with its
+ * JSON \uXXXX escapes decoded (the only JSON escape that can spell a letter), contains `fieldOverrides` (any case). A bare
+ * `ttl:` in code or docs, or an unrelated \u escape (an em dash), is not in scope.
+ */
+const MENTIONS_TTL = { test: (t) => /fieldoverrides/i.test(String(t).replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))) };
 /** The TTL policies of a parsed indexes document: "<collectionGroup>.<fieldPath>\u0001<ttl JSON>"; bad: not a list. */
 function ttlPolicyKeys(doc) {
   const fo = doc && typeof doc === 'object' ? doc.fieldOverrides : undefined;
@@ -630,7 +634,7 @@ function ttlChangesBetween(repo, base, S, changed) {
     scanned.push(f);
     const keysOf = (text, side) => {
       if (text === null || text.includes('\0')) return [];
-      let doc; try { doc = cjsonParse(text); } catch { hard.push(f + ' could hold a Firestore TTL policy (it mentions fieldOverrides or a ttl key) but cannot be parsed at ' + side); return []; }
+      let doc; try { doc = cjsonParse(text); } catch { hard.push(f + ' could hold a Firestore TTL policy (it mentions fieldOverrides) but cannot be parsed at ' + side); return []; }
       const k = ttlPolicyKeys(doc);
       if (k.bad) { hard.push(f + ' ' + k.bad + ' at ' + side); return []; }
       return k.keys;

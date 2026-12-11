@@ -1701,7 +1701,7 @@ c('D37 WO-0804 QA F1 a TTL policy added through a redirected indexes file, or in
   for (const x of [w2, w3, w4, w5]) fs.rmSync(x.ws, { recursive: true, force: true });
   return refused(r1, /TTL policy changes since .*\(payments\.createdAt\)/) && refused(r2, /firebase\.json names firestore indexes infra\/nowhere\.json, which is not a tracked file/) &&
     r3.status === 0 && /qa\/old\/firebase\.json names firestore indexes local\.indexes\.json/.test((r3.json.event.data.authorization.ttl.unresolved || []).join()) &&
-    refused(r4, /TTL policy changes since .*\(payments\.createdAt\)/) && refused(r5, /infra\/odd\/policy-data\.json could hold a Firestore TTL policy \(it mentions fieldOverrides or a ttl key\) but cannot be parsed/);
+    refused(r4, /TTL policy changes since .*\(payments\.createdAt\)/) && refused(r5, /infra\/odd\/policy-data\.json could hold a Firestore TTL policy \(it mentions fieldOverrides\) but cannot be parsed/);
 });
 c('D40 WO-0804 QA R1 two steps: release 1 adding a non-JSON file holding a TTL policy is refused (content rule, any extension); release 2 pointing firebase.json at that already-released file is refused (deployed sets)', (w) => {
   const ttlTxt = '// cjson: comments allowed\n' + IDX_TTL1;
@@ -1719,6 +1719,16 @@ c('D41 WO-0804 QA R2 a non-firebase-named config naming ../idx.txt (new, or alre
   const w3 = world(); const h = icFlow(w3, { beforeTag: { ...icBase, 'idx.txt': IDX0 }, ...pr({ 'deploy/prod.json': cfg }) }); const r3 = icRelease(w3, h);
   for (const x of [w2, w3]) fs.rmSync(x.ws, { recursive: true, force: true });
   return refused(r1, /TTL policy changes since .*\(payments\.createdAt\)/) && refused(r2, /TTL policy changes since .*\(payments\.createdAt\)/) && r3.status === 0;
+});
+c('D42 WO-0804 a changed .ts/.md that only mentions a ttl: key or an unrelated \\u escape passes the delegation; unparseable text containing fieldOverrides, or a \\u-escaped fieldOverrides holding TTL, still refuses', (w) => {
+  const f = icFlow(w, { beforeTag: icBase, ...pr({ 'functions/src/memberDirectoryModel.ts': 'export const cache = { ttl: 300, dash: "\\u2014" };\n', 'docs/DEPLOYMENT.md': 'Set `ttl: true` only with a signed TTL decision.\n' }) });
+  const ok = icRelease(w, f);
+  const w2 = world(); const g = icFlow(w2, { beforeTag: icBase, ...pr({ 'docs/notes.md': 'fieldOverrides with a ttl policy go in the indexes file\n' }) }); const no = icRelease(w2, g);
+  // A TTL policy spelled with \u escapes ("\u0066ieldOverrides") is decoded and still caught.
+  const w3 = world(); const h = icFlow(w3, { beforeTag: icBase, ...pr({ 'data/x.txt': '{"\\u0066ieldOverrides":[{"collectionGroup":"payments","fieldPath":"createdAt","ttl":true}]}' }) }); const esc = icRelease(w3, h);
+  for (const x of [w2, w3]) fs.rmSync(x.ws, { recursive: true, force: true });
+  return ok.status === 0 && ok.json.event.data.authorization.ttl.changes.length === 0 && refused(no, /docs\/notes\.md could hold a Firestore TTL policy/) &&
+    refused(esc, /TTL policy changes since .*\(payments\.createdAt\)/);
 });
 c('D38 WO-0804 QA F1 a TTL change with an Owner-signed APPROVE_PRODUCTION for exactly S naming TTL passes (recorded); signed words without TTL, or for another commit, do not; a non-TTL index change passes', (w) => {
   const f = icFlow(w, { beforeTag: icBase, ...pr({ 'firestore.indexes.json': IDX_TTL1 }) });
