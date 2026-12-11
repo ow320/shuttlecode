@@ -493,8 +493,13 @@ function authorizationAudit(a) {
   if (a.kind === OA.DELEGATE) {
     const c = a.conditions || {};
     lines.push('  standing release delegation: projects ' + (a.projects || []).join(', ') + ' · valid until ' + a.expiresAt + ' · scope config sha256 ' + String(a.scopeSha256 || '').slice(0, 12));
-    lines.push('  routine scope: ' + a.changed + ' path(s) changed since release tag ' + a.releaseTag + ', none in a denied class');
-    if (c['independent-qa-pass']) lines.push('  condition independent-qa-pass: certificate event ' + c['independent-qa-pass'].certificate + ' by ' + c['independent-qa-pass'].certifiedBy + ', QA PASS by ' + c['independent-qa-pass'].qa);
+    // WO-0804: the delegation covers every release; the changed paths are counted, not checked against a deny list.
+    lines.push('  release base: ' + a.changed + ' path(s) changed since release tag ' + a.releaseTag + ' (contains it: no rollback; no path list applies under the delegation)');
+    if (c['independent-qa-pass']) {
+      const q = c['independent-qa-pass'];
+      lines.push('  condition independent-qa-pass: certificate event ' + q.certificate + ' by ' + q.certifiedBy + ', QA PASS by ' + q.qa +
+        (q.financialImpact || q.securityImpact ? ' · QA attests financialImpact ' + (q.financialImpact || 'unattested') + ', securityImpact ' + (q.securityImpact || 'unattested') + ' (recorded, not a condition)' : ''));
+    }
     if (c['staging-certified']) lines.push('  condition staging-certified: staging evidence event ' + c['staging-certified'].evidence + ' (' + c['staging-certified'].ref + ')');
     if (c['owner-chat-approval']) lines.push('  owner chat approval (evidence, not authority): event ' + c['owner-chat-approval'].event + ' "' + c['owner-chat-approval'].quote + '"');
   } else if (a.baseSha) {

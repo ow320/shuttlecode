@@ -636,7 +636,7 @@ function checkConditional(st, events, bySeq, req, data, appr, cert) {
   }
   // WO-0804: the scope config's deny lists now bound CONDITIONAL approvals only (the standing delegation no longer reads
   // them). A conditional approval is only as narrow as those lists, so without them it is refused, never widened to the floor.
-  if (!OA.hasDenyLists(configs)) return renew('the committed scope config carries no deny lists (WO-0804 retired them), so a conditional approval cannot be bounded');
+  if (!OA.hasDenyLists(configs)) return renew('a conditional approval requires the deny lists of the committed scope config (projects["*"]), and it has none, so the approval cannot be bounded');
   const outOfScope = OA.scopeProblems(p, g.changed, OA.denyGlobs(configs, a.project));
   if (outOfScope.length) return renew('outside the conditional scope: ' + outOfScope.join('; '));
   data.approvalSeq = appr.seq;

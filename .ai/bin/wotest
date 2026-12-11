@@ -1055,7 +1055,7 @@ c('OT17 the scope config shipped with the tools parses, names every class, and t
 });
 c('OT17b WO-0804 with a scope config that has no deny lists a conditional approval is refused at use, naming the renewal, never widened to the verifier floor', (w) => {
   const f = conditionalFlow(w, undefined, { noDenyScope: true });
-  return refused(deploying(w, f.id, f.decision), /carries no deny lists \(WO-0804 retired them\), so a conditional approval cannot be bounded .*renewed Owner authorization needed/);
+  return refused(deploying(w, f.id, f.decision), /a conditional approval requires the deny lists of the committed scope config .* has none, so the approval cannot be bounded .*renewed Owner authorization needed/);
 });
 c('OT17c WO-0804 the shipped scope config names the four delegation targets (forged-sports, icon-badminton, League, Growth) with their canonical origin and strict release-tag pattern, all in forgedAll', () => {
   const d = JSON.parse(fs.readFileSync(path.join(__dirname, 'owner-approve-scope.json'), 'utf8')).delegation || {};
@@ -1277,11 +1277,14 @@ c('D1 a routine release under the standing delegation (QA PASS + staging for the
     a.conditions['independent-qa-pass'].qa === B && typeof a.conditions['staging-certified'].evidence === 'number' && a.conditions['owner-chat-approval'].quote === 'Approved' &&
     a.keyId === OA.keyIdOf(TEST_PUB) && d.status === 0 && state(w, f.id).state === 'DEPLOYED' && r2.status === 0 && human.status === 0;
 });
-c('D1b the DEPLOYING transition prints the delegation audit (projects, expiry, conditions, chat words as evidence)', (w) => {
+c('D1b the DEPLOYING transition prints the delegation audit (projects, expiry, conditions, release base, recorded QA impacts, chat words as evidence)', (w) => {
   const f = delegationFlow(w);
   const r = spawnSync(process.execPath, [WO_BIN, 'transition', f.id, '--to', 'DEPLOYING', '--session', C, '--approval', String(f.decision), ...FSEP], { encoding: 'utf8', env: { ...process.env, AI_DIR: w.ai, AI_WORKSPACE_ROOT: w.ws, AI_SESSION_TOKEN: tokenOf(C), ...testOriginEnv(w) } });
   return r.status === 0 && /authorized by DELEGATE_PRODUCTION_RELEASES/.test(r.stdout) && /standing release delegation: projects forged-sports · valid until/.test(r.stdout) &&
-    /owner chat approval \(evidence, not authority\): event \d+ "Approved"/.test(r.stdout);
+    /owner chat approval \(evidence, not authority\): event \d+ "Approved"/.test(r.stdout) &&
+    // WO-0804: the audit no longer claims a deny check; it states the paths counted and the impacts QA attested.
+    /release base: 1 path\(s\) changed since release tag prod\/forged-sports\/20261201T000000Z \(contains it: no rollback/.test(r.stdout) && !/none in a denied class/.test(r.stdout) &&
+    /QA attests financialImpact none, securityImpact none \(recorded, not a condition\)/.test(r.stdout);
 });
 c('D2 an expired delegation is refused, naming the per-release fallback', (w) => {
   const f = delegationFlow(w);
