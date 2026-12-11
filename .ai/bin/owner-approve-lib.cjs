@@ -388,6 +388,23 @@ function denyGlobs(configs, project) {
   return out;
 }
 /**
+ * WO-0804 QA F2: data migrations and backfills are destructive-capable, so the standing delegation never covers them.
+ * The "migrations" class of the scope config (the "*" entry and the project's) plus this floor, which an edited config
+ * cannot drop. Each hit: "<path> is in the destructive class migrations (data migration/backfill)".
+ */
+const DESTRUCTIVE_FLOOR = ['**/migrations/**', '**/*migrat*', '**/*migrat*/**', '**/*backfill*', '**/*backfill*/**'];
+function destructiveProblems(changed, configs, project) {
+  const set = new Map(DESTRUCTIVE_FLOOR.map((g) => [JSON.stringify(g), g]));
+  for (const g of denyGlobs(configs || [], project).migrations || []) set.set(JSON.stringify(g), g);
+  const globs = [...set.values()];
+  const out = [];
+  for (const f of changed) {
+    const hit = globs.find((g) => denyEntryMatches(g, f));
+    if (hit !== undefined) out.push(f + ' is in the destructive class migrations (data migration/backfill)' + denyEntryLabel(hit));
+  }
+  return out;
+}
+/**
  * WO-0804: does a scope config carry the shared ("*") deny lists a conditional approval is bounded by? They now serve
  * CONDITIONAL approvals only (the standing delegation no longer reads them); without them a conditional approval is
  * refused, never widened to the floor.
@@ -494,5 +511,5 @@ module.exports = { DELEGATE, MAX_DELEGATION_DAYS, MAX_DELEGATION_MS, buildDelega
   readDelegationRevocations, parseDelegationRevocations, delegationRevocationOf, CLOCK_SKEW_MS, lowS, isLowS, PREFIX, CONTEXT, PREFIX2, CONTEXT2, KINDS, DENY_CLASSES, CONDITIONS, MAX_RELEASES, DENY_FLOOR, MAX_LIFETIME_MS,
   PINNED_KEY_FILE, PINNED_P256_KEY_FILE, SCOPE_FILE, publicKeyOf, p256KeyOf, keyIdOf, buildPayload, signToken, signToken2, foa2Body,
   foa2Token, decodeToken, verifyToken, trustedKeyText, trustedP256KeyText, pinStatus, p256PinStatus, scopeConfigStatus, globRe,
-  denyGlobs, denyEntryMatches, hasDenyLists, scopeProblems, revocationOf, ownerAuthorization, ownerAuthorizationDetail, nonceOf, howTo, encryptPrivateKey,
+  denyGlobs, denyEntryMatches, hasDenyLists, DESTRUCTIVE_FLOOR, destructiveProblems, scopeProblems, revocationOf, ownerAuthorization, ownerAuthorizationDetail, nonceOf, howTo, encryptPrivateKey,
   decryptPrivateKey };

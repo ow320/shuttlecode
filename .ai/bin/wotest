@@ -1606,9 +1606,10 @@ c('D29 WO-0777 routine ICON work on the audited backend allow-list (camp attenda
   const q = r.json && r.json.event.data.authorization.conditions['independent-qa-pass'];
   return r.status === 0 && q.financialImpact === 'none' && q.securityImpact === 'none' && q.independence === 'token' && r.json.event.data.authorization.changed === 4;
 });
-c('D30 WO-0804 ICON: a money module, the security rules, deploy tooling, the backend outside the old allow-list, the indexes and the frontend Firebase config are all authorized under the delegation in one release, with QA attesting money and security present (recorded, not refused)', (w) => {
-  const files = ['functions/src/balanceChargeHold.ts', 'src/lib/square.ts', 'firestore.rules', 'scripts/ship.sh', 'firebase.json', 'functions/src/fooBackfill.ts', 'firestore.indexes.json', 'functions/src/index.ts', 'functions/src/shared.ts', 'src/lib/firebaseConfig.ts'];
-  const f = icFlow(w, { files: Object.fromEntries(files.map((x, i) => [x, 'change ' + i])), protectedReviewed: files, financialImpact: 'present', securityImpact: 'present' });
+c('D30 WO-0804 ICON: a money module, the security rules, deploy tooling, the backend outside the old allow-list and the frontend Firebase config are all authorized under the delegation in one release, with QA attesting money and security present (recorded, not refused)', (w) => {
+  // WO-0804 QA F1/F2: a TTL policy and a backfill are never in a delegated release (D36-D39); firebase.json stays valid JSON.
+  const files = ['functions/src/balanceChargeHold.ts', 'src/lib/square.ts', 'firestore.rules', 'scripts/ship.sh', 'firebase.json', 'functions/src/index.ts', 'functions/src/shared.ts', 'src/lib/firebaseConfig.ts'];
+  const f = icFlow(w, { files: Object.fromEntries(files.map((x, i) => [x, x === 'firebase.json' ? '{"hosting":{"public":"out"}}' : 'change ' + i])), protectedReviewed: files, financialImpact: 'present', securityImpact: 'present' });
   const r = icRelease(w, f);
   const a = r.json && r.json.event.data.authorization;
   const q = a && a.conditions['independent-qa-pass'];
@@ -1676,6 +1677,53 @@ c('D35 WO-0804 with QA attesting money and security present, every other conditi
   const otherSha = deployingFs(w, f.id, f.decision);
   return refused(noQa, /records no QA PASS/) && refused(noStaging, /staging-certified not met/) && refused(noChat, /no owner-chat-approval covering/) &&
     refused(expired, /expired/) && refused(revoked, /was revoked at .*\(every delegation\)/) && refused(otherSha, /independent-qa-pass not met: certificate \d+ for [0-9a-f]{7} records no QA PASS/);
+});
+
+// ---- WO-0804 QA F1/F2: destructive data operations stay outside the delegation, checked by the lifecycle ----
+const IDX0 = JSON.stringify({ indexes: [], fieldOverrides: [] });
+const IDX_TTL1 = JSON.stringify({ indexes: [], fieldOverrides: [{ collectionGroup: 'payments', fieldPath: 'createdAt', ttl: true, indexes: [] }] });
+const FBJ = (idx, extra = {}) => JSON.stringify({ firestore: { rules: 'firestore.rules', indexes: idx }, ...extra });
+const pr = (files) => ({ files, protectedReviewed: [...new Set([...Object.keys(files), 'firebase.json', 'qa/local/firebase.json', 'qa/old/firebase.json', 'scripts/production-approval-gate.mjs', 'firestore.indexes.json'])] });
+const icBase = { 'firebase.json': FBJ('firestore.indexes.json', { functions: [{ source: 'functions', predeploy: ['node scripts/production-approval-gate.mjs --predeploy'] }] }), 'firestore.indexes.json': IDX0, 'scripts/production-approval-gate.mjs': 'gate', 'qa/local/firebase.json': FBJ('firestore.indexes.json') };
+c('D36 WO-0804 QA F1 one delegated release that drops the gate and its predeploy hook and adds a TTL policy is refused by the lifecycle (which the release does not ship); the refusal names the signed TTL fallback', (w) => {
+  const f = icFlow(w, { beforeTag: icBase, ...pr({ 'firebase.json': FBJ('firestore.indexes.json'), 'scripts/production-approval-gate.mjs': '// removed', 'scripts/ship.sh': 'firebase deploy', 'firestore.indexes.json': IDX_TTL1 }) });
+  const r = icRelease(w, f);
+  return refused(r, /a Firestore TTL policy changes since wo0001-production-20261201 \(payments\.createdAt\).*destructive data operation the delegation never covers/) && /--quote \\"TTL:/.test(r.stdout) && /--sha [0-9a-f]{40} --project icon-badminton/.test(r.stdout);
+});
+c('D37 WO-0804 QA F1 a TTL policy added through a redirected indexes file, or in any odd-named changed JSON (forged QA FU-1), is refused; changed unparseable JSON mentioning ttl is refused; a changed config naming an untracked indexes file is refused; an unchanged config naming one is only recorded', (w) => {
+  const f = icFlow(w, { beforeTag: icBase, ...pr({ 'firebase.json': FBJ('infra/db/prod-idx.json'), 'infra/db/prod-idx.json': IDX_TTL1 }) });
+  const r1 = icRelease(w, f);
+  const w2 = world(); const g = icFlow(w2, { beforeTag: icBase, ...pr({ 'firebase.json': FBJ('infra/nowhere.json') }) }); const r2 = icRelease(w2, g);
+  const w3 = world(); const h = icFlow(w3, { beforeTag: { ...icBase, 'qa/old/firebase.json': FBJ('local.indexes.json') }, ...pr({ 'src/app/page.tsx': 'x' }) }); const r3 = icRelease(w3, h);
+  // forged QA FU-1: a deploy can name any file (-c infra/league/evil.json naming ttl.json): every changed .json is read.
+  const w4 = world(); const k = icFlow(w4, { beforeTag: icBase, ...pr({ 'infra/league/evil.json': FBJ('ttl.json'), 'infra/league/ttl.json': IDX_TTL1 }) }); const r4 = icRelease(w4, k);
+  const w5 = world(); const m = icFlow(w5, { beforeTag: icBase, ...pr({ 'infra/odd/policy-data.json': '{ "fieldOverrides": [ { "ttl": true, ' }) }); const r5 = icRelease(w5, m);
+  for (const x of [w2, w3, w4, w5]) fs.rmSync(x.ws, { recursive: true, force: true });
+  return refused(r1, /TTL policy changes since .*\(payments\.createdAt\)/) && refused(r2, /firebase\.json names firestore indexes infra\/nowhere\.json, which is not a tracked file/) &&
+    r3.status === 0 && /qa\/old\/firebase\.json names firestore indexes local\.indexes\.json/.test((r3.json.event.data.authorization.ttl.unresolved || []).join()) &&
+    refused(r4, /TTL policy changes since .*\(payments\.createdAt\)/) && refused(r5, /infra\/odd\/policy-data\.json cannot be parsed and mentions \\"ttl\\"/);
+});
+c('D38 WO-0804 QA F1 a TTL change with an Owner-signed APPROVE_PRODUCTION for exactly S naming TTL passes (recorded); signed words without TTL, or for another commit, do not; a non-TTL index change passes', (w) => {
+  const f = icFlow(w, { beforeTag: icBase, ...pr({ 'firestore.indexes.json': IDX_TTL1 }) });
+  signedDecision(w, f.id, prodToken(f.id, f.S, { project: 'icon-badminton', quote: 'ship it' }));
+  signedDecision(w, f.id, prodToken(f.id, 'c'.repeat(40), { project: 'icon-badminton', quote: 'TTL: wrong commit' }));
+  const noWords = icRelease(w, f);
+  const ok = signedDecision(w, f.id, prodToken(f.id, f.S, { project: 'icon-badminton', quote: 'TTL: purge payments after 7 years' })).json.event.seq;
+  const r = icRelease(w, f);
+  const a = r.json && r.json.event.data.authorization;
+  const w2 = world(); const g = icFlow(w2, { beforeTag: icBase, ...pr({ 'firestore.indexes.json': JSON.stringify({ indexes: [{ collectionGroup: 'bookings', fields: [] }], fieldOverrides: [] }) }) });
+  const nonTtl = icRelease(w2, g); fs.rmSync(w2.ws, { recursive: true, force: true });
+  return refused(noWords, /TTL policy changes/) && r.status === 0 && a.ttl.changes.join() === 'payments.createdAt' && a.ttl.approval.event === ok &&
+    nonTtl.status === 0 && nonTtl.json.event.data.authorization.ttl.changes.length === 0 && nonTtl.json.event.data.authorization.ttl.indexFiles.includes('firestore.indexes.json');
+});
+c('D39 WO-0804 QA F2 data migrations and backfills are a destructive class the delegation never covers (forged and ICON); the per-release token still releases them', (w) => {
+  const f = delegationFlow(w, { files: { 'packages/domain/src/fooBackfill.ts': 'x' } });
+  const r1 = deployingFs(w, f.id, f.decision);
+  const w2 = world(); const g = icFlow(w2, { files: { 'functions/migrations/001-split.ts': 'x' } }); const r2 = icRelease(w2, g); fs.rmSync(w2.ws, { recursive: true, force: true });
+  const exact = signedDecision(w, f.id, prodToken(f.id, f.S, { project: FS })).json.event.seq;
+  const r3 = deployingFs(w, f.id, exact);
+  return refused(r1, /fooBackfill\.ts is in the destructive class migrations \(data migration\/backfill\)/) && /owner-approve production --work-order/.test(r1.stdout) &&
+    refused(r2, /functions\/migrations\/001-split\.ts is in the destructive class migrations/) && r3.status === 0;
 });
 
 // Lesson turned into a check (WO-0717: three repair rounds were caused by test

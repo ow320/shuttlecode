@@ -882,7 +882,17 @@ mechanically.
     in any config scope, may rewrite them. Tags are read from the pinned `originUrl`, never from the remote name;
   - S contains, and is not, P's newest release: the newest tag that matches the strict `releaseTagPattern`, is annotated
     and is confirmed on origin (rc, candidate, lightweight and local-only tags never count);
-  - (WO-0804) no path list refuses: the paths changed since that tag are only counted in the audit;
+  - (WO-0804) no path list refuses, except the **destructive class** (WO-0804 QA F2): a data migration or backfill
+    (`**/migrations/**`, `**/*migrat*`, `**/*backfill*`, plus the scope config's `migrations` entries) changed since
+    that tag needs a per-release Owner approval. Other changed paths are only counted in the audit;
+  - (WO-0804 QA F1) no Firestore TTL policy changes between that tag and S, unless an Owner-signed `APPROVE_PRODUCTION`
+    for exactly S and P whose signed words name TTL is recorded on the work order. Checked here, in the lifecycle (a
+    release does not ship this code, so it cannot drop the check together with the change), over every indexes file
+    any tracked `firebase*.json` names (all database entries), every tracked `firestore*.indexes*.json`, and (forged
+    QA FU-1: a deploy can name any file) **every `.json` file changed since the base**, each read at the base and at S;
+    any `fieldOverrides[].ttl` added, changed or removed counts. Refused as unknowable: a changed `.json` that cannot be
+    parsed and mentions `"ttl"`, a changed indexes file that cannot be parsed, a changed config that cannot be parsed
+    or names an untracked indexes file. The same problems in older files are recorded (`ttl.unresolved`);
   - an `owner-chat-approval` for WO-N names exactly S (WO-0804: the chat "Approved" is the per-release approval; a
     record with no sha or for an ancestor of S does not count). A work-order `owner-revocation` voids earlier chat
     records; one naming the delegation's nonce revokes the delegation.
@@ -890,9 +900,9 @@ mechanically.
   For forged-sports, the forged deploy gate re-checks all of this independently. For icon-badminton (WO-0777),
   `scripts/production-approval-gate.mjs` re-checks it independently in every ICON release tool (below).
 - **Fallback.** Anything else is refused, and the refusal names the per-release
-  `owner-approve production --work-order WO-N --sha S`. That path is unchanged. Outside the delegation it is still needed
-  for destructive production data operations where a release tool requires a signed decision (ICON: a Firestore TTL
-  policy change) and for infrastructure spend. The scope config's deny lists (`projects`) now bound
+  `owner-approve production --work-order WO-N --sha S`. That path is unchanged. Outside the delegation it is always
+  needed for destructive production data operations (a Firestore TTL policy: its signed words name TTL; data
+  migrations/backfills) and for infrastructure spend. The scope config's deny lists (`projects`) now bound
   `APPROVE_PRODUCTION_CONDITIONAL` approvals only; a scope config without them refuses every conditional approval.
 - **Revoke** (any session, unsigned, immediate):
   `.ai/bin/owner-approve revoke-delegation (--nonce N | --all) --reason "…"`. This appends to

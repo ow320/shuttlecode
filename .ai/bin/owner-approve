@@ -9,6 +9,8 @@
 // listed projects, money and security changes included. Each release is still checked: independent QA PASS + staging
 // for the exact commit, the commit contains the newest production release (no rollback), delegation unexpired and
 // unrevoked, chat record present. QA's financialImpact/securityImpact are recorded in the audit, not used to refuse.
+// Never under the delegation (WO-0804 QA F1/F2): a Firestore TTL policy change (needs a signed `production` approval of
+// exactly that commit whose words name TTL) and data migrations/backfills (a signed per-release approval).
 // A per-release `owner-approve production` token still works (and is the fallback whenever a check fails). Touch ID
 // (setup-touch/request) is optional and never required.
 //
@@ -264,17 +266,20 @@ switch (cmd) {
     try { payload = OA.buildPayload({ kind: OA.DELEGATE, projects, days: opt('days', OA.MAX_DELEGATION_DAYS), scopeSha256: sc.sha256, keyId: pubText ? OA.keyIdOf(pubText) : undefined }); } catch (e) { die(2, e.message); }
     if (!fs.existsSync(KEY_ENC) || !pubText) die(1, 'no Owner key yet. One-time setup, in your own terminal at the workspace root: .ai/bin/owner-approve setup');
     const fd = openTty();
-    fs.writeSync(fd, '\nYou are delegating EVERY production release of these projects for ' + Math.round((Date.parse(payload.expiresAt) - Date.parse(payload.issuedAt)) / 864e5) + ' days, money and security changes included:\n  ' + payload.kind + '\n  projects     ' + payload.projects.join(', ') + '\n  environment  production\n  valid until  ' + payload.expiresAt +
-      '\n  scope config sha256 ' + payload.scopeSha256 + '\n  key          ' + payload.keyId +
-      '\nWith this signature, any release of a listed project goes to production once ALL of these hold for its exact commit:\n' +
-      '  - an independent QA PASS (not by the author); QA records whether it touches money or security, and that does NOT stop it,\n' +
-      '  - staging for that exact commit,\n' +
-      '  - it contains the newest production release (no rollback),\n' +
-      '  - your chat "Approved" on record for that work order.\n' +
-      'You are NOT asked again per release, including for payments, refunds, pricing, authorization, identity, rules or deploy tooling.\n' +
-      'Destructive data operations (e.g. a Firestore TTL policy) still need their own signed approval where the deploy tool requires it.\n' +
-      'This signature binds the scope config above: if it ever changes, this delegation stops authorizing until you run this command again.\n' +
-      'You can revoke at any time: .ai/bin/owner-approve revoke-delegation --all --reason "..."\n');
+    const days = Math.round((Date.parse(payload.expiresAt) - Date.parse(payload.issuedAt)) / 864e5);
+    fs.writeSync(fd, '\nYou are signing a standing release delegation:\n  ' + payload.kind + '\n  projects     ' + payload.projects.join(', ') + '\n  environment  production\n  valid until  ' + payload.expiresAt + ' (' + days + ' days)' +
+      '\n  scope config sha256 ' + payload.scopeSha256 + '\n  key          ' + payload.keyId + '\n\n' +
+      'What this means, plainly:\n' +
+      '1. For ' + days + ' days, EVERY release of these projects, money and security changes included, may ship once it has an\n' +
+      '   independent QA PASS and staging for its exact commit and your chat "Approved" for that commit.\n' +
+      '2. Your chat "Approved" is recorded by the releasing session and is NOT cryptographically verified. Only this\n' +
+      '   signature, its expiry and revocation are cryptographic limits: an agent holding this live delegation can release\n' +
+      '   anything that passes QA and staging.\n' +
+      '3. QA independence is procedural, not cryptographic: the tools cannot prove a different agent did the QA.\n' +
+      '4. Never covered: Firestore TTL policies and data migrations/backfills. Each needs its own signed per-release approval.\n' +
+      '5. A release may change its own release tooling (the deploy scripts and gates).\n' +
+      '6. Revoke at any time: .ai/bin/owner-approve revoke-delegation --all --reason "..."\n' +
+      'If the scope config above changes, this delegation stops working until you sign again.\n');
     const pass = ask(fd, 'Passphrase to sign (Ctrl-C to cancel): ', true);
     let key;
     try { key = OA.decryptPrivateKey(fs.readFileSync(KEY_ENC, 'utf8'), pass); } catch (e) { die(1, e.message); }

@@ -519,14 +519,112 @@ function checkDelegation(st, events, bySeq, req, data, appr, cert) {
   if (!st.repo) return 'a delegated release needs a work order planned with --repo (to prove it contains the newest release)';
   const g = releaseBase(st.repo, pc, S);
   if (g.why) return fallback(g.why);
+  // WO-0804 QA F2: data migrations and backfills are destructive-capable: never under the delegation.
+  const destructive = OA.destructiveProblems(g.changed, configs, req.project);
+  if (destructive.length) return fallback('a destructive change since ' + g.tag + ' needs a per-release Owner approval: ' + destructive.join('; '));
+  // WO-0804 QA F1: a Firestore TTL policy bulk-deletes production data. Checked HERE (the release does not ship this
+  // code, so it cannot drop the check together with the change), between the release base and S, over every indexes
+  // file any firebase*.json names plus every tracked firestore*.indexes*.json.
+  const ttl = ttlChangesBetween(st.repo, g.commit, S, g.changed);
+  if (ttl.why) return fallback(ttl.why);
+  let ttlApproval = null;
+  if (ttl.changes.length) {
+    ttlApproval = signedTtlDecision(events, appr.wo, S, req);
+    if (!ttlApproval) return fallback('a Firestore TTL policy changes since ' + g.tag + ' (' + ttl.changes.join(', ') + '): a TTL policy bulk-deletes production documents, a destructive data operation the delegation never covers; it needs an Owner-signed APPROVE_PRODUCTION for exactly ' + S + ' whose signed words name TTL (`.ai/bin/owner-approve production --work-order ' + appr.wo + ' --sha ' + S + ' --project ' + req.project + ' --environment ' + req.environment + ' --quote "TTL: <what is deleted and why>"`), recorded on ' + appr.wo);
+  }
   // The Owner's chat approval (evidence, not authority) must be on record for this work order.
   const chat = chatApprovalFor(events, S);
   if (!chat) return fallback('no owner-chat-approval covering ' + S.slice(0, 7) + ' is recorded for ' + appr.wo + ' (WO-0804: it must name exactly ' + S + '; a record without a sha or for an ancestor does not count; record the Owner\'s words: `.ai/bin/owner-approve record-chat --work-order ' + appr.wo + ' --sha ' + S + ' --quote "<exact words>" --session <id>`)');
   data.approvalSeq = appr.seq;
   data.authorization = { kind: p.kind, keyId: auth.keyId, nonce: p.nonce, releaseSha: S, project: req.project, environment: req.environment, projects: p.projects,
     expiresAt: p.expiresAt, scopeSha256: p.scopeSha256, releaseTag: g.tag, changed: g.changed.length,
+    ttl: { indexFiles: ttl.files, changes: ttl.changes, ...(ttlApproval ? { approval: ttlApproval } : {}), ...(ttl.unresolved.length ? { unresolved: ttl.unresolved } : {}) },
     conditions: { 'independent-qa-pass': { certificate: cert.seq, certifiedBy: cert.session, qa: qs.qa.session, independence: qs.independence, financialImpact, securityImpact }, 'staging-certified': { evidence: qs.stg.seq, ref: qs.stg.data.ref },
       'owner-chat-approval': { event: chat.seq, quote: chat.data.quote, ...(chat.data.sha ? { sha: chat.data.sha } : {}), ...(chat.data.condition ? { condition: chat.data.condition } : {}) } } };
+  return null;
+}
+
+/**
+ * WO-0804 QA F1: the files of a commit and the Firestore indexes paths its firebase*.json configs name (each firestore
+ * entry, single or per-database array, resolved against that config's directory). problems: [{ file, also?, why }]
+ * (a config that cannot be parsed, a named path that is not a tracked file).
+ */
+function firestoreConfigsAt(repo, commit) {
+  const ls = gitOk(repo, ['-c', 'core.quotepath=off', 'ls-tree', '-r', '--name-only', '-z', commit]);
+  if (ls.status !== 0) return { error: 'cannot list the files of ' + commit.slice(0, 7) };
+  const files = new Set(ls.stdout.split('\0').filter(Boolean));
+  const problems = []; const named = new Set();
+  for (const f of [...files].filter((x) => /^firebase[^/]*\.json$/i.test(path.posix.basename(x)))) {
+    let cfg; try { cfg = JSON.parse(gitShow(repo, commit, f)); } catch { problems.push({ file: f, why: f + ' cannot be parsed' }); continue; }
+    const fsCfg = cfg && cfg.firestore;
+    for (const e of Array.isArray(fsCfg) ? fsCfg : fsCfg ? [fsCfg] : []) {
+      if (!e || e.indexes === undefined) continue;
+      if (typeof e.indexes !== 'string') { problems.push({ file: f, why: f + ' names a non-string firestore indexes path' }); continue; }
+      const p = path.posix.normalize(path.posix.join(path.posix.dirname(f), e.indexes));
+      if (p.startsWith('../') || path.posix.isAbsolute(p) || !files.has(p)) { problems.push({ file: f, also: p, why: f + ' names firestore indexes ' + e.indexes + ', which is not a tracked file of the repository' }); continue; }
+      named.add(p);
+    }
+  }
+  return { files, named, problems };
+}
+function gitShow(repo, commit, f) { const r = gitOk(repo, ['show', commit + ':' + f]); return r.status === 0 ? r.stdout : null; }
+
+/**
+ * WO-0804 QA F1 (+ forged QA FU-1: a deploy can name any config/indexes file, so names alone are not trusted): the
+ * Firestore TTL policies that differ between the release base and S, over every candidate file read at both commits:
+ * each indexes path any firebase*.json names on either side, every tracked firestore*.indexes*.json on either side,
+ * and EVERY .json file changed since the base. A policy is a fieldOverrides[] entry with a ttl key, keyed
+ * "<collectionGroup>.<fieldPath>" (values across files, sorted). Refused (cannot rule a TTL change out): a changed .json
+ * that cannot be parsed and contains "ttl"; a changed indexes file that cannot be parsed or whose fieldOverrides is not a
+ * list; a config changed since the base that cannot be parsed or names an untracked indexes path. The same problems in
+ * files unchanged since the base are recorded only (e.g. a local emulator config naming an untracked file).
+ * @returns {{ why: string } | { why: null, files: string[], changes: string[], unresolved: string[] }}
+ */
+function ttlChangesBetween(repo, base, S, changed) {
+  const A = firestoreConfigsAt(repo, base); const B = firestoreConfigsAt(repo, S);
+  if (A.error || B.error) return { why: 'cannot read the Firestore indexes (' + (A.error || B.error) + '); a TTL policy change cannot be ruled out (refusing rather than guessing)' };
+  const moved = new Set(changed);
+  const hard = B.problems.filter((x) => moved.has(x.file) || (x.also && moved.has(x.also))).map((x) => x.why);
+  const unresolved = B.problems.filter((x) => !(moved.has(x.file) || (x.also && moved.has(x.also)))).map((x) => x.why);
+  const isIdx = (f) => /^firestore[^/]*\.indexes[^/]*\.json$/i.test(path.posix.basename(f));
+  const indexes = new Set([...A.named, ...B.named, ...[...A.files, ...B.files].filter(isIdx)]);
+  const candidates = [...new Set([...indexes, ...changed.filter((f) => /\.json$/i.test(f))])].sort();
+  const policiesAt = (commit, side) => {
+    const m = new Map();
+    for (const f of candidates) {
+      const text = gitShow(repo, commit, f);
+      if (text === null) continue;
+      let doc; try { doc = JSON.parse(text); } catch {
+        if (side === 'S' && moved.has(f) && (indexes.has(f) || /"ttl"/i.test(text))) hard.push(f + ' cannot be parsed' + (indexes.has(f) ? '' : ' and mentions "ttl"'));
+        continue;
+      }
+      const fo = doc && typeof doc === 'object' ? doc.fieldOverrides : undefined;
+      if (fo === undefined) continue;
+      if (!Array.isArray(fo)) { if (side === 'S' && moved.has(f)) hard.push(f + ' has a fieldOverrides that is not a list'); continue; }
+      for (const o of fo) {
+        if (!o || typeof o !== 'object' || !Object.prototype.hasOwnProperty.call(o, 'ttl')) continue;
+        const k = String(o.collectionGroup) + '.' + String(o.fieldPath);
+        m.set(k, [...(m.get(k) || []), JSON.stringify(o.ttl)].sort());
+      }
+    }
+    return m;
+  };
+  const a = policiesAt(base, 'base'); const b = policiesAt(S, 'S');
+  if (hard.length) return { why: 'a TTL policy change cannot be ruled out: ' + hard.join('; ') };
+  const keys = new Set([...a.keys(), ...b.keys()]);
+  const changes = [...keys].filter((k) => JSON.stringify(a.get(k) || []) !== JSON.stringify(b.get(k) || [])).sort();
+  return { why: null, files: candidates, changes, unresolved };
+}
+
+/** WO-0804 QA F1: an Owner-signed APPROVE_PRODUCTION for exactly S and this project whose signed words name TTL, unrevoked. */
+function signedTtlDecision(events, wo, S, req) {
+  for (const e of [...events].reverse()) {
+    if (e.type !== 'owner-decision' || !e.data || !e.data.approvalToken) continue;
+    const auth = ownerAuthCheck(e, { kind: 'APPROVE_PRODUCTION', workOrder: wo, sha: S, project: req.project, environment: req.environment }, { ...req, at: undefined });
+    const q = auth.payload;
+    if (auth.error || !q || !/\bTTL\b/i.test(String(q.quote || '')) || OA.revocationOf(events, q)) continue;
+    return { event: e.seq, nonce: q.nonce, quote: q.quote };
+  }
   return null;
 }
 

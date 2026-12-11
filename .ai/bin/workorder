@@ -494,7 +494,8 @@ function authorizationAudit(a) {
     const c = a.conditions || {};
     lines.push('  standing release delegation: projects ' + (a.projects || []).join(', ') + ' · valid until ' + a.expiresAt + ' · scope config sha256 ' + String(a.scopeSha256 || '').slice(0, 12));
     // WO-0804: the delegation covers every release; the changed paths are counted, not checked against a deny list.
-    lines.push('  release base: ' + a.changed + ' path(s) changed since release tag ' + a.releaseTag + ' (contains it: no rollback; no path list applies under the delegation)');
+    lines.push('  release base: ' + a.changed + ' path(s) changed since release tag ' + a.releaseTag + ' (contains it: no rollback; no path list applies under the delegation except data migrations/backfills)');
+    if (a.ttl) lines.push('  Firestore TTL: ' + (a.ttl.changes && a.ttl.changes.length ? 'changes ' + a.ttl.changes.join(', ') + ', Owner-signed TTL decision event ' + (a.ttl.approval || {}).event : 'no TTL policy change') + ' (' + (a.ttl.indexFiles || []).length + ' indexes file(s) checked)');
     if (c['independent-qa-pass']) {
       const q = c['independent-qa-pass'];
       lines.push('  condition independent-qa-pass: certificate event ' + q.certificate + ' by ' + q.certifiedBy + ', QA PASS by ' + q.qa +
