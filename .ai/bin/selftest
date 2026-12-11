@@ -28,6 +28,20 @@ const path = require('path');
 const { execFileSync } = require('child_process');
 
 const REAL_ROOT = path.resolve(__dirname, '..', '..');
+// WO-0805: forged-coach was retired by WO-0109. The fixtures need a real linked worktree of the forged repository (a
+// sibling checkout sharing its git common dir); take any that exists, else the canonical checkout itself (case G then
+// tests the same checkout, which a MIGRATION blocks too).
+const COACH = (() => {
+  try {
+    const out = execFileSync('git', ['-C', path.join(REAL_ROOT, 'forged'), 'worktree', 'list', '--porcelain'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    for (const line of out.split('\n')) {
+      if (!line.startsWith('worktree ')) continue;
+      const wt = line.slice('worktree '.length);
+      if (path.dirname(wt) === REAL_ROOT && path.basename(wt) !== 'forged' && fs.existsSync(path.join(wt, '.git'))) return path.basename(wt);
+    }
+  } catch { /* no forged repository: fall through */ }
+  return 'forged';
+})();
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-selftest-'));
 for (const d of ['sessions', 'locks', 'work-orders']) fs.mkdirSync(path.join(tmp, d), { recursive: true });
 
@@ -78,32 +92,32 @@ function reset() {
 const cases = [
   {
     id: 'A', name: 'Overlapping WRITE inside a broader WRITE claim, same repo',
-    setup() { session('s-a', 'ACTIVE', 1); lock('src', 's-a', { repo: 'forged-coach', paths: ['src/**'], mode: 'WRITE' }); },
-    ask: ['--repo', 'forged-coach', '--paths', 'src/booking/**', '--mode', 'WRITE', '--session', 's-b'],
+    setup() { session('s-a', 'ACTIVE', 1); lock('src', 's-a', { repo: COACH, paths: ['src/**'], mode: 'WRITE' }); },
+    ask: ['--repo', COACH, '--paths', 'src/booking/**', '--mode', 'WRITE', '--session', 's-b'],
     expect: 'BLOCKED',
   },
   {
     id: 'B', name: 'Unrelated repo while another session holds forged-coach',
-    setup() { session('s-a', 'ACTIVE', 1); lock('src', 's-a', { repo: 'forged-coach', paths: ['src/**'], mode: 'WRITE' }); },
+    setup() { session('s-a', 'ACTIVE', 1); lock('src', 's-a', { repo: COACH, paths: ['src/**'], mode: 'WRITE' }); },
     ask: ['--repo', 'agency-site', '--paths', 'docs/**', '--mode', 'WRITE', '--session', 's-b'],
     expect: 'ALLOW',
   },
   {
     id: 'C', name: 'Stable-tree TEST blocks new writes in the same repo',
-    setup() { session('s-a', 'TESTING', 1); lock('emu', 's-a', { repo: 'forged-coach', paths: ['**'], mode: 'TEST', stableTree: true }); },
-    ask: ['--repo', 'forged-coach', '--paths', 'src/lib/x.ts', '--mode', 'WRITE', '--session', 's-b'],
+    setup() { session('s-a', 'TESTING', 1); lock('emu', 's-a', { repo: COACH, paths: ['**'], mode: 'TEST', stableTree: true }); },
+    ask: ['--repo', COACH, '--paths', 'src/lib/x.ts', '--mode', 'WRITE', '--session', 's-b'],
     expect: 'BLOCKED',
   },
   {
     id: 'C2', name: 'A TEST that does NOT need a stable tree does not block writes',
-    setup() { session('s-a', 'TESTING', 1); lock('unit', 's-a', { repo: 'forged-coach', paths: ['**'], mode: 'TEST', stableTree: false }); },
-    ask: ['--repo', 'forged-coach', '--paths', 'src/lib/x.ts', '--mode', 'WRITE', '--session', 's-b'],
+    setup() { session('s-a', 'TESTING', 1); lock('unit', 's-a', { repo: COACH, paths: ['**'], mode: 'TEST', stableTree: false }); },
+    ask: ['--repo', COACH, '--paths', 'src/lib/x.ts', '--mode', 'WRITE', '--session', 's-b'],
     expect: 'ALLOW',
   },
   {
     id: 'D', name: 'Stale heartbeat, no terminal status: preserve and report, do not take over',
-    setup() { session('s-a', 'ACTIVE', 240); lock('src', 's-a', { repo: 'forged-coach', paths: ['src/**'], mode: 'WRITE', hb: 240 }); },
-    ask: ['--repo', 'forged-coach', '--paths', 'src/booking/**', '--mode', 'WRITE', '--session', 's-b'],
+    setup() { session('s-a', 'ACTIVE', 240); lock('src', 's-a', { repo: COACH, paths: ['src/**'], mode: 'WRITE', hb: 240 }); },
+    ask: ['--repo', COACH, '--paths', 'src/booking/**', '--mode', 'WRITE', '--session', 's-b'],
     expect: 'BLOCKED_STALE_UNVERIFIED',
   },
   {
@@ -128,38 +142,38 @@ const cases = [
   },
   {
     id: 'F', name: 'READ never blocks',
-    setup() { session('s-a', 'ACTIVE', 1); lock('src', 's-a', { repo: 'forged-coach', paths: ['**'], mode: 'WRITE' }); },
-    ask: ['--repo', 'forged-coach', '--paths', 'src/**', '--mode', 'READ', '--session', 's-b'],
+    setup() { session('s-a', 'ACTIVE', 1); lock('src', 's-a', { repo: COACH, paths: ['**'], mode: 'WRITE' }); },
+    ask: ['--repo', COACH, '--paths', 'src/**', '--mode', 'READ', '--session', 's-b'],
     expect: 'ALLOW',
   },
   {
     id: 'G', name: 'MIGRATION in a linked worktree of the same repository',
-    setup() { session('s-a', 'ACTIVE', 1); lock('src', 's-a', { repo: 'forged-coach', paths: ['src/**'], mode: 'WRITE' }); },
+    setup() { session('s-a', 'ACTIVE', 1); lock('src', 's-a', { repo: COACH, paths: ['src/**'], mode: 'WRITE' }); },
     ask: ['--repo', 'forged', '--paths', 'refs', '--mode', 'MIGRATION', '--session', 's-b'],
     expect: 'BLOCKED',
   },
   {
     id: 'G2', name: 'Ordinary writes in two linked worktrees do not collide',
-    setup() { session('s-a', 'ACTIVE', 1); lock('src', 's-a', { repo: 'forged-coach', paths: ['src/**'], mode: 'WRITE' }); },
+    setup() { session('s-a', 'ACTIVE', 1); lock('src', 's-a', { repo: COACH, paths: ['src/**'], mode: 'WRITE' }); },
     ask: ['--repo', 'forged', '--paths', 'src/**', '--mode', 'WRITE', '--session', 's-b'],
     expect: 'ALLOW',
   },
   {
     id: 'H', name: 'Single-holder resource claimed by two different repos',
-    setup() { session('s-a', 'TESTING', 1); lock('emu', 's-a', { repo: 'forged-coach', paths: ['**'], mode: 'TEST', stableTree: true, exclusive: ['firestore-emulator:8080'] }); },
+    setup() { session('s-a', 'TESTING', 1); lock('emu', 's-a', { repo: COACH, paths: ['**'], mode: 'TEST', stableTree: true, exclusive: ['firestore-emulator:8080'] }); },
     ask: ['--repo', 'icon-badminton-site', '--paths', '**', '--mode', 'TEST', '--exclusive', 'firestore-emulator:8080', '--session', 's-b'],
     expect: 'BLOCKED',
   },
   {
     id: 'I', name: 'Lock left behind by a session that declared itself COMPLETE',
-    setup() { session('s-a', 'COMPLETE', 300); lock('src', 's-a', { repo: 'forged-coach', paths: ['src/**'], mode: 'WRITE', hb: 300 }); },
-    ask: ['--repo', 'forged-coach', '--paths', 'src/booking/**', '--mode', 'WRITE', '--session', 's-b'],
+    setup() { session('s-a', 'COMPLETE', 300); lock('src', 's-a', { repo: COACH, paths: ['src/**'], mode: 'WRITE', hb: 300 }); },
+    ask: ['--repo', COACH, '--paths', 'src/booking/**', '--mode', 'WRITE', '--session', 's-b'],
     expect: 'ALLOW',
   },
   {
     id: 'J', name: 'Lock whose owning session record is missing entirely',
-    setup() { lock('src', 's-ghost', { repo: 'forged-coach', paths: ['src/**'], mode: 'WRITE', hb: 5 }); },
-    ask: ['--repo', 'forged-coach', '--paths', 'src/booking/**', '--mode', 'WRITE', '--session', 's-b'],
+    setup() { lock('src', 's-ghost', { repo: COACH, paths: ['src/**'], mode: 'WRITE', hb: 5 }); },
+    ask: ['--repo', COACH, '--paths', 'src/booking/**', '--mode', 'WRITE', '--session', 's-b'],
     expect: 'BLOCKED_STALE_UNVERIFIED',
   },
 ];
@@ -218,7 +232,7 @@ const req = (sessionId, claims, extra) => ({
 });
 const S1 = 's-20260923-0101-0001';
 const S2 = 's-20260923-0101-0002';
-const BOOKING = [{ repo: 'forged-coach', mode: 'WRITE', paths: ['src/booking/**'] }];
+const BOOKING = [{ repo: COACH, mode: 'WRITE', paths: ['src/booking/**'] }];
 
 function spawn(cmd, root, args) {
   const r = require('child_process').spawnSync(process.execPath, [path.join(__dirname, cmd), ...args], {
@@ -289,7 +303,7 @@ const claimCases = [
     id: 'L', name: 'Widening your own ownership is a new claim, not a self-conflict',
     run(root) {
       L.acquireClaim(req(S1, BOOKING));
-      const b = L.acquireClaim(req(S1, [{ repo: 'forged-coach', mode: 'WRITE', paths: ['src/**'] }]));
+      const b = L.acquireClaim(req(S1, [{ repo: COACH, mode: 'WRITE', paths: ['src/**'] }]));
       return {
         pass: b.result === 'ACQUIRED' && lockFiles(root).length === 2,
         detail: b.result + ', now holding ' + lockFiles(root).length + ' lock(s)',
@@ -325,7 +339,7 @@ const claimCases = [
     run(root) {
       L.acquireClaim(req(S1, [{ repo: 'forged', mode: 'WRITE', paths: ['src/shared/**'] }]));
       const b = L.acquireClaim(req(S2, [
-        { repo: 'forged-coach', mode: 'WRITE', paths: ['src/booking/**'] }, // free
+        { repo: COACH, mode: 'WRITE', paths: ['src/booking/**'] }, // free
         { repo: 'forged', mode: 'WRITE', paths: ['src/shared/**'] },        // contended
       ]));
       const partial = lockFiles(root).filter((f) => f.startsWith(S2 + '-'));
@@ -339,14 +353,14 @@ const claimCases = [
     id: 'O', name: 'Malformed requests are rejected with INVALID, not a partial claim',
     run(root) {
       const bad = [
-        L.acquireClaim(req(S1, [{ repo: 'forged-coach', mode: 'SCRIBBLE', paths: ['a/**'] }])),
+        L.acquireClaim(req(S1, [{ repo: COACH, mode: 'SCRIBBLE', paths: ['a/**'] }])),
         L.acquireClaim(req(S1, [{ repo: 'no-such-repo', mode: 'WRITE', paths: ['a/**'] }])),
-        L.acquireClaim(req(S1, [{ repo: 'forged-coach', mode: 'DEPLOY' }])),
-        L.acquireClaim(req(S1, [{ repo: 'forged-coach', mode: 'WRITE', paths: ['  '] }])),
+        L.acquireClaim(req(S1, [{ repo: COACH, mode: 'DEPLOY' }])),
+        L.acquireClaim(req(S1, [{ repo: COACH, mode: 'WRITE', paths: ['  '] }])),
         L.acquireClaim({ ...req(S1, BOOKING), workOrder: 'WO-7777' }),
         L.acquireClaim({ ...req(S1, BOOKING), sessionId: null }),
         L.acquireClaim(req(S1, [])),
-        L.acquireClaim(req(S1, [{ repo: 'forged-coach', mode: 'WRITE', paths: ['a/**'], scope: 'galaxy' }])),
+        L.acquireClaim(req(S1, [{ repo: COACH, mode: 'WRITE', paths: ['a/**'], scope: 'galaxy' }])),
       ];
       return {
         pass: bad.every((r) => r.result === 'INVALID' && r.exitCode === 2) && lockFiles(root).length === 0,
@@ -423,7 +437,7 @@ const claimCases = [
       L.acquireClaim(req(S1, BOOKING));
       fs.writeFileSync(path.join(root, 'locks', S2 + '-ghost.json.tmp-999-abc'), '{"half":');
       const st = L.loadState();
-      const b = L.acquireClaim(req(S2, [{ repo: 'forged-coach', mode: 'WRITE', paths: ['src/marketing/**'] }]));
+      const b = L.acquireClaim(req(S2, [{ repo: COACH, mode: 'WRITE', paths: ['src/marketing/**'] }]));
       return {
         pass: st.locks.length === 1 && b.result === 'ACQUIRED',
         detail: 'loadState saw ' + st.locks.length + ' lock(s), ignoring the .tmp- remnant; unrelated claim still ' + b.result,
@@ -433,7 +447,7 @@ const claimCases = [
   {
     id: 'W', name: 'Preview of a free claim: WOULD_ALLOW, and it acquires nothing',
     run(root) {
-      const r = preview(root, ['--repo', 'forged-coach', '--paths', 'src/booking/**', '--mode', 'WRITE']);
+      const r = preview(root, ['--repo', COACH, '--paths', 'src/booking/**', '--mode', 'WRITE']);
       return {
         pass: r.json.result === 'WOULD_ALLOW' && r.json.ownershipAcquired === false &&
           r.json.advisoryOnly === true && r.json.sessionRegistered === false &&
@@ -449,7 +463,7 @@ const claimCases = [
     run(root) {
       L.acquireClaim(req(S1, BOOKING));
       const before = snapshot(root);
-      const r = preview(root, ['--repo', 'forged-coach', '--paths', 'src/booking/**', '--mode', 'WRITE', '--session', S2]);
+      const r = preview(root, ['--repo', COACH, '--paths', 'src/booking/**', '--mode', 'WRITE', '--session', S2]);
       const after = snapshot(root);
       return {
         pass: r.json.result === 'WOULD_BLOCK' && r.status === 10 &&
@@ -462,7 +476,7 @@ const claimCases = [
     id: 'Y', name: 'Preview is not authorisation: a competing claim can land in between',
     run(root) {
       // 1. A previews and is told it looks free.
-      const a1 = preview(root, ['--repo', 'forged-coach', '--paths', 'src/booking/**', '--mode', 'WRITE', '--session', S1]);
+      const a1 = preview(root, ['--repo', COACH, '--paths', 'src/booking/**', '--mode', 'WRITE', '--session', S1]);
       // 2. B actually claims it.
       const b = L.acquireClaim(req(S2, BOOKING));
       // 3. A now tries to claim what the preview said was free.
@@ -478,7 +492,7 @@ const claimCases = [
   {
     id: 'Z', name: 'Deprecated claim-check forwards to claim-preview and warns on stderr',
     run(root) {
-      const r = spawn('claim-check', root, ['--repo', 'forged-coach', '--paths', 'src/booking/**', '--mode', 'WRITE', '--json']);
+      const r = spawn('claim-check', root, ['--repo', COACH, '--paths', 'src/booking/**', '--mode', 'WRITE', '--json']);
       let parsed = null;
       try { parsed = JSON.parse(r.stdout); } catch { /* stdout must stay clean JSON */ }
       return {
@@ -493,15 +507,15 @@ const claimCases = [
     id: 'AA', name: 'No advisory command can ever report an acquisition result',
     run(root) {
       const outs = [
-        preview(root, ['--repo', 'forged-coach', '--paths', 'a/**', '--mode', 'WRITE']),
-        preview(root, ['--repo', 'forged-coach', '--paths', 'a/**', '--mode', 'READ']),
+        preview(root, ['--repo', COACH, '--paths', 'a/**', '--mode', 'WRITE']),
+        preview(root, ['--repo', COACH, '--paths', 'a/**', '--mode', 'READ']),
         preview(root, ['--repo', 'icon-badminton-site', '--mode', 'DEPLOY', '--env', 'icon-production']),
       ];
       const ACQUISITION = ['ACQUIRED', 'ALREADY_OWNED'];
       const badResult = outs.filter((r) => ACQUISITION.includes(r.json.result));
       const badFlag = outs.filter((r) => r.json.ownershipAcquired !== false || r.json.advisoryOnly !== true);
       // The human-readable form must carry the warning too, not just the JSON.
-      const human = spawn('claim-preview', root, ['--repo', 'forged-coach', '--paths', 'a/**', '--mode', 'WRITE']);
+      const human = spawn('claim-preview', root, ['--repo', COACH, '--paths', 'a/**', '--mode', 'WRITE']);
       const shouts = /PREVIEW ONLY -- NO OWNERSHIP ACQUIRED\./.test(human.stdout);
       return {
         pass: badResult.length === 0 && badFlag.length === 0 && shouts,
@@ -541,7 +555,7 @@ const claimCases = [
       // Without --pid the record stores the pid of the node process that ran
       // `claim`, which is gone before anyone can ask whether it is alive. A
       // dispatcher naming its own long-lived pid is the whole point.
-      const r = spawn('claim', root, ['--session', S1, '--work-order', 'WO-9999', '--repo', 'forged-coach',
+      const r = spawn('claim', root, ['--session', S1, '--work-order', 'WO-9999', '--repo', COACH,
         '--path', 'src/booking/**', '--mode', 'WRITE', '--pid', String(process.pid), '--json']);
       const rec = JSON.parse(fs.readFileSync(path.join(root, 'sessions', S1 + '.json'), 'utf8'));
       const bad = spawn('claim', root, ['--session', S2, '--work-order', 'WO-9999', '--repo', 'agency-site',
@@ -652,7 +666,7 @@ const claimCases = [
   {
     id: 'AI', name: 'One port is one resource, whatever two sessions call it',
     run(root) {
-      const a = L.acquireClaim(req(S1, [{ repo: 'forged-coach', mode: 'TEST', paths: ['qa/**'], exclusive: ['firestore-emulator:8080'] }]));
+      const a = L.acquireClaim(req(S1, [{ repo: COACH, mode: 'TEST', paths: ['qa/**'], exclusive: ['firestore-emulator:8080'] }]));
       // A different repository, a different path set, a different spelling -- and
       // the same TCP port, which only one process on this machine can bind.
       const b = L.acquireClaim(req(S2, [{ repo: 'forged', mode: 'TEST', paths: ['company/**'], exclusive: ['firebase-emulator:8080'] }]));
@@ -921,8 +935,8 @@ const claimCases = [
       };
       const intoLocks = (to) => path.dirname(to) === path.join(root, 'locks');
       let lockRenames = 0;
-      const TWO = [{ repo: 'forged-coach', mode: 'WRITE', paths: ['src/booking/**'] },
-        { repo: 'forged-coach', mode: 'WRITE', paths: ['src/marketing/**'] }];
+      const TWO = [{ repo: COACH, mode: 'WRITE', paths: ['src/booking/**'] },
+        { repo: COACH, mode: 'WRITE', paths: ['src/marketing/**'] }];
       let a, b;
       // (a) a new session: the SECOND lock's rename fails
       try { failWhen((to) => intoLocks(to) && ++lockRenames === 2); a = L.acquireClaim(req(S1, TWO)); }
@@ -981,15 +995,15 @@ const claimCases = [
         const tok = a.ownerToken;
         const rec0 = fs.readFileSync(sf, 'utf8');
         // An unrelated process names S1, asks for overlapping paths, and gives its own pid.
-        const hijack = L.acquireClaim(req(S1, [{ repo: 'forged-coach', mode: 'WRITE', paths: ['src/**'] }], { pid: process.pid }));
+        const hijack = L.acquireClaim(req(S1, [{ repo: COACH, mode: 'WRITE', paths: ['src/**'] }], { pid: process.pid }));
         const rec1 = fs.readFileSync(sf, 'utf8');
-        const WIDE = ['--session', S1, '--work-order', 'WO-9999', '--repo', 'forged-coach', '--path', 'src/**', '--mode', 'WRITE', '--json'];
+        const WIDE = ['--session', S1, '--work-order', 'WO-9999', '--repo', COACH, '--path', 'src/**', '--mode', 'WRITE', '--json'];
         const cli = spawnEnv('claim', root, WIDE, { AI_SESSION_TOKEN: '' });
         const wrongTok = spawnEnv('claim', root, [...WIDE, '--owner-token', 'not-the-token'], { AI_SESSION_TOKEN: '' });
         // Proof of ownership is the token. A bare --pid equal to the recorded
         // one is NOT, for a session that has a token: anyone can type it.
         const withTok = spawnEnv('claim', root, WIDE, { AI_SESSION_TOKEN: tok || '' });
-        const byPid = L.acquireClaim(req(S1, [{ repo: 'forged-coach', mode: 'WRITE', paths: ['docs/**'] }], { pid: P }));
+        const byPid = L.acquireClaim(req(S1, [{ repo: COACH, mode: 'WRITE', paths: ['docs/**'] }], { pid: P }));
         const rec = JSON.parse(fs.readFileSync(sf, 'utf8'));
         // The legitimate owner's own descendants keep working with no token at
         // all: a nested claim, a heartbeat, a handoff (this process is S2's pid).
@@ -1337,16 +1351,16 @@ const claimCases = [
       // ONE string and so enforced only its first entry. Interpreted, not rewritten.
       fs.writeFileSync(path.join(root, 'sessions', S1 + '.json'), JSON.stringify({
         sessionId: S1, agent: 'older claim', role: 'engineer', workOrder: 'WO-9999', status: 'ACTIVE',
-        startedAt: iso(30), heartbeatAt: iso(1), workspaceRoot: L.ROOT, repos: ['forged-coach'], claimedPaths: [],
+        startedAt: iso(30), heartbeatAt: iso(1), workspaceRoot: L.ROOT, repos: [COACH], claimedPaths: [],
       }));
       const lf = path.join(root, 'locks', S1 + '-forged-coach-c0mma000.json');
       const stored = 'apps/**,packages/**,functions/**,firebase.json,src/**/*.{ts,tsx}';
       fs.writeFileSync(lf, JSON.stringify({
-        sessionId: S1, lockId: 'forged-coach-c0mma000', workOrder: 'WO-9999', repo: 'forged-coach', paths: [stored],
+        sessionId: S1, lockId: 'forged-coach-c0mma000', workOrder: 'WO-9999', repo: COACH, paths: [stored],
         mode: 'WRITE', stableTree: false, scope: 'worktree', env: null, exclusive: [], createdAt: iso(30), heartbeatAt: iso(1),
       }));
       const before = fs.readFileSync(lf, 'utf8');
-      const ask = (p) => L.acquireClaim(req(S2, [{ repo: 'forged-coach', mode: 'WRITE', paths: [p] }])).result;
+      const ask = (p) => L.acquireClaim(req(S2, [{ repo: COACH, mode: 'WRITE', paths: [p] }])).result;
       const listed = ['apps/x', 'packages/x', 'functions/x', 'firebase.json', 'src/a.tsx'].map((p) => [p, ask(p)]);
       const free = ['docs/readme.md', 'lib/a.js'].map((p) => [p, ask(p)]);
       const untouched = fs.readFileSync(lf, 'utf8') === before;
@@ -1522,7 +1536,7 @@ const claimCases = [
     id: 'V', name: 'Release removes only your own locks',
     run(root) {
       L.acquireClaim(req(S1, BOOKING));
-      L.acquireClaim(req(S2, [{ repo: 'forged-coach', mode: 'WRITE', paths: ['src/marketing/**'] }]));
+      L.acquireClaim(req(S2, [{ repo: COACH, mode: 'WRITE', paths: ['src/marketing/**'] }]));
       const removed = L.releaseClaim(S2);
       const left = lockFiles(root);
       return {
