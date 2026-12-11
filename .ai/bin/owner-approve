@@ -3,24 +3,26 @@
 // The Owner's approval command (WO-0737). Run by the Owner, in the Owner's own terminal, at the workspace root.
 // An agent session has no terminal to type the passphrase into, so it cannot produce an approval by itself.
 //
-// ROUTINE RELEASES (WO-0774 revision, Owner 2026-12-10): the Owner signs a standing release delegation ONCE per <= 90
-// days with the passphrase key, then approves each routine release by saying "Approved" in chat; the session records
-// those words with record-chat. Each release is still checked (independent QA PASS + staging for the exact commit, no
-// denied path since the last release, delegation unexpired and unrevoked, chat record present). Non-routine releases
-// (a denied path, destructive production data, infrastructure spend, security controls, money movement) need a
-// per-release `owner-approve production` token. Touch ID (setup-touch/request) is optional and never required.
+// RELEASES (WO-0774 revision; widened by WO-0804, Owner 2026-12-11 "Approved for all, sign every 90 days"): the Owner
+// signs a standing release delegation ONCE per <= 90 days with the passphrase key, then approves each release by saying
+// "Approved" in chat; the session records those words with record-chat. The delegation covers EVERY release of the
+// listed projects, money and security changes included. Each release is still checked: independent QA PASS + staging
+// for the exact commit, the commit contains the newest production release (no rollback), delegation unexpired and
+// unrevoked, chat record present. QA's financialImpact/securityImpact are recorded in the audit, not used to refuse.
+// A per-release `owner-approve production` token still works (and is the fallback whenever a check fails). Touch ID
+// (setup-touch/request) is optional and never required.
 //
 //   owner-approve delegate --projects <p1,p2,...|forged-all> [--days 90]
 //                                           Owner, once per <= 90 days (passphrase): DELEGATE_PRODUCTION_RELEASES
-//                                           WHY you sign again when the scope changes (e.g. WO-0777 narrowed ICON's): the
-//                                           delegation signs the scope config's sha256, so what counts as "routine" can
-//                                           only change with your signature. Any change to owner-approve-scope.json stops
-//                                           every existing delegation; one new `delegate` run restores it.
+//                                           WHY you sign again when the scope config changes: the
+//                                           delegation signs its sha256, so which projects it covers can only change
+//                                           with your signature. Any change to owner-approve-scope.json stops every
+//                                           existing delegation; one new `delegate` run restores it.
 //   owner-approve status [--json]           read-only: the delegations on record, projects, expiry, days left, revoked
 //   owner-approve revoke-delegation (--nonce <32-hex> | --all) --reason "..." [--session <id>]
 //                                           anyone, unsigned (revoking only removes authority); immediate
-//   owner-approve record-chat --work-order WO-NNNN --quote "<the Owner's exact words>" --session <id>
-//                            [--sha <40-hex>] [--condition "once staging passes QA"]
+//   owner-approve record-chat --work-order WO-NNNN --sha <40-hex> --quote "<the Owner's exact words>" --session <id>
+//                            [--condition "once staging passes QA"]   (WO-0804: --sha is the exact release commit)
 //                                           the session records the Owner's chat approval: EVIDENCE, NOT AUTHORITY
 //
 //   owner-approve setup                     one time: create the Owner key (passphrase twice), pin the public key
@@ -32,6 +34,8 @@
 //                                           WO-0774: approve, ahead of time, releases of commits descending from the
 //                                           reviewed candidate, each only after hosted staging and an independent QA
 //                                           PASS for that exact commit, never touching a denied class
+//                                           (the scope config's deny lists bound CONDITIONAL approvals only; without
+//                                           them a conditional approval is refused at use, never widened)
 //   owner-approve check                     which keys are pinned where (no passphrase, no touch)
 //   owner-approve verify <token|file> [--key <pub file>] [--p256-key <pub file>]   decode and verify a token (anyone)
 //
@@ -260,9 +264,15 @@ switch (cmd) {
     try { payload = OA.buildPayload({ kind: OA.DELEGATE, projects, days: opt('days', OA.MAX_DELEGATION_DAYS), scopeSha256: sc.sha256, keyId: pubText ? OA.keyIdOf(pubText) : undefined }); } catch (e) { die(2, e.message); }
     if (!fs.existsSync(KEY_ENC) || !pubText) die(1, 'no Owner key yet. One-time setup, in your own terminal at the workspace root: .ai/bin/owner-approve setup');
     const fd = openTty();
-    fs.writeSync(fd, '\nYou are delegating ROUTINE production releases:\n  ' + payload.kind + '\n  projects     ' + payload.projects.join(', ') + '\n  environment  production\n  valid until  ' + payload.expiresAt +
+    fs.writeSync(fd, '\nYou are delegating EVERY production release of these projects for ' + Math.round((Date.parse(payload.expiresAt) - Date.parse(payload.issuedAt)) / 864e5) + ' days, money and security changes included:\n  ' + payload.kind + '\n  projects     ' + payload.projects.join(', ') + '\n  environment  production\n  valid until  ' + payload.expiresAt +
       '\n  scope config sha256 ' + payload.scopeSha256 + '\n  key          ' + payload.keyId +
-      '\nEach release still needs: a QA PASS attesting financialImpact none and securityImpact none and staging for the exact commit, no denied path since the last release, and your chat approval on record.\n' +
+      '\nWith this signature, any release of a listed project goes to production once ALL of these hold for its exact commit:\n' +
+      '  - an independent QA PASS (not by the author); QA records whether it touches money or security, and that does NOT stop it,\n' +
+      '  - staging for that exact commit,\n' +
+      '  - it contains the newest production release (no rollback),\n' +
+      '  - your chat "Approved" on record for that work order.\n' +
+      'You are NOT asked again per release, including for payments, refunds, pricing, authorization, identity, rules or deploy tooling.\n' +
+      'Destructive data operations (e.g. a Firestore TTL policy) still need their own signed approval where the deploy tool requires it.\n' +
       'This signature binds the scope config above: if it ever changes, this delegation stops authorizing until you run this command again.\n' +
       'You can revoke at any time: .ai/bin/owner-approve revoke-delegation --all --reason "..."\n');
     const pass = ask(fd, 'Passphrase to sign (Ctrl-C to cancel): ', true);
@@ -332,8 +342,9 @@ switch (cmd) {
   case 'record-chat': {
     // WO-0774 revision: evidence of the Owner's chat words; never authority by itself.
     const wo = opt('work-order');
-    if (!/^WO-\d{4,}$/.test(wo || '') || !opt('quote') || !opt('session')) die(2, 'record-chat --work-order WO-NNNN --quote "<the Owner\'s exact words>" --session <id> [--sha <40-hex>] [--condition "..."]');
-    const data = { quote: opt('quote'), ...(opt('sha') ? { sha: opt('sha') } : {}), ...(opt('condition') ? { condition: opt('condition') } : {}) };
+    // WO-0804: the chat approval is the per-release approval, so it names exactly the release commit (--sha, required).
+    if (!/^WO-\d{4,}$/.test(wo || '') || !opt('quote') || !opt('session') || !/^[0-9a-f]{40}$/.test(String(opt('sha') || ''))) die(2, 'record-chat --work-order WO-NNNN --sha <40-hex release commit> --quote "<the Owner\'s exact words>" --session <id> [--condition "..."]');
+    const data = { quote: opt('quote'), sha: opt('sha'), ...(opt('condition') ? { condition: opt('condition') } : {}) };
     const r = spawnSync(process.execPath, [path.join(__dirname, 'workorder'), 'event', wo, '--type', 'owner-chat-approval', '--data-json', '-', '--session', opt('session'), ...(has('json') ? ['--json'] : [])],
       { input: JSON.stringify(data), encoding: 'utf8', stdio: ['pipe', 'inherit', 'inherit'] });
     process.exitCode = r.status === null ? 1 : r.status;

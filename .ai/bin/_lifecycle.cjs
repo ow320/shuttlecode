@@ -464,18 +464,21 @@ function qaAndStaging(st, events, bySeq, cert) {
 }
 
 /**
- * WO-0774 revision (Owner 2026-12-10): a ROUTINE production release under the Owner's standing release delegation
- * (DELEGATE_PRODUCTION_RELEASES, signed once with the passphrase key, at most 90 days). Authorized iff ALL hold: the
- * signature verifies under the pinned key; not expired; not revoked (the global revocation log); the project is listed
- * in the delegation and in the scope config; the scope config's sha256 is the one the Owner signed; independent QA PASS
- * and staging evidence for exactly the certified commit S (qaAndStaging); the newest release tag of the project is an
- * ancestor of S and nothing changed since it is in a denied class; and an owner-chat-approval for this work order
- * (for S, an ancestor of S, or any commit) is recorded and not revoked. Anything else: fall back to a per-release
- * APPROVE_PRODUCTION token. req.aiDir: the coordination root (revocation log); req.scopeConfigs / req.scopeText /
- * req.delegationRevocations: injected by tests only.
+ * WO-0774 revision (Owner 2026-12-10), widened by WO-0804 (Owner 2026-12-11, "Approved for all, sign every 90 days"): a
+ * production release under the Owner's standing release delegation (DELEGATE_PRODUCTION_RELEASES, signed once with the
+ * passphrase key, at most 90 days). It covers EVERY release of the listed projects, money and security changes included.
+ * Authorized iff ALL hold: the signature verifies under the pinned key; not expired; not revoked (the global revocation
+ * log, or a work-order revocation naming its nonce); the project is listed in the delegation and is a delegation target
+ * of the scope config; the scope config's sha256 is the one the Owner signed; independent QA PASS and staging evidence
+ * for exactly the certified commit S (qaAndStaging); the newest release tag of the project (annotated, on the canonical
+ * origin) is an ancestor of S (no rollback); and an owner-chat-approval for this work order naming exactly S is recorded
+ * and not revoked. The QA certificate's financialImpact / securityImpact are RECORDED in the
+ * authorization (the audit), not used to refuse, and no path list refuses (WO-0804). Anything else: fall back to a
+ * per-release APPROVE_PRODUCTION token. req.aiDir: the coordination root (revocation log); req.scopeConfigs /
+ * req.scopeText / req.delegationRevocations: injected by tests only.
  */
 function checkDelegation(st, events, bySeq, req, data, appr, cert) {
-  const fallback = (why) => why + ' — this release is not routine under the standing delegation; it needs a per-release Owner approval: `.ai/bin/owner-approve production --work-order ' + appr.wo + ' --sha ' + (cert ? cert.data.head : '<sha>') + ' --project ' + (req.project || '<project>') + ' --environment production`';
+  const fallback = (why) => why + ' — the standing delegation does not authorize this release; it needs a per-release Owner approval: `.ai/bin/owner-approve production --work-order ' + appr.wo + ' --sha ' + (cert ? cert.data.head : '<sha>') + ' --project ' + (req.project || '<project>') + ' --environment production`';
   if (!cert) return 'no certificate is current';
   const S = cert.data.head;
   if (!req.project || !req.environment) return 'DEPLOYING names --project and --environment';
@@ -506,41 +509,36 @@ function checkDelegation(st, events, bySeq, req, data, appr, cert) {
   if (woRev) return fallback('the release delegation ' + p.nonce.slice(0, 8) + ' was revoked by event ' + woRev.seq + (woRev.data.reason ? ': ' + woRev.data.reason : ''));
   const qs = qaAndStaging(st, events, bySeq, cert);
   if (qs.why) return fallback(qs.why);
-  // WO-0777: money code also lives in shared files (functions/src/index.ts), which a path list cannot see. The independent
-  // QA certificate for exactly S must attest financialImpact 'none'; 'present' or no attestation is not routine.
-  // QA F2: and securityImpact 'none' (authorization, identity, PII exposure, rules, secrets), enforced the same way.
-  for (const [k, what] of [['financialImpact', 'a money change'], ['securityImpact', 'a security-control change']]) {
-    const v = cert.data[k];
-    if (v !== 'none') return fallback('the independent QA certificate ' + cert.seq + ' for ' + S.slice(0, 7) + (v === 'present' ? ' attests ' + k + ': present (' + what + ')' : ' does not attest ' + k + ' (none|present)'));
-    const later = events.find((e) => e.type === 'certificate' && e.seq > cert.seq && (e.data || {}).head === S && e.data[k] !== 'none');
-    if (later) return fallback('certificate event ' + later.seq + ' for ' + S.slice(0, 7) + ' does not attest ' + k + ' none');
-  }
-  if (!st.repo) return 'a delegated release needs a work order planned with --repo (to list the paths changed since the last release)';
+  // WO-0804: the impacts the independent QA attested are recorded, not used to refuse. 'present' on ANY certificate for S
+  // at or after the current one wins (a later QA note that a change moves money is never hidden by an earlier 'none').
+  const impact = (k) => {
+    const vals = events.filter((e) => e.type === 'certificate' && e.seq >= cert.seq && (e.data || {}).head === S).map((e) => e.data[k]);
+    return vals.includes('present') ? 'present' : vals.includes('none') ? 'none' : 'unattested';
+  };
+  const financialImpact = impact('financialImpact'); const securityImpact = impact('securityImpact');
+  if (!st.repo) return 'a delegated release needs a work order planned with --repo (to prove it contains the newest release)';
   const g = releaseBase(st.repo, pc, S);
   if (g.why) return fallback(g.why);
-  const outOfScope = OA.scopeProblems({ scope: {} }, g.changed, OA.denyGlobs(configs, req.project));
-  if (outOfScope.length) return fallback('outside the routine scope since ' + g.tag + ': ' + outOfScope.join('; '));
   // The Owner's chat approval (evidence, not authority) must be on record for this work order.
-  const chat = chatApprovalFor(events, S, cert.seq, (base) => gitOk(st.repo, ['merge-base', '--is-ancestor', base, S]).status === 0);
-  if (!chat) return fallback('no owner-chat-approval covering ' + S.slice(0, 7) + ' is recorded for ' + appr.wo + ' (a record without --sha must be newer than the current certificate ' + cert.seq + '; record the Owner\'s words: `.ai/bin/owner-approve record-chat --work-order ' + appr.wo + ' --quote "<exact words>" --session <id>`)');
+  const chat = chatApprovalFor(events, S);
+  if (!chat) return fallback('no owner-chat-approval covering ' + S.slice(0, 7) + ' is recorded for ' + appr.wo + ' (WO-0804: it must name exactly ' + S + '; a record without a sha or for an ancestor does not count; record the Owner\'s words: `.ai/bin/owner-approve record-chat --work-order ' + appr.wo + ' --sha ' + S + ' --quote "<exact words>" --session <id>`)');
   data.approvalSeq = appr.seq;
   data.authorization = { kind: p.kind, keyId: auth.keyId, nonce: p.nonce, releaseSha: S, project: req.project, environment: req.environment, projects: p.projects,
     expiresAt: p.expiresAt, scopeSha256: p.scopeSha256, releaseTag: g.tag, changed: g.changed.length,
-    conditions: { 'independent-qa-pass': { certificate: cert.seq, certifiedBy: cert.session, qa: qs.qa.session, independence: qs.independence, financialImpact: 'none', securityImpact: 'none' }, 'staging-certified': { evidence: qs.stg.seq, ref: qs.stg.data.ref },
+    conditions: { 'independent-qa-pass': { certificate: cert.seq, certifiedBy: cert.session, qa: qs.qa.session, independence: qs.independence, financialImpact, securityImpact }, 'staging-certified': { evidence: qs.stg.seq, ref: qs.stg.data.ref },
       'owner-chat-approval': { event: chat.seq, quote: chat.data.quote, ...(chat.data.sha ? { sha: chat.data.sha } : {}), ...(chat.data.condition ? { condition: chat.data.condition } : {}) } } };
   return null;
 }
 
 /**
- * WO-0774 revision: the newest owner-chat-approval that covers release S: one with no sha (the work order), with sha S,
- * or with a sha S descends from (a routine fix on top of what the Owner approved). A work-order revocation
- * (owner-revocation without a nonce) voids every chat record before it.
+ * WO-0804 (forged QA R2): under "Approved for all" the Owner's chat approval IS the per-release approval, so it must
+ * name exactly the release S: a record with no sha, or one for an ancestor of S, never covers S. The newest such record
+ * wins. A work-order revocation (owner-revocation without a nonce) voids every chat record before it.
  */
-function chatApprovalFor(events, S, certSeq, isAncestor) {
+function chatApprovalFor(events, S) {
   const lastWoRevocation = events.filter((e) => e.type === 'owner-revocation' && !(e.data || {}).nonce).reduce((m, e) => Math.max(m, e.seq), 0);
   const chats = events.filter((e) => e.type === 'owner-chat-approval' && e.seq > lastWoRevocation && typeof (e.data || {}).quote === 'string').reverse();
-  // QA FU2: a record naming no commit speaks for what was certified when it was said: it must be newer than the certificate.
-  return chats.find((e) => (!e.data.sha && e.seq > certSeq) || (e.data.sha && (e.data.sha === S || isAncestor(e.data.sha) === true))) || null;
+  return chats.find((e) => e.data.sha === S) || null;
 }
 
 /**
@@ -636,6 +634,9 @@ function checkConditional(st, events, bySeq, req, data, appr, cert) {
     if (sc.problem) return 'a conditional approval needs the committed scope config: ' + sc.problem;
     configs = [sc.config];
   }
+  // WO-0804: the scope config's deny lists now bound CONDITIONAL approvals only (the standing delegation no longer reads
+  // them). A conditional approval is only as narrow as those lists, so without them it is refused, never widened to the floor.
+  if (!OA.hasDenyLists(configs)) return renew('the committed scope config carries no deny lists (WO-0804 retired them), so a conditional approval cannot be bounded');
   const outOfScope = OA.scopeProblems(p, g.changed, OA.denyGlobs(configs, a.project));
   if (outOfScope.length) return renew('outside the conditional scope: ' + outOfScope.join('; '));
   data.approvalSeq = appr.seq;

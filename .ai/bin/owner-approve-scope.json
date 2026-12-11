@@ -1,6 +1,6 @@
 {
   "v": 1,
-  "about": "WO-0774: paths a CONDITIONAL Owner approval (APPROVE_PRODUCTION_CONDITIONAL) never covers; a release that changes any of them since the reviewed commit needs a renewed, exact-sha Owner approval. Globs: ** crosses directories, * stays in one segment, case-insensitive. Union only: the '*' entry applies to every project and a project entry adds to it; the verifiers' own files are denied by code even if this file were edited. Two identical copies: workspace .ai/bin/owner-approve-scope.json (the lifecycle) and forged scripts/deploy/owner-approval-scope.json (the deploy gate, read from the last release and HEAD). Both test suites pin the same sha256, so the copies cannot drift silently. WO-0777 (Owner 2026-12-10; QA remediation): icon-badminton denies its backend by default: functions/src/** is denied except an audited allow-list of modules that move no money, hold no balance, credit or entitlement, carry no authorization or identity logic and make no bulk mutations (an object entry { glob, except, why }: the exceptions apply to that entry only; the floor, the '*' entry and every other entry still apply). functions/src/index.ts, the export hub, stays denied. Its frontend src/** is routine except the Firebase config/app/auth modules, session and identity modules and every '*' class. firestore.indexes.json is denied for every project ('*' rules): a fieldOverrides ttl policy bulk-deletes data. A delegated release additionally needs the independent QA certificate for the exact sha to attest financialImpact 'none' and securityImpact 'none'. Name-based: a sensitive change in a file whose path matches nothing here is not caught by the scope (owner-approval-authenticity.md 8.3).",
+  "about": "WO-0774: paths a CONDITIONAL Owner approval (APPROVE_PRODUCTION_CONDITIONAL) never covers; a release that changes any of them since the reviewed commit needs a renewed, exact-sha Owner approval. Globs: ** crosses directories, * stays in one segment, case-insensitive. Union only: the '*' entry applies to every project and a project entry adds to it; the verifiers' own files are denied by code even if this file were edited. Two identical copies: workspace .ai/bin/owner-approve-scope.json (the lifecycle) and forged scripts/deploy/owner-approval-scope.json (the deploy gate, read from the last release and HEAD). Both test suites pin the same sha256, so the copies cannot drift silently. WO-0777 (Owner 2026-12-10; QA remediation): icon-badminton denies its backend by default: functions/src/** is denied except an audited allow-list of modules that move no money, hold no balance, credit or entitlement, carry no authorization or identity logic and make no bulk mutations (an object entry { glob, except, why }: the exceptions apply to that entry only; the floor, the '*' entry and every other entry still apply). functions/src/index.ts, the export hub, stays denied. Its frontend src/** is routine except the Firebase config/app/auth modules, session and identity modules and every '*' class. firestore.indexes.json is denied for every project ('*' rules): a fieldOverrides ttl policy bulk-deletes data. Name-based: a sensitive change in a file whose path matches nothing here is not caught by the scope (owner-approval-authenticity.md 8.3). WO-0800/WO-0804 (Owner 2026-12-11): the deny lists above are used by CONDITIONAL approvals only; a standing delegation (DELEGATE_PRODUCTION_RELEASES) no longer refuses by path or by the QA certificate's financialImpact/securityImpact (it covers every release of a listed project; the Owner's chat 'Approved' is the per-release approval). Forged League (forged-league-production) and Forged Growth (oscar-web-studio) are delegable targets of the forged repository.",
   "projects": {
     "*": {
       "deploy-tooling": [
@@ -224,10 +224,12 @@
     }
   },
   "delegation": {
-    "about": "WO-0774 standing release delegation (DELEGATE_PRODUCTION_RELEASES). A delegation names projects from this list only; 'forged-all' expands to forgedAll. Each project names its repository: originUrl is the canonical URL the release tags are read from (git ls-remote <originUrl>, never the remote name), and the work order's --repo must have an effective origin URL (git ls-remote --get-url origin) matching originPattern, with no url.*.insteadOf/pushInsteadOf rule that would rewrite either, so a work order in one repository cannot be released as another project and a local rule cannot redirect the lookup and its release tags (releaseTagPattern: anchored; capture group 1 sorts chronologically). A delegated release is diffed against the newest tag that matches the pattern, is ANNOTATED and is CONFIRMED ON ORIGIN (rc/candidate tags, lightweight tags and local-only tags never qualify); nothing changed since it may be in a denied class above, and a release whose base is the candidate itself is refused. Adding a project (or changing anything in this file) is a security-control change: it changes this file's sha256, which every delegation signs, so every existing delegation stops authorizing until the Owner signs a new one. To add a project: add an entry under 'projects' and to 'forgedAll' through a work order, ship it with a per-release APPROVE_PRODUCTION token, then the Owner re-signs the delegation.",
+    "about": "WO-0774 standing release delegation (DELEGATE_PRODUCTION_RELEASES). A delegation names projects from this list only; 'forged-all' expands to forgedAll. Each project names its repository: originUrl is the canonical URL the release tags are read from (git ls-remote <originUrl>, never the remote name), and the work order's --repo must have an effective origin URL (git ls-remote --get-url origin) matching originPattern, with no url.*.insteadOf/pushInsteadOf rule that would rewrite either, so a work order in one repository cannot be released as another project and a local rule cannot redirect the lookup and its release tags (releaseTagPattern: anchored; capture group 1 sorts chronologically). A delegated release is diffed against the newest tag that matches the pattern, is ANNOTATED and is CONFIRMED ON ORIGIN (rc/candidate tags, lightweight tags and local-only tags never qualify); HEAD must contain it (the rollback guard), and a release whose base is the candidate itself is refused. Adding a project (or changing anything in this file) is a security-control change: it changes this file's sha256, which every delegation signs, so every existing delegation stops authorizing until the Owner signs a new one. To add a project: add an entry under 'projects' and to 'forgedAll' through a work order, ship it with a per-release APPROVE_PRODUCTION token, then the Owner re-signs the delegation.",
     "forgedAll": [
       "forged-sports",
-      "icon-badminton"
+      "icon-badminton",
+      "forged-league-production",
+      "oscar-web-studio"
     ],
     "projects": {
       "forged-sports": {
@@ -239,6 +241,16 @@
         "originUrl": "https://github.com/ow320/icon-badminton.git",
         "originPattern": "^(https://github\\.com/|git@github\\.com:)ow320/icon-badminton(\\.git)?$",
         "releaseTagPattern": "^wo\\d{4}-production-(\\d{8})$"
+      },
+      "forged-league-production": {
+        "originUrl": "https://github.com/ow320/forged.git",
+        "originPattern": "^(https://github\\.com/|git@github\\.com:)ow320/forged(\\.git)?$",
+        "releaseTagPattern": "^prod/forged-league-production/(\\d{8}T\\d{6}Z)$"
+      },
+      "oscar-web-studio": {
+        "originUrl": "https://github.com/ow320/forged.git",
+        "originPattern": "^(https://github\\.com/|git@github\\.com:)ow320/forged(\\.git)?$",
+        "releaseTagPattern": "^prod/oscar-web-studio/(\\d{8}T\\d{6}Z)$"
       }
     }
   }

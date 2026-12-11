@@ -16,9 +16,11 @@
 // Kinds: APPROVE_PRODUCTION (exact sha), APPROVE_PRODUCTION_CONDITIONAL (WO-0774: descendants of baseSha within a
 // scope, each release only after staging + independent QA for that exact sha; conditionalProblems below),
 // AUTHORIZE_CERTIFICATION_RECOVERY, and DELEGATE_PRODUCTION_RELEASES (WO-0774 revision, Owner 2026-12-10: a standing
-// delegation of ROUTINE production releases, signed once with the passphrase key (foa1 only) for at most 90 days:
+// delegation of production releases, signed once with the passphrase key (foa1 only) for at most 90 days:
 // { v: 1, kind, projects: [...], environment: 'production', scopeSha256, issuedAt, expiresAt, nonce, keyId } — no
-// workOrder; every release under it is checked by the lifecycle (checkDelegation) and the forged deploy gate).
+// workOrder; every release under it is checked by the lifecycle (checkDelegation) and the deploy gates. WO-0804 (Owner
+// 2026-12-11): it covers every release of the listed projects, money and security changes included, each still needing
+// independent QA + staging for the exact commit and the Owner's chat approval; no path list refuses).
 //
 // Pure functions except pinStatus()/trustedKeyText()/scopeConfigStatus(). forged/scripts/deploy/owner-approval.mjs
 // verifies the same formats independently (the forged repository does not load workspace code); keep them in step.
@@ -275,7 +277,7 @@ function p256PinStatus() { return committedStatus(PINNED_P256_KEY_FILE, 'trusted
 function trustedKeyText() { return pinStatus().text; }
 function trustedP256KeyText() { return p256PinStatus().text; }
 
-/** WO-0774: the committed scope config (deny-class globs per project). Missing or unreadable: conditional approvals are refused. */
+/** WO-0774: the committed scope config (deny lists for conditional approvals; WO-0804: delegation targets). Missing or unreadable: delegations and conditional approvals are refused. */
 function scopeConfigStatus() {
   const s = committedStatus(SCOPE_FILE, 'owner approval scope config');
   if (s.problem) return { config: null, problem: s.problem };
@@ -386,6 +388,17 @@ function denyGlobs(configs, project) {
   return out;
 }
 /**
+ * WO-0804: does a scope config carry the shared ("*") deny lists a conditional approval is bounded by? They now serve
+ * CONDITIONAL approvals only (the standing delegation no longer reads them); without them a conditional approval is
+ * refused, never widened to the floor.
+ */
+function hasDenyLists(configs) {
+  return (configs || []).some((cfg) => {
+    const all = cfg && cfg.projects && cfg.projects['*'];
+    return !!all && typeof all === 'object' && DENY_CLASSES.some((c) => Array.isArray(all[c]) && all[c].length > 0);
+  });
+}
+/**
  * WO-0774: the path rules of a conditional approval for the paths changed baseSha..release.
  * @returns {string[]} problems (each names the path, the rule and that a renewed approval is needed)
  */
@@ -481,5 +494,5 @@ module.exports = { DELEGATE, MAX_DELEGATION_DAYS, MAX_DELEGATION_MS, buildDelega
   readDelegationRevocations, parseDelegationRevocations, delegationRevocationOf, CLOCK_SKEW_MS, lowS, isLowS, PREFIX, CONTEXT, PREFIX2, CONTEXT2, KINDS, DENY_CLASSES, CONDITIONS, MAX_RELEASES, DENY_FLOOR, MAX_LIFETIME_MS,
   PINNED_KEY_FILE, PINNED_P256_KEY_FILE, SCOPE_FILE, publicKeyOf, p256KeyOf, keyIdOf, buildPayload, signToken, signToken2, foa2Body,
   foa2Token, decodeToken, verifyToken, trustedKeyText, trustedP256KeyText, pinStatus, p256PinStatus, scopeConfigStatus, globRe,
-  denyGlobs, denyEntryMatches, scopeProblems, revocationOf, ownerAuthorization, ownerAuthorizationDetail, nonceOf, howTo, encryptPrivateKey,
+  denyGlobs, denyEntryMatches, hasDenyLists, scopeProblems, revocationOf, ownerAuthorization, ownerAuthorizationDetail, nonceOf, howTo, encryptPrivateKey,
   decryptPrivateKey };

@@ -835,8 +835,10 @@ is **optional**; it is not required for anything. The routine flow is the standi
     risk tier.
   - A session's quote recorded next to a token without signed words becomes `sessionNote`.
 
-**Standing release delegation and chat approval (WO-0774 revision, Owner decision 2026-12-10).** This is the
-**routine** release flow. The Owner approves routine releases by saying "Approved" in chat. Chat words cannot be
+**Standing release delegation and chat approval (WO-0774 revision, Owner decision 2026-12-10; widened by WO-0804,
+Owner decision 2026-12-11: "Approved for all, sign every 90 days").** This is the release flow. The delegation covers
+**every** release of the projects it lists, money and security changes included; the Owner approves each release by
+saying "Approved" in chat. Chat words cannot be
 verified cryptographically, so the authority comes from a delegation signed once, and every release is still checked
 mechanically.
 
@@ -851,7 +853,8 @@ mechanically.
 - **Record** on each work order to be released:
   `workorder event WO-N --type owner-decision --approval-token .ai/owner-delegation/delegations/<nonce>.token --session <id>`.
   Record the Owner's chat words too:
-  `.ai/bin/owner-approve record-chat --work-order WO-N --quote "<exact words>" --session <id> [--sha S] [--condition "…"]`.
+  `.ai/bin/owner-approve record-chat --work-order WO-N --sha S --quote "<exact words>" --session <id> [--condition "…"]`
+  (WO-0804: `--sha` is required and is the exact release commit).
   This writes an `owner-chat-approval` event. It is **evidence, not authority**: it authorizes nothing alone, but a
   delegated release requires one.
 - **DEPLOYING** `--approval <delegation event> --project P --environment production` is allowed only if all of these
@@ -859,7 +862,8 @@ mechanically.
   - the signature verifies under the pinned key;
   - the delegation is unexpired;
   - it is unrevoked;
-  - P is listed in the delegation and in the scope config;
+  - P is listed in the delegation and is a delegation target of the scope config (`delegation.projects`: forged-sports,
+    icon-badminton, forged-league-production (League), oscar-web-studio (Growth); `forgedAll` lists all four);
   - the scope sha256 matches;
   - an independent QA PASS for exactly the certified sha S, not overturned: no open finding, and no FAIL certificate or
     FAIL review for S (conditional approvals too). Independent means (WO-0777) **either** the certifier and the QA
@@ -869,43 +873,39 @@ mechanically.
     order with anchor proof, the QA reviewer being that session or one that wrote here with token proof. **Both are
     procedural, not cryptographic** (WO-0777 QA F5): any process can mint a token session with `claim`, so one agent
     can satisfy either rule by itself. The token rule is a hygiene barrier, not proof that another agent did the QA;
-  - (WO-0777 QA F2) that certificate also attests **`securityImpact: "none"`** (authorization, identity, PII exposure,
-    rules, secrets), enforced exactly like `financialImpact`;
-  - (WO-0777) that certificate attests **`financialImpact: "none"`** (`present` or no attestation is not routine; a
-    later certificate for S that does not say `none` overturns it). Money code also lives in shared files such as
-    ICON's `functions/src/index.ts`, which a path list cannot see;
+  - (WO-0804) the certificate's **`financialImpact`** and **`securityImpact`** (`none` | `present`) are **recorded** in
+    the DEPLOYING authorization (`present` on any certificate for S from the cited one on wins; none recorded is
+    `unattested`). They no longer refuse (until WO-0804, anything but `none` did);
   - staging evidence for exactly S is cited by the move to AWAITING_PRODUCTION_APPROVAL;
   - the work order's `--repo` is P's repository: its effective origin (`git ls-remote --get-url origin`) and raw
     `remote.origin.url` match `delegation.projects.<P>.originPattern`. No `url.*.insteadOf` or `pushInsteadOf` rule,
     in any config scope, may rewrite them. Tags are read from the pinned `originUrl`, never from the remote name;
   - S contains, and is not, P's newest release: the newest tag that matches the strict `releaseTagPattern`, is annotated
     and is confirmed on origin (rc, candidate, lightweight and local-only tags never count);
-  - no path changed since that tag is in a deny class;
-  - an `owner-chat-approval` for WO-N covers S: it names S or an ancestor of S, or names no sha and is newer than the
-    current certificate. A work-order `owner-revocation` voids earlier chat records; one naming the delegation's nonce
-    revokes the delegation.
+  - (WO-0804) no path list refuses: the paths changed since that tag are only counted in the audit;
+  - an `owner-chat-approval` for WO-N names exactly S (WO-0804: the chat "Approved" is the per-release approval; a
+    record with no sha or for an ancestor of S does not count). A work-order `owner-revocation` voids earlier chat
+    records; one naming the delegation's nonce revokes the delegation.
 
   For forged-sports, the forged deploy gate re-checks all of this independently. For icon-badminton (WO-0777),
   `scripts/production-approval-gate.mjs` re-checks it independently in every ICON release tool (below).
 - **Fallback.** Anything else is refused, and the refusal names the per-release
-  `owner-approve production --work-order WO-N --sha S`. That path is unchanged. **Non-routine releases always need it**:
-  - deny-list paths (money, approval system and security controls, IAM/secrets, rules, destructive migration markers);
-  - destructive production data operations;
-  - infrastructure spend;
-  - security-control changes;
-  - money movement.
+  `owner-approve production --work-order WO-N --sha S`. That path is unchanged. Outside the delegation it is still needed
+  for destructive production data operations where a release tool requires a signed decision (ICON: a Firestore TTL
+  policy change) and for infrastructure spend. The scope config's deny lists (`projects`) now bound
+  `APPROVE_PRODUCTION_CONDITIONAL` approvals only; a scope config without them refuses every conditional approval.
 - **Revoke** (any session, unsigned, immediate):
   `.ai/bin/owner-approve revoke-delegation (--nonce N | --all) --reason "…"`. This appends to
   `.ai/owner-delegation/revocations.jsonl`. Commit that file: once committed, a working copy that does not extend the
   committed one (deleted or rewritten) refuses every delegation. A malformed log also refuses every delegation. Re-enabling needs a new signed delegation.
 - **Status** (read-only): `.ai/bin/owner-approve status [--json]` shows projects, expiry, days left and whether the
   delegation is revoked. **Renew** with the same `delegate` command before expiry.
-- **Residual risk** (accepted by the Owner): an agent could release a certified sha without the Owner's chat word, but
-  only inside routine scope. It is bounded by independent QA, staging, the deny list, the 90-day expiry, revocation and
-  the audit recorded on the DEPLOYING transition. Design:
+- **Residual risk** (accepted by the Owner, widened 2026-12-11): an agent could release a certified sha, money and
+  security changes included, without the Owner's chat word. It is bounded by independent QA (procedural, below),
+  staging, the no-rollback check, the 90-day expiry, revocation and the audit recorded on the DEPLOYING transition. Design:
   `forged/docs/engineering-engine/owner-approval-authenticity.md` §9.
 
-**The routine release, step by step (WO-0777).** No Terminal, no Touch ID, no separate approver: the Owner types
+**The release, step by step (WO-0777, WO-0804).** No Terminal, no Touch ID, no separate approver: the Owner types
 "Approved"; the CTO's Claude Code session (anchor proof, no token) does the rest; a QA agent, briefed and launched as
 QA, with its own registered session and token, certifies. That separation is procedural: the tooling cannot prove
 that the QA session is a different agent (below).
@@ -914,21 +914,21 @@ that the QA session is a different agent (below).
    `EXECUTING`, the work, `VERIFYING --head S`.
 2. QA (its own session, `AI_SESSION_TOKEN`): check evidence, then
    `workorder event WO-N --type certificate --data-json '{"verdict":"PASS","head":"S","acHash":"…","evidence":[…],
-   "reviews":[{"session":"<qa>","role":"QA","verdict":"PASS"}],"financialImpact":"none","securityImpact":"none"}'`,
+   "reviews":[{"session":"<qa>","role":"QA","verdict":"PASS"}],"financialImpact":"none|present","securityImpact":"none|present"}'`,
    then `CERTIFIED`.
 3. CTO (anchor): staging deploy + `workorder evidence WO-N --kind staging --sha S --ref <tag>`,
    `AWAITING_PRODUCTION_APPROVAL --staging-evidence <seq>`, record the delegation
    (`--type owner-decision --approval-token .ai/owner-delegation/delegations/<nonce>.token`), record the Owner's
-   "Approved" (`owner-approve record-chat`), `DEPLOYING --approval <seq> --project P --environment production`.
+   "Approved" for exactly S (`owner-approve record-chat --sha S`), `DEPLOYING --approval <seq> --project P --environment production`.
 4. CTO: the project's release tool (forged `npm run deploy:production`, ICON `npm run ship`) re-verifies everything and
    deploys; then `deployed`, `DEPLOYED`, `verified`, `PRODUCTION_VERIFIED`.
 
 **What the tooling proves, and what it does not (WO-0777, corrected after QA F5).** Authority comes only from (1) the
 Owner's signature — a per-release token or the 90-day delegation, which also signs the scope config's sha256 (so the
-deny list cannot be widened without the Owner) — plus (2) a QA certificate for the exact sha written with a
-token-proved session and attesting `financialImpact: none` and `securityImpact: none`, plus (3) staging evidence for
-the exact sha with its tag on origin, plus (4) the deny check against the newest release on the canonical origin. The
-release tools re-check (1)–(4) themselves. What anchor proof gained are records that judge nothing (the author's own
+list of delegable projects cannot change without the Owner) — plus (2) an independent QA certificate for the exact
+sha (its impact attestations recorded, WO-0804), plus (3) staging evidence for the exact sha with its tag on origin,
+plus (4) the exact sha contains the newest release on the canonical origin (no rollback). The release tools re-check
+(1)–(4) themselves. What anchor proof gained are records that judge nothing (the author's own
 steps, the chat words) or that carry the Owner's verified signature.
 
 **Independence of QA is procedural, not cryptographic.** Any process can mint a token session with `claim`. QA
@@ -937,9 +937,9 @@ and a second, freshly minted session wrote a token-proved certificate that the d
 independent. One agent can therefore satisfy every machine-checked condition of a delegated release (a minted QA
 session, the anchor chat record, a staging tag it pushes). The token rule stays as a hygiene barrier (QA writes
 under its own credential and keeps its writes apart from the author's); it is not proof that a different agent did
-the QA. What actually bounds a delegated release is the Owner's signature over the scope, the hard path deny list
-(ICON's backend is denied by default), the two attestations, staging, revocation and the 90-day expiry. The chat word
-stays unverified: that is the residual risk the Owner accepted on 2026-12-10.
+the QA. What actually bounds a delegated release is the Owner's signature, staging, the no-rollback check, revocation
+and the 90-day expiry (WO-0804 removed the path deny list and the attestation refusal from the delegation). The chat
+word stays unverified: that is the residual risk the Owner accepted on 2026-12-10 and widened on 2026-12-11.
 
 **`ensure-claim` (WO-0777).** Scripts take or confirm a claim with `.ai/bin/ensure-claim <claim arguments>`: exit 0
 iff the claim is held (`ACQUIRED` or `ALREADY_OWNED`), otherwise claim's own exit code (3 when unclear). It decides
@@ -958,11 +958,11 @@ to deploy unless all of these hold. forged-sports (`scripts/deploy/deploy.mjs` +
   origin (bootstrap: the workspace's committed `.ai/bin/owner-approve.pub`), never from an environment variable.
 - Per-release token: kind, work order, sha, project, environment, expiry, revocations. Delegation: projects
   (`forged-all` via `forgedAll`), environment, expiry (at most 90 days), revocation log and work-order revocations,
-  scope sha256 of the workspace's **committed** scope config, the certificate rules above (`financialImpact: none`,
-  `securityImpact: none`, independence, no certificate or finding recorded after DEPLOYING), staging evidence with
-  its tag on the canonical origin at HEAD, the chat record, and the deny check of the paths changed since the newest
-  strict, annotated release tag on the canonical origin (the project's entry in `delegation.projects` plus
-  `projects.*`; an entry may be `{ glob, except, why }`, whose exceptions apply to that entry only).
+  scope sha256 of the workspace's **committed** scope config, the certificate rules above (independence, no
+  certificate or finding recorded after DEPLOYING; `financialImpact`/`securityImpact` recorded in the audit, not
+  refused, WO-0804), staging evidence with its tag on the canonical origin at HEAD, the chat record, and that HEAD
+  contains the newest strict, annotated release tag on the canonical origin (the project's entry in
+  `delegation.projects`). No path deny check on the delegation path (WO-0804).
 - On **both** paths: refuse a change to a Firestore TTL policy (`fieldOverrides[].ttl` in `firestore.indexes.json`)
   since the release base unless the work order carries an Owner-signed decision naming TTL (a TTL policy bulk-deletes
   data); refuse when deployed configuration that git cannot see (ICON: the gitignored functions env file) differs from
