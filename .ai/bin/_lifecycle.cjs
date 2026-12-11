@@ -545,10 +545,45 @@ function checkDelegation(st, events, bySeq, req, data, appr, cert) {
 }
 
 /**
- * WO-0804 QA R1/R2: firebase-tools reads configs and indexes files with cjson (any extension, line and block comments).
- * Strip comments outside strings, then JSON.parse. Throws when the text is not cjson.
+ * WO-0804 QA T1: exact port of cjson 0.3.3 `decomment` (index.js), the reader firebase-tools 15.33.0 uses for firebase.json
+ * and every Firestore indexes file (lib/loadCJSON.js -> cjson.load: strip every U+FEFF, decomment, JSON.parse via
+ * json-parse-helpfulerror, which is JSON.parse). cjson is MIT licensed, Copyright (c) 2015 Oleg Slobodskoi. Ported
+ * statement for statement, quirks included: a `"` preceded by a backslash never toggles the string state, so a string
+ * ending in an escaped backslash makes it strip "comments" inside real strings. Do not "fix" it: it must match.
  */
-function cjsonParse(text) {
+function cjsonDecommentExact(str) {
+  var i, curChar, nextChar, inString = false, inComment = false, newStr = '';
+  for (i = 0; i < str.length; ++i) {
+    curChar = str.charAt(i);
+    nextChar = str.charAt(i + 1);
+    if (!inComment && curChar === '"' && str.charAt(i - 1) !== '\\') {
+      inString = !inString;
+    }
+    if (!inString) {
+      if (!inComment && curChar + nextChar === '//') {
+        ++i;
+        inComment = 1;
+      } else if (inComment === 1 && curChar === '\n') {
+        inComment = false;
+      } else if (!inComment && curChar + nextChar === '/*') {
+        ++i;
+        inComment = 2;
+        curChar = '';
+      } else if (inComment === 2 && curChar + nextChar === '*/') {
+        ++i;
+        inComment = false;
+        curChar = '';
+      }
+      if (inComment) {
+        curChar = '';
+      }
+    }
+    newStr += curChar;
+  }
+  return newStr;
+}
+/** WO-0804 QA R1/R2: a string-aware reader (escapes honoured): strip comments outside strings. Throws on an unterminated block comment. */
+function stringAwareDecomment(text) {
   let out = ''; let i = 0; let inStr = false;
   while (i < text.length) {
     const c = text[i];
@@ -558,14 +593,48 @@ function cjsonParse(text) {
     if (c === '/' && text[i + 1] === '*') { const e = text.indexOf('*/', i + 2); if (e < 0) throw new Error('unterminated comment'); i = e + 2; continue; }
     out += c; i++;
   }
-  return JSON.parse(out);
+  return out;
+}
+function jsonDeepEqual(a, b) {
+  if (a === b) return true;
+  if (typeof a !== typeof b || a === null || b === null || typeof a !== 'object') return Number.isNaN(a) && Number.isNaN(b);
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  const ka = Object.keys(a); const kb = Object.keys(b);
+  if (ka.length !== kb.length) return false;
+  return ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && jsonDeepEqual(a[k], b[k]));
 }
 /**
- * A text that could hold a Firestore TTL policy: a TTL policy exists only inside fieldOverrides, so the text, with its
- * JSON \uXXXX escapes decoded (the only JSON escape that can spell a letter), contains `fieldOverrides` (any case). A bare
- * `ttl:` in code or docs, or an unrelated \u escape (an em dash), is not in scope.
+ * WO-0804 QA T1: read a config or indexes text as firebase-tools does (cjson 0.3.3 exact) AND with the string-aware
+ * reader; both must parse and agree (deep-equal), else it throws (refuse rather than guess which reading deploys).
+ * Returns the cjson-exact result: that is what firebase-tools deploys.
  */
-const MENTIONS_TTL = { test: (t) => /fieldoverrides/i.test(String(t).replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))) };
+function cjsonParse(text) {
+  const t = String(text).replace(/﻿/g, '');
+  let exact; let ours;
+  try { exact = JSON.parse(cjsonDecommentExact(t)); } catch (e) { throw new Error('firebase-tools (cjson 0.3.3) cannot parse it'); }
+  try { ours = JSON.parse(stringAwareDecomment(t)); } catch (e) { throw new Error('a string-aware reading cannot parse it (firebase-tools can: the two readings disagree)'); }
+  if (!jsonDeepEqual(exact, ours)) throw new Error('firebase-tools (cjson 0.3.3) and a string-aware reading disagree on its content');
+  return exact;
+}
+/**
+ * A text that could hold a Firestore TTL policy: a TTL policy exists only inside fieldOverrides, so one of these readings
+ * of the text, with its JSON \uXXXX escapes decoded (the only JSON escape that can spell a letter), contains
+ * `fieldOverrides` (any case): the raw text; the text with every `/*…*\/` and `//…EOL` removed regardless of quotes;
+ * the cjson 0.3.3 exact decomment; the string-aware decomment. A comment can therefore not split the key out of scope.
+ * A bare `ttl:` in code or docs, or an unrelated \u escape (an em dash), is not in scope.
+ */
+const MENTIONS_TTL = {
+  test: (t) => {
+    const s = String(t).replace(/﻿/g, '');
+    const dec = (x) => x.replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
+    const hit = (x) => /fieldoverrides/i.test(dec(x));
+    if (hit(s)) return true;
+    if (hit(s.replace(/\/\*[\s\S]*?(?:\*\/|$)/g, '').replace(/\/\/[^\n]*/g, ''))) return true;
+    if (hit(s.replace(/\/\/[^\n]*/g, '').replace(/\/\*[\s\S]*?(?:\*\/|$)/g, ''))) return true;
+    if (hit(cjsonDecommentExact(s))) return true;
+    try { return hit(stringAwareDecomment(s)); } catch { return false; }
+  },
+};
 /** The TTL policies of a parsed indexes document: "<collectionGroup>.<fieldPath>\u0001<ttl JSON>"; bad: not a list. */
 function ttlPolicyKeys(doc) {
   const fo = doc && typeof doc === 'object' ? doc.fieldOverrides : undefined;
@@ -590,7 +659,7 @@ function firestoreConfigsAt(repo, commit, extra) {
   for (const f of configs) {
     const text = gitShow(repo, commit, f);
     if (text === null || text.includes('\0')) continue;
-    let cfg; try { cfg = cjsonParse(text); } catch { if (isFirebase(f)) problems.push({ file: f, why: f + ' cannot be parsed' }); continue; }
+    let cfg; try { cfg = cjsonParse(text); } catch (e) { if (isFirebase(f)) problems.push({ file: f, why: f + ' cannot be parsed (' + e.message + ')' }); continue; }
     const fsCfg = cfg && typeof cfg === 'object' ? cfg.firestore : undefined;
     for (const e of Array.isArray(fsCfg) ? fsCfg : fsCfg && typeof fsCfg === 'object' ? [fsCfg] : []) {
       if (!e || e.indexes === undefined) continue;
@@ -634,7 +703,7 @@ function ttlChangesBetween(repo, base, S, changed) {
     scanned.push(f);
     const keysOf = (text, side) => {
       if (text === null || text.includes('\0')) return [];
-      let doc; try { doc = cjsonParse(text); } catch { hard.push(f + ' could hold a Firestore TTL policy (it mentions fieldOverrides) but cannot be parsed at ' + side); return []; }
+      let doc; try { doc = cjsonParse(text); } catch (e) { hard.push(f + ' could hold a Firestore TTL policy (it mentions fieldOverrides) but cannot be parsed at ' + side + ' (' + e.message + ')'); return []; }
       const k = ttlPolicyKeys(doc);
       if (k.bad) { hard.push(f + ' ' + k.bad + ' at ' + side); return []; }
       return k.keys;
@@ -648,7 +717,7 @@ function ttlChangesBetween(repo, base, S, changed) {
     for (const f of new Set([...C.named, ...[...C.files].filter(isIdx)])) {
       const text = gitShow(repo, commit, f);
       if (text === null) continue;
-      let doc; try { doc = cjsonParse(text); } catch { (commit === S && moved.has(f) ? hard : unresolved).push(f + ' (an indexes file) cannot be parsed'); continue; }
+      let doc; try { doc = cjsonParse(text); } catch (e) { (commit === S && moved.has(f) ? hard : unresolved).push(f + ' (an indexes file) cannot be parsed (' + e.message + ')'); continue; }
       const k = ttlPolicyKeys(doc);
       if (k.bad) { (commit === S && moved.has(f) ? hard : unresolved).push(f + ' ' + k.bad); continue; }
       out.push(...k.keys);
@@ -835,4 +904,5 @@ function lastSeq(bySeq, pred) {
 }
 
 module.exports = { OWNER_AUTH_EPOCH, ownerAuthCheck, PLANNER_RULE_EPOCH,checkAssignment, DEFAULT_PROTECTED, protectedTouched, globRe, ANCHOR_EPOCH, anchorOf, checkAnchor, noTests, POLICY_VERSION, RISKS, STATES, TERMINAL, EVENT_TYPES, LEGACY, FROM_LEGACY, ChainError,
-  sha256, eventsFile, readEvents, appendEvent, replay, allowedNext, checkTransition, runEvidence, countSkips, gitHead };
+  sha256, eventsFile, readEvents, appendEvent, replay, allowedNext, checkTransition, runEvidence, countSkips, gitHead,
+  cjsonDecommentExact, cjsonParse, MENTIONS_TTL };

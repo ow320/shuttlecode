@@ -1730,6 +1730,48 @@ c('D42 WO-0804 a changed .ts/.md that only mentions a ttl: key or an unrelated \
   return ok.status === 0 && ok.json.event.data.authorization.ttl.changes.length === 0 && refused(no, /docs\/notes\.md could hold a Firestore TTL policy/) &&
     refused(esc, /TTL policy changes since .*\(payments\.createdAt\)/);
 });
+// WO-0804 QA T1: firebase-tools' cjson 0.3.3 treats any `"` after a backslash as escaped, so `"x\\"` leaves it "in a string"
+// and it strips "comments" inside real strings. The lifecycle reads with an exact port and a string-aware reader; they must agree.
+const T1_REPRO = '{"note":"x\\\\","indexes":[],"fieldOver/**/rides":[{"collectionGroup":"orders","fieldPath":"createdAt","ttl":true,"indexes":[]}]}';
+c('D43 WO-0804 QA T1 the cjson quirk file (firebase-tools reads fieldOverrides with a TTL policy where a string-aware reader sees "fieldOver/**/rides") is refused as firestore.indexes.json and as any changed file; a reading that hides a TTL policy from cjson is refused; an escaped backslash with no comment passes', (w) => {
+  const f = icFlow(w, { beforeTag: icBase, ...pr({ 'firestore.indexes.json': T1_REPRO }) });
+  const r1 = icRelease(w, f);
+  const w2 = world(); const g = icFlow(w2, { beforeTag: icBase, ...pr({ 'infra/x/rules-notes.txt': T1_REPRO }) }); const r2 = icRelease(w2, g);
+  // Disagreement the other way: cjson strips the TTL policy out ("a":"/*" ... "*/"), the string-aware reader keeps it.
+  const hide = '{"note":"x\\\\","a":"/*","fieldOverrides":[{"collectionGroup":"orders","fieldPath":"createdAt","ttl":true,"indexes":[]}],"b":"*/"}';
+  const w3 = world(); const h = icFlow(w3, { beforeTag: icBase, ...pr({ 'firestore.indexes.json': hide }) }); const r3 = icRelease(w3, h);
+  const w4 = world(); const k = icFlow(w4, { beforeTag: icBase, ...pr({ 'firestore.indexes.json': '{"note":"x\\\\","indexes":[],"fieldOverrides":[]}' }) }); const r4 = icRelease(w4, k);
+  for (const x of [w2, w3, w4]) fs.rmSync(x.ws, { recursive: true, force: true });
+  const dis = /firebase-tools \(cjson 0\.3\.3\) and a string-aware reading disagree on its content/;
+  if (r1.status === 0 || r3.status === 0) console.log('        D43: ' + (r1.stdout || '').slice(0, 300) + ' | ' + (r3.stdout || '').slice(0, 300));
+  return refused(r1, /firestore\.indexes\.json could hold a Firestore TTL policy/) && refused(r1, dis) && refused(r2, /infra\/x\/rules-notes\.txt could hold a Firestore TTL policy/) && refused(r2, dis) &&
+    refused(r3, dis) && r4.status === 0 && r4.json.event.data.authorization.ttl.changes.length === 0;
+});
+c('D44 WO-0804 QA T1 the cjson decomment port matches cjson 0.3.3 byte for byte (recorded outputs, and the installed firebase-tools copy when present); the scope test sees a key split by a comment; cjsonParse refuses disagreement and returns the cjson reading', () => {
+  const LC = require('./_lifecycle.cjs');
+  const corpus = [
+    ["{\"a\":1}//x\n","{\"a\":1}\n"],
+    ["{\"a\":\"x\\\\\",\"b\":\"/*\",\"c\":1,\"d\":\"*/\"}","{\"a\":\"x\\\\\",\"b\":\"\"}"],
+    ["/*/ */{\"a\":\"//\"}","{\"a\":\"//\"}"],
+    ["{\"a\":1}/* open","{\"a\":1}"],
+    ["{\"a\":\"\\\"//\"}//\r\n","{\"a\":\"\\\"//\"}\n"],
+    ["{\"a\":1/**/}","{\"a\":1}"],
+    ["\"\\\"\"/*x*/","\"\\\"\""],
+    ["//only",""],
+    ["a/*b*/c//d\ne","ac\ne"],
+  ];
+  let live = null;
+  for (const d of [path.join(path.dirname(process.execPath), '..', 'lib', 'node_modules', 'firebase-tools', 'node_modules', 'cjson')]) {
+    try { const m = require(d); if (require(path.join(d, 'package.json')).version === '0.3.3') live = m; } catch { /* not installed */ }
+  }
+  const extra = ['', '"', '\\"', '"\\\\"/**/"', '/*', '//\n//', '"a\\\\\\"b"/*c*/', T1_REPRO];
+  const recorded = corpus.every(([i, o]) => LC.cjsonDecommentExact(i) === o);
+  const matchesLive = !live || [...corpus.map((x) => x[0]), ...extra].every((i) => LC.cjsonDecommentExact(i) === live.decomment(i));
+  let disagree = null; try { LC.cjsonParse(T1_REPRO); } catch (e) { disagree = e.message; }
+  if (!live) console.log('        D44: firebase-tools cjson 0.3.3 not installed; recorded outputs only');
+  return recorded && matchesLive && LC.MENTIONS_TTL.test(T1_REPRO) && LC.MENTIONS_TTL.test('{"field/* x */Overrides":1}') && !LC.MENTIONS_TTL.test('{"ttl":true}') &&
+    /disagree/.test(disagree || '') && LC.cjsonParse('﻿// c\n{"a":"x\\\\","b":1}').b === 1;
+});
 c('D38 WO-0804 QA F1 a TTL change with an Owner-signed APPROVE_PRODUCTION for exactly S naming TTL passes (recorded); signed words without TTL, or for another commit, do not; a non-TTL index change passes', (w) => {
   const f = icFlow(w, { beforeTag: icBase, ...pr({ 'firestore.indexes.json': IDX_TTL1 }) });
   signedDecision(w, f.id, prodToken(f.id, f.S, { project: 'icon-badminton', quote: 'ship it' }));
