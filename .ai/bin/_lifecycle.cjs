@@ -545,23 +545,54 @@ function checkDelegation(st, events, bySeq, req, data, appr, cert) {
 }
 
 /**
- * WO-0804 QA F1: the files of a commit and the Firestore indexes paths its firebase*.json configs name (each firestore
- * entry, single or per-database array, resolved against that config's directory). problems: [{ file, also?, why }]
- * (a config that cannot be parsed, a named path that is not a tracked file).
+ * WO-0804 QA R1/R2: firebase-tools reads configs and indexes files with cjson (any extension, line and block comments).
+ * Strip comments outside strings, then JSON.parse. Throws when the text is not cjson.
  */
-function firestoreConfigsAt(repo, commit) {
+function cjsonParse(text) {
+  let out = ''; let i = 0; let inStr = false;
+  while (i < text.length) {
+    const c = text[i];
+    if (inStr) { out += c; if (c === '\\') { out += text[i + 1] || ''; i += 2; continue; } if (c === '"') inStr = false; i++; continue; }
+    if (c === '"') { inStr = true; out += c; i++; continue; }
+    if (c === '/' && text[i + 1] === '/') { while (i < text.length && text[i] !== '\n') i++; continue; }
+    if (c === '/' && text[i + 1] === '*') { const e = text.indexOf('*/', i + 2); if (e < 0) throw new Error('unterminated comment'); i = e + 2; continue; }
+    out += c; i++;
+  }
+  return JSON.parse(out);
+}
+/** A text that could hold a Firestore TTL policy: fieldOverrides, a ttl key (quoted or not), or an escaped ASCII letter. */
+const MENTIONS_TTL = /fieldoverrides|(^|[^a-z0-9_$])["']?ttl["']?\s*:|\\u00[2-7][0-9a-f]/i;
+/** The TTL policies of a parsed indexes document: "<collectionGroup>.<fieldPath>\u0001<ttl JSON>"; bad: not a list. */
+function ttlPolicyKeys(doc) {
+  const fo = doc && typeof doc === 'object' ? doc.fieldOverrides : undefined;
+  if (fo === undefined) return { keys: [] };
+  if (!Array.isArray(fo)) return { bad: 'has a fieldOverrides that is not a list' };
+  return { keys: fo.filter((o) => o && typeof o === 'object' && Object.prototype.hasOwnProperty.call(o, 'ttl')).map((o) => String(o.collectionGroup) + '.' + String(o.fieldPath) + '\u0001' + JSON.stringify(o.ttl)) };
+}
+
+/**
+ * WO-0804 QA F1/R2: the files of a commit and the Firestore indexes paths that its deploy configs name: every
+ * firebase*.json, plus every `extra` file (the files changed since the base, any name) that parses as a config with a
+ * firestore entry (single or per-database array; paths resolved against that config's directory).
+ * problems: [{ file, also?, why }] (a firebase*.json that cannot be parsed; a named path outside the repository or not tracked).
+ */
+function firestoreConfigsAt(repo, commit, extra) {
   const ls = gitOk(repo, ['-c', 'core.quotepath=off', 'ls-tree', '-r', '--name-only', '-z', commit]);
   if (ls.status !== 0) return { error: 'cannot list the files of ' + commit.slice(0, 7) };
   const files = new Set(ls.stdout.split('\0').filter(Boolean));
   const problems = []; const named = new Set();
-  for (const f of [...files].filter((x) => /^firebase[^/]*\.json$/i.test(path.posix.basename(x)))) {
-    let cfg; try { cfg = JSON.parse(gitShow(repo, commit, f)); } catch { problems.push({ file: f, why: f + ' cannot be parsed' }); continue; }
-    const fsCfg = cfg && cfg.firestore;
-    for (const e of Array.isArray(fsCfg) ? fsCfg : fsCfg ? [fsCfg] : []) {
+  const isFirebase = (x) => /^firebase[^/]*\.json$/i.test(path.posix.basename(x));
+  const configs = new Set([...[...files].filter(isFirebase), ...extra.filter((x) => files.has(x))]);
+  for (const f of configs) {
+    const text = gitShow(repo, commit, f);
+    if (text === null || text.includes('\0')) continue;
+    let cfg; try { cfg = cjsonParse(text); } catch { if (isFirebase(f)) problems.push({ file: f, why: f + ' cannot be parsed' }); continue; }
+    const fsCfg = cfg && typeof cfg === 'object' ? cfg.firestore : undefined;
+    for (const e of Array.isArray(fsCfg) ? fsCfg : fsCfg && typeof fsCfg === 'object' ? [fsCfg] : []) {
       if (!e || e.indexes === undefined) continue;
       if (typeof e.indexes !== 'string') { problems.push({ file: f, why: f + ' names a non-string firestore indexes path' }); continue; }
       const p = path.posix.normalize(path.posix.join(path.posix.dirname(f), e.indexes));
-      if (p.startsWith('../') || path.posix.isAbsolute(p) || !files.has(p)) { problems.push({ file: f, also: p, why: f + ' names firestore indexes ' + e.indexes + ', which is not a tracked file of the repository' }); continue; }
+      if (p.startsWith('../') || p === '..' || path.posix.isAbsolute(p) || !files.has(p)) { problems.push({ file: f, also: p, why: f + ' names firestore indexes ' + e.indexes + ', which is not a tracked file of the repository' }); continue; }
       named.add(p);
     }
   }
@@ -570,50 +601,61 @@ function firestoreConfigsAt(repo, commit) {
 function gitShow(repo, commit, f) { const r = gitOk(repo, ['show', commit + ':' + f]); return r.status === 0 ? r.stdout : null; }
 
 /**
- * WO-0804 QA F1 (+ forged QA FU-1: a deploy can name any config/indexes file, so names alone are not trusted): the
- * Firestore TTL policies that differ between the release base and S, over every candidate file read at both commits:
- * each indexes path any firebase*.json names on either side, every tracked firestore*.indexes*.json on either side,
- * and EVERY .json file changed since the base. A policy is a fieldOverrides[] entry with a ttl key, keyed
- * "<collectionGroup>.<fieldPath>" (values across files, sorted). Refused (cannot rule a TTL change out): a changed .json
- * that cannot be parsed and contains "ttl"; a changed indexes file that cannot be parsed or whose fieldOverrides is not a
- * list; a config changed since the base that cannot be parsed or names an untracked indexes path. The same problems in
- * files unchanged since the base are recorded only (e.g. a local emulator config naming an untracked file).
+ * WO-0804 QA F1, FU-1, R1/R2: may a Firestore TTL policy change reach production between the release base and S?
+ * Two rules, neither trusting file names or which config is deployed:
+ *  (1) content: EVERY file changed since the base (any extension; binary skipped) whose text at either side could hold a
+ *      TTL policy (MENTIONS_TTL) is parsed at both sides as cjson; one that does not parse refuses; its TTL policies
+ *      must be identical at both sides (a new file holding any, or a removed one that held any, is a change);
+ *  (2) deployed sets: the union of the TTL policies in the indexes files the deploy configs name (every firebase*.json
+ *      and every changed file that is a config with a firestore entry, any name) plus every tracked
+ *      firestore*.indexes*.json, at the base vs at S (catches a config re-pointed at an unchanged file that holds TTL).
+ * Also refused: a config changed since the base (or whose named path changed) that cannot be parsed or names an
+ * untracked path; a changed indexes file that cannot be parsed. Older such problems are recorded only.
  * @returns {{ why: string } | { why: null, files: string[], changes: string[], unresolved: string[] }}
  */
 function ttlChangesBetween(repo, base, S, changed) {
-  const A = firestoreConfigsAt(repo, base); const B = firestoreConfigsAt(repo, S);
+  const A = firestoreConfigsAt(repo, base, changed); const B = firestoreConfigsAt(repo, S, changed);
   if (A.error || B.error) return { why: 'cannot read the Firestore indexes (' + (A.error || B.error) + '); a TTL policy change cannot be ruled out (refusing rather than guessing)' };
   const moved = new Set(changed);
   const hard = B.problems.filter((x) => moved.has(x.file) || (x.also && moved.has(x.also))).map((x) => x.why);
   const unresolved = B.problems.filter((x) => !(moved.has(x.file) || (x.also && moved.has(x.also)))).map((x) => x.why);
+  const diff = new Set();
+  const addDiff = (ka, kb) => { const sa = new Set(ka); const sb = new Set(kb); for (const k of [...sa, ...sb]) if (sa.has(k) !== sb.has(k)) diff.add(k.split('\u0001')[0]); };
+  // (1) content rule.
+  const scanned = [];
+  for (const f of changed) {
+    const tb = gitShow(repo, base, f); const ts = gitShow(repo, S, f);
+    if ((tb === null || tb.includes('\0')) && (ts === null || ts.includes('\0'))) continue;
+    if (!MENTIONS_TTL.test(tb || '') && !MENTIONS_TTL.test(ts || '')) continue;
+    scanned.push(f);
+    const keysOf = (text, side) => {
+      if (text === null || text.includes('\0')) return [];
+      let doc; try { doc = cjsonParse(text); } catch { hard.push(f + ' could hold a Firestore TTL policy (it mentions fieldOverrides or a ttl key) but cannot be parsed at ' + side); return []; }
+      const k = ttlPolicyKeys(doc);
+      if (k.bad) { hard.push(f + ' ' + k.bad + ' at ' + side); return []; }
+      return k.keys;
+    };
+    addDiff(keysOf(tb, 'the release base'), keysOf(ts, S.slice(0, 7)));
+  }
+  // (2) deployed sets.
   const isIdx = (f) => /^firestore[^/]*\.indexes[^/]*\.json$/i.test(path.posix.basename(f));
-  const indexes = new Set([...A.named, ...B.named, ...[...A.files, ...B.files].filter(isIdx)]);
-  const candidates = [...new Set([...indexes, ...changed.filter((f) => /\.json$/i.test(f))])].sort();
-  const policiesAt = (commit, side) => {
-    const m = new Map();
-    for (const f of candidates) {
+  const deployedAt = (commit, C) => {
+    const out = [];
+    for (const f of new Set([...C.named, ...[...C.files].filter(isIdx)])) {
       const text = gitShow(repo, commit, f);
       if (text === null) continue;
-      let doc; try { doc = JSON.parse(text); } catch {
-        if (side === 'S' && moved.has(f) && (indexes.has(f) || /"ttl"/i.test(text))) hard.push(f + ' cannot be parsed' + (indexes.has(f) ? '' : ' and mentions "ttl"'));
-        continue;
-      }
-      const fo = doc && typeof doc === 'object' ? doc.fieldOverrides : undefined;
-      if (fo === undefined) continue;
-      if (!Array.isArray(fo)) { if (side === 'S' && moved.has(f)) hard.push(f + ' has a fieldOverrides that is not a list'); continue; }
-      for (const o of fo) {
-        if (!o || typeof o !== 'object' || !Object.prototype.hasOwnProperty.call(o, 'ttl')) continue;
-        const k = String(o.collectionGroup) + '.' + String(o.fieldPath);
-        m.set(k, [...(m.get(k) || []), JSON.stringify(o.ttl)].sort());
-      }
+      let doc; try { doc = cjsonParse(text); } catch { (commit === S && moved.has(f) ? hard : unresolved).push(f + ' (an indexes file) cannot be parsed'); continue; }
+      const k = ttlPolicyKeys(doc);
+      if (k.bad) { (commit === S && moved.has(f) ? hard : unresolved).push(f + ' ' + k.bad); continue; }
+      out.push(...k.keys);
     }
-    return m;
+    return out;
   };
-  const a = policiesAt(base, 'base'); const b = policiesAt(S, 'S');
-  if (hard.length) return { why: 'a TTL policy change cannot be ruled out: ' + hard.join('; ') };
-  const keys = new Set([...a.keys(), ...b.keys()]);
-  const changes = [...keys].filter((k) => JSON.stringify(a.get(k) || []) !== JSON.stringify(b.get(k) || [])).sort();
-  return { why: null, files: candidates, changes, unresolved };
+  const dA = deployedAt(base, A); const dB = deployedAt(S, B);
+  if (hard.length) return { why: 'a TTL policy change cannot be ruled out: ' + [...new Set(hard)].join('; ') };
+  addDiff(dA, dB);
+  const files = [...new Set([...A.named, ...B.named, ...[...A.files, ...B.files].filter(isIdx), ...scanned])].sort();
+  return { why: null, files, changes: [...diff].sort(), unresolved: [...new Set(unresolved)] };
 }
 
 /** WO-0804 QA F1: an Owner-signed APPROVE_PRODUCTION for exactly S and this project whose signed words name TTL, unrevoked. */
