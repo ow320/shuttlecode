@@ -1901,7 +1901,7 @@ c('D51 WO-0809 the per-project destructive scope: League and Growth skip each ot
     cnt('forged-league-production', 'scripts/league/discovery-backfill.mjs') && cnt('forged-league-production', 'packages/domain/src/migrate.ts') && cnt('forged-league-production', 'apps/web/migrations/1.ts') &&
     !cnt('oscar-web-studio', 'scripts/league/discovery-backfill.mjs') && cnt('oscar-web-studio', 'scripts/growth/migrate-mailbox-keys.mjs') && cnt('oscar-web-studio', 'functions/src/backfill.ts') &&
     cnt('oscar-web-studio', 'scripts/property-management/migrate-store.mjs') && cnt('oscar-web-studio', 'packages/property-management-server/src/migration/run.ts') &&
-    cnt('icon-badminton', 'qa/browser/memberBackfill.spec.ts') && !cnt('forged-sports', 'qa/browser/memberBackfill.spec.ts') && !cnt('icon-badminton', 'qa/memberBackfill.spec.ts') &&
+    cnt('icon-badminton', 'qa/browser/memberBackfill.spec.ts') && cnt('icon-badminton', 'QA/Browser/memberBackfill.spec.ts') && !cnt('forged-sports', 'qa/browser/memberBackfill.spec.ts') && !cnt('icon-badminton', 'qa/memberBackfill.spec.ts') &&
     cnt('forged-sports', 'Apps/Property-Management/migrate.ts') && cnt('forged-sports', 'DOCS/MIGRATION.md') && cnt('forged-sports', 'docs/backfill.mjs') && cnt('forged-sports', 'apps/web/docs/MIGRATION.md') &&
     !cnt('forged-sports', 'functions/src/migrate.test.ts') && !cnt('forged-sports', 'apps/web/migrate.spec.tsx') && !cnt('icon-badminton', 'qa/reports/x/backfill.mjs') &&
     cnt('icon-badminton', 'scripts/league/backfill.mjs') && cnt('icon-badminton', 'functions/src/migrate.test-helpers.ts') && cnt('nope', 'apps/growth/migrate.ts');

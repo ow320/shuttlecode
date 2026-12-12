@@ -694,7 +694,8 @@ const exactGlobRe = (g) => new RegExp(globRe(g).source, 's');
 /** @returns {{ counted: string[], notCounted: string[] }} */
 function destructiveScope(changed, project) {
   const globs = [...DESTRUCTIVE_NOT_DEPLOYED, ...(DESTRUCTIVE_EXCLUDED_PRODUCTS[project] || []).flatMap((k) => DESTRUCTIVE_PRODUCT_TREES[k])].map(exactGlobRe);
-  const always = (DESTRUCTIVE_ALWAYS_COUNTED[project] || []).map(exactGlobRe);
+  // WO-0827 QA F1: always-counted paths match in ANY case (QA/browser lands in qa/browser on a case-insensitive disk).
+  const always = (DESTRUCTIVE_ALWAYS_COUNTED[project] || []).map(globRe);
   const counted = []; const notCounted = [];
   for (const f of changed) (!always.some((r) => r.test(f)) && (TEST_FILE.test(f) || globs.some((r) => r.test(f))) ? notCounted : counted).push(f);
   return { counted, notCounted };
