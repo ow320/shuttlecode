@@ -750,7 +750,8 @@ function firestoreConfigsAt(repo, commit, extra) {
   const configs = new Set([...[...files].filter(isFirebase), ...extra.filter((x) => files.has(x))]);
   for (const f of configs) {
     const text = gitShow(repo, commit, f);
-    if (text === null) continue; // WO-0804 QA B1: no binary/NUL skip (cjson strips a NUL inside a comment)
+    // WO-0819 (QA FU-BIG): a tracked config that cannot be read (oversized) is a problem, never a skip.
+    if (text === null) { problems.push({ file: f, why: f + ' is tracked at ' + commit.slice(0, 7) + ' but cannot be read' }); continue; } // WO-0804 QA B1: no binary/NUL skip
     let cfg; try { cfg = cjsonParse(text); } catch (e) {
       // WO-0809: firebase-tools can be given any file as its config (-c); one that firebase-tools reads as a config with
       // a firestore entry but the string-aware reader cannot confirm is a problem (the TTL content rule no longer reads
@@ -781,6 +782,23 @@ function firestoreConfigsAt(repo, commit, extra) {
   return { files, named, problems, pointers };
 }
 function gitShow(repo, commit, f) { const r = gitOk(repo, ['show', commit + ':' + f]); return r.status === 0 ? r.stdout : null; }
+/**
+ * WO-0819: mode and size of every tracked path of a commit (`ls-tree -r -l -z`), so a TTL read can tell a missing file
+ * (no policies) from one that exists but cannot be read (oversized: refuse) and spot symlinks (firebase-tools and deploy
+ * steps follow them to content git does not hold: refuse). null when the tree cannot be listed.
+ * @returns {Map<string, { mode: string, size: number }> | null}
+ */
+function treeEntries(repo, commit) {
+  const r = gitOk(repo, ['-c', 'core.quotepath=off', 'ls-tree', '-r', '-l', '-z', commit]);
+  if (r.status !== 0) return null;
+  const out = new Map();
+  for (const rec of r.stdout.split('\0')) {
+    const tab = rec.indexOf('\t'); if (tab < 0) continue;
+    const [mode, , , size] = rec.slice(0, tab).trim().split(/\s+/);
+    out.set(rec.slice(tab + 1), { mode, size: Number(size) });
+  }
+  return out;
+}
 
 /**
  * WO-0804 QA F1, FU-1, R1/R2: may a Firestore TTL policy change reach production between the release base and S?
@@ -797,10 +815,23 @@ function gitShow(repo, commit, f) { const r = gitOk(repo, ['show', commit + ':' 
  */
 function ttlChangesBetween(repo, base, S, changed, project) {
   const A = firestoreConfigsAt(repo, base, changed); const B = firestoreConfigsAt(repo, S, changed);
+  const TA = treeEntries(repo, base); const TB = treeEntries(repo, S);
+  if (!TA || !TB) return { why: 'cannot list the files of the release base or ' + S.slice(0, 7) + '; a TTL policy change cannot be ruled out (refusing rather than guessing)' };
   if (A.error || B.error) return { why: 'cannot read the Firestore indexes (' + (A.error || B.error) + '); a TTL policy change cannot be ruled out (refusing rather than guessing)' };
   const moved = new Set(changed);
   const hard = B.problems.filter((x) => moved.has(x.file) || (x.also && moved.has(x.also))).map((x) => x.why);
   const unresolved = B.problems.filter((x) => !(moved.has(x.file) || (x.also && moved.has(x.also)))).map((x) => x.why);
+  // WO-0819 (QA FU-SYM, FU-BIG): read a file at one side; a symlink or a blob that exists but cannot be read refuses.
+  const sideOf = (commit) => (commit === base ? { T: TA, label: 'the release base' } : { T: TB, label: S.slice(0, 7) });
+  const read = (commit, f) => {
+    const { T, label } = sideOf(commit); const e = T.get(f);
+    if (!e) return null;
+    if (e.mode === '120000') { hard.push(f + ' is a symlink at ' + label + ' (firebase-tools and deploy steps follow it to content outside the release; a TTL policy cannot be ruled out)'); return null; }
+    const text = gitShow(repo, commit, f);
+    if (text === null) hard.push(f + ' exists at ' + label + ' but cannot be read' + (Number.isFinite(e.size) ? ' (' + e.size + ' bytes)' : '') + '; a TTL policy cannot be ruled out');
+    return text;
+  };
+  for (const f of changed) if ((TB.get(f) || {}).mode === '120000') read(S, f);
   const diff = new Set();
   const addDiff = (ka, kb) => { const sa = new Set(ka); const sb = new Set(kb); for (const k of [...sa, ...sb]) if (sa.has(k) !== sb.has(k)) diff.add(k.split('\u0001')[0]); };
   // (1) content rule.
@@ -814,7 +845,7 @@ function ttlChangesBetween(repo, base, S, changed, project) {
   const firebaseToolsReads = (text) => { try { JSON.parse(cjsonDecommentExact(String(text).replace(/\uFEFF/g, ''))); return true; } catch { return false; } };
   for (const f of changed) {
     const lenient = TTL_SOURCE_EXT.test(f) && !loadable.has(f);
-    const tb = gitShow(repo, base, f); const ts = gitShow(repo, S, f);
+    const tb = read(base, f); const ts = read(S, f);
     if (tb === null && ts === null) continue; // WO-0804 QA B1: every changed text is read (no binary/NUL skip)
     if (!MENTIONS_TTL.test(tb || '') && !MENTIONS_TTL.test(ts || '')) continue;
     const keysOf = (text, side) => {
@@ -833,7 +864,7 @@ function ttlChangesBetween(repo, base, S, changed, project) {
   const deployedAt = (commit, C) => {
     const out = [];
     for (const f of new Set([...C.named, ...[...C.files].filter(isIdx)])) {
-      const text = gitShow(repo, commit, f);
+      const text = read(commit, f);
       if (text === null) continue;
       let doc; try { doc = cjsonParse(text); } catch (e) { (commit === S && moved.has(f) ? hard : unresolved).push(f + ' (an indexes file) cannot be parsed (' + e.message + ')'); continue; }
       const k = ttlPolicyKeys(doc);

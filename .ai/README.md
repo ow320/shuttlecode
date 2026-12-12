@@ -909,7 +909,9 @@ mechanically.
     file that mentions `fieldOverrides`. A source or markdown file (`.js .mjs .cjs .jsx .ts .mts .cts .tsx .sh .md`)
     that is not the pinned config or indexes file nor a path a parsed config names is excused only when firebase-tools'
     own reading (the cjson 0.3.3 exact port) cannot parse it as JSON (code or prose; QA B1: a text the two readers
-    disagree on still refuses); if it parses, its TTL policies count like any indexes file (it could be copied over
+    disagree on still refuses). (WO-0819) A changed path that is a symlink, or any file the rule reads that is
+    tracked but cannot be read (oversized), refuses: firebase-tools and deploy steps follow a symlink to content the
+    release does not hold, and an unreadable file is never read as "no policies"; if it parses, its TTL policies count like any indexes file (it could be copied over
     the pinned file by a deploy step, or named by an unchanged config that is not parsed). Every other file (`.json`,
     `.txt`, no extension, ...) that mentions `fieldOverrides` and does not parse still refuses (fail closed). A TTL
     policy obfuscated in code (split strings, encoding) is caught only by QA. A changed file that

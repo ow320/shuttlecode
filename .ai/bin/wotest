@@ -828,7 +828,10 @@ const condToken = (id, baseSha, extra = {}, key) => (extra.v === 1 ? token : tok
 const inject = (w, id, data) => ev(w, id, 'owner-decision', { quote: 'x', project: 'p', environment: 'production', ...data }, C).json.event.seq;
 const gitEnv = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' };
 function commitFiles(w, files) {
-  for (const [f, t] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(w.repo, f)), { recursive: true }); fs.writeFileSync(path.join(w.repo, f), t); }
+  for (const [f, t] of Object.entries(files)) {
+    const at = path.join(w.repo, f); fs.mkdirSync(path.dirname(at), { recursive: true });
+    if (t && typeof t === 'object' && t.symlink) { fs.rmSync(at, { force: true }); fs.symlinkSync(t.symlink, at); } else fs.writeFileSync(at, t); // WO-0819
+  }
   execFileSync('git', ['add', '-A'], { cwd: w.repo }); execFileSync('git', ['commit', '-qm', 'change'], { cwd: w.repo, env: gitEnv });
   return w.head();
 }
@@ -1944,6 +1947,22 @@ c('D53 WO-0809 QA F1: a TTL policy written as indexes JSON in a source/markdown-
   if (code.status !== 0) console.log('        D53: ' + (code.stdout || '').slice(0, 400));
   return refused(a, /TTL policy changes since .*\(payments\.createdAt\)/) && refused(gcA, /TTL policy changes since .*\(payments\.createdAt\)/) &&
     refused(gcB, /TTL policy changes since .*\(payments\.createdAt\)/) && refused(icB, /TTL policy changes since .*\(payments\.createdAt\)/) && quirkRefused && code.status === 0;
+});
+
+c('D54 WO-0819 (WO-0809 QA FU-SYM, FU-BIG): a changed path that is a symlink (to a TTL file outside the repository or to an unchanged TTL fixture, named by an unchanged config or copied by a deploy step) and a TTL file too large to read refuse, forged and ICON; an ordinary change still passes', (w) => {
+  const outside = path.join(w.ws, 'x-ttl.json'); fs.writeFileSync(outside, IDX_TTL1);
+  const cfgA = { 'tools/deploy-config.json': JSON.stringify({ firestore: { indexes: 'idx.ts' } }), 'tools/idx.ts': JSON.stringify({ indexes: [], fieldOverrides: [] }) };
+  const f = icFlow(w, { beforeTag: { ...icBase, ...cfgA }, ...pr({ 'tools/idx.ts': { symlink: outside } }) });
+  const icA = icRelease(w, f);
+  const gcA = runFlow(delegationFlow, gcRelease, { beforeTag: { ...cfgA, 'tools/fixture-plain.txt': 'x' }, files: { 'tools/idx.ts': { symlink: outside } } });
+  const gcFix = runFlow(delegationFlow, gcRelease, { beforeTag: { 'qa/fixtures/ttl.json': IDX_TTL1 }, files: { 'tools/indexes-next.md': { symlink: '../qa/fixtures/ttl.json' }, 'scripts/deploy/deploy.mjs': 'fs.copyFileSync("tools/indexes-next.md", "infra/firestore.indexes.json")\n' }, protectedReviewed: ['tools/indexes-next.md', 'scripts/deploy/deploy.mjs'] });
+  const big = IDX_TTL1.replace('{', '{"pad":"' + 'x'.repeat(66 * 1024 * 1024) + '",');
+  const gcBig = runFlow(delegationFlow, gcRelease, { files: { 'tools/indexes-next.md': big }, protectedReviewed: ['tools/indexes-next.md'] });
+  const ok = runFlow(delegationFlow, gcRelease, { files: { 'apps/web/app/page.tsx': 'page' } });
+  const sym = (r) => refused(r, /is a symlink at .*a TTL policy cannot be ruled out/);
+  const res = { icA: sym(icA), gcA: sym(gcA), gcFix: sym(gcFix), gcBig: refused(gcBig, /exists at .* but cannot be read .*bytes/), ok: ok.status === 0 };
+  if (!Object.values(res).every(Boolean)) console.log('        D54: ' + JSON.stringify(res) + ' ' + (gcBig.stdout || '').slice(0, 300));
+  return Object.values(res).every(Boolean);
 });
 
 // Lesson turned into a check (WO-0717: three repair rounds were caused by test
