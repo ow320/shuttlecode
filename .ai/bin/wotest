@@ -1812,9 +1812,10 @@ c('D47 WO-0804 QA B1 pinned Firestore configs: unreadable, no firestore entry, a
   const P = (S, proj) => LC.pinnedFirestoreProblems(w.repo, S, proj).join('; ');
   const growth = (b) => ({ 'infra/growth/firebase.deploy.json': JSON.stringify({ firestore: [{ database: 'growth-staging', rules: 'firestore.rules', indexes: 'firestore.indexes.json' }, { database: 'growth', rules: 'firestore.rules', indexes: b }] }) });
   const ok = [
-    P(at({ 'firebase.json': JSON.stringify({ firestore: { indexes: 'infra/firestore.indexes.json' } }) }), 'forged-sports') === '',
-    P(at({ 'infra/league/firebase.json': '// c\n' + JSON.stringify({ firestore: { indexes: './firestore.indexes.json' } }) }), 'forged-league-production') === '',
-    P(at(growth('firestore.indexes.json')), 'oscar-web-studio') === '',
+    // WO-0819: the pinned indexes file must also be a tracked regular file.
+    P(at({ 'firebase.json': JSON.stringify({ firestore: { indexes: 'infra/firestore.indexes.json' } }), 'infra/firestore.indexes.json': '{}' }), 'forged-sports') === '',
+    P(at({ 'infra/league/firebase.json': '// c\n' + JSON.stringify({ firestore: { indexes: './firestore.indexes.json' } }), 'infra/league/firestore.indexes.json': '{}' }), 'forged-league-production') === '',
+    P(at({ ...growth('firestore.indexes.json'), 'infra/growth/firestore.indexes.json': '{}' }), 'oscar-web-studio') === '',
   ];
   const bad = [
     [P(at(growth('../growth/other.json')), 'oscar-web-studio'), /\(database "growth"\) from infra\/growth\/other\.json, not the pinned infra\/growth\/firestore\.indexes\.json/],

@@ -717,8 +717,8 @@ function pinnedFirestoreProblems(repo, S, project) {
   // WO-0819 QA F2: the pinned config and indexes file(s) must be tracked regular files at S (not symlinks, not under a
   // symlinked directory, which git does not list), or what is deployed is not what is read here.
   const regular = (f) => { const r = gitOk(repo, ['ls-tree', '-z', S, '--', f]); return r.status === 0 && /^100(?:644|755) blob [0-9a-f]+\t/.test(r.stdout); };
-  const irregular = [pin.config, ...pin.indexes].filter((f) => !regular(f));
-  if (irregular.length) return [irregular.join(', ') + ' (pinned Firestore deploy file) is not a tracked regular file at ' + S.slice(0, 7) + ' (missing, a symlink, or under a symlinked directory)'];
+  const irregularMsg = (f) => f + ' (pinned Firestore deploy file) is not a tracked regular file at ' + S.slice(0, 7) + ' (missing, a symlink, or under a symlinked directory)';
+  if (!regular(pin.config)) return [irregularMsg(pin.config)];
   const text = gitShow(repo, S, pin.config);
   if (text === null) return [pin.config + ' is not a tracked file at ' + S.slice(0, 7)];
   let cfg; try { cfg = cjsonParse(text); } catch (e) { return [pin.config + ' cannot be read the way firebase-tools reads it (' + e.message + ')']; }
@@ -738,6 +738,7 @@ function pinnedFirestoreProblems(repo, S, project) {
     const p = path.posix.normalize(path.posix.join(path.posix.dirname(pin.config), e.indexes));
     if (!pin.indexes.includes(p)) out.push(pin.config + ' deploys Firestore indexes' + db + ' from ' + p + ', not the pinned ' + pin.indexes.join(', '));
   }
+  for (const f of pin.indexes) if (!regular(f)) out.push(irregularMsg(f));
   return out;
 }
 /**
