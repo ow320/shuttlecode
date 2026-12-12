@@ -1919,7 +1919,7 @@ c('D52 WO-0809 TTL content rule: the ICON gate .mjs and its test mentioning fiel
     refused(gc, /TTL policy changes since .*\(payments\.createdAt\)/) && gcTs.status === 0;
 });
 
-c('D53 WO-0809 QA F1: a TTL policy written as indexes JSON in a source/markdown-named file still refuses (variant A: an unchanged non-firebase config names a .ts that changes; variant B: a .md copied over the pinned file by a deploy step), forged and ICON, also with the cjson quirk text firebase-tools reads as TTL (QA B1); source that does not parse passes', (w) => {
+c('D53 WO-0809 QA F1: a TTL policy written as indexes JSON in a source/markdown-named file still refuses (variant A: an unchanged non-firebase config names a .ts that changes; variant B: a .md copied over the pinned file by a deploy step), forged and ICON, also with the cjson quirk text firebase-tools reads as TTL, plain and after a BOM (QA B1, B2); source that does not parse passes', (w) => {
   const cfgA = { 'tools/deploy-config.json': JSON.stringify({ firestore: { indexes: 'idx.ts' } }), 'tools/idx.ts': JSON.stringify({ indexes: [], fieldOverrides: [] }) };
   const f = icFlow(w, { beforeTag: { ...icBase, ...cfgA }, ...pr({ 'tools/idx.ts': IDX_TTL1 }) });
   const a = icRelease(w, f);
@@ -1932,8 +1932,14 @@ c('D53 WO-0809 QA F1: a TTL policy written as indexes JSON in a source/markdown-
   const qgA = runFlow(delegationFlow, gcRelease, { beforeTag: cfgA, files: { 'tools/idx.ts': QUIRK } });
   const qgB = runFlow(delegationFlow, gcRelease, { files: { 'tools/indexes-next.md': QUIRK }, protectedReviewed: ['tools/indexes-next.md'] });
   const qiB = runFlow(icFlow, icRelease, { beforeTag: icBase, ...pr({ 'docs/indexes-next.md': QUIRK }) });
-  const quirkRefused = [qA, qgA, qgB, qiB].every((r) => refused(r, /cannot be parsed|TTL policy changes since/));
-  if (!quirkRefused) console.log('        D53 quirk: ' + [qA, qgA, qgB, qiB].map((r) => r.status).join(','));
+  // QA B2: the same text after a byte-order mark (cjson.load strips U+FEFF) still refuses.
+  const BOM = '\uFEFF' + QUIRK;
+  const bA = runFlow(icFlow, icRelease, { beforeTag: { ...icBase, ...cfgA }, ...pr({ 'tools/idx.ts': BOM }) });
+  const bgA = runFlow(delegationFlow, gcRelease, { beforeTag: cfgA, files: { 'tools/idx.ts': BOM } });
+  const bgB = runFlow(delegationFlow, gcRelease, { files: { 'tools/indexes-next.md': BOM }, protectedReviewed: ['tools/indexes-next.md'] });
+  const biB = runFlow(icFlow, icRelease, { beforeTag: icBase, ...pr({ 'docs/indexes-next.md': BOM }) });
+  const quirkRefused = [qA, qgA, qgB, qiB, bA, bgA, bgB, biB].every((r) => refused(r, /cannot be parsed|TTL policy changes since/));
+  if (!quirkRefused) console.log('        D53 quirk: ' + [qA, qgA, qgB, qiB].map((r) => r.status).join(',') + ' bom ' + [bA, bgA, bgB, biB].map((r) => r.status).join(','));
   const code = runFlow(delegationFlow, gcRelease, { files: { 'packages/server/src/ttl.ts': 'export const fieldOverrides = [{ ttl: true }];\n', 'docs/TTL.md': '# fieldOverrides\nUse `ttl: true`.\n' } });
   if (code.status !== 0) console.log('        D53: ' + (code.stdout || '').slice(0, 400));
   return refused(a, /TTL policy changes since .*\(payments\.createdAt\)/) && refused(gcA, /TTL policy changes since .*\(payments\.createdAt\)/) &&

@@ -810,7 +810,8 @@ function ttlChangesBetween(repo, base, S, changed, project) {
   const loadable = new Set([...(pin ? [pin.config, ...pin.indexes] : []), ...(A.error ? [] : [...A.named, ...A.pointers]), ...[...B.named, ...B.pointers]]);
   // WO-0809 QA B1: excused only when firebase-tools' own reading (cjson 0.3.3 exact) cannot parse it either; a text the
   // two readers disagree on (the "x\\" quirk) is something firebase-tools would deploy, so it refuses as before.
-  const firebaseToolsReads = (text) => { try { JSON.parse(cjsonDecommentExact(text)); return true; } catch { return false; } };
+  // cjson.load strips every U+FEFF before decomment (QA B2), as cjsonParse does.
+  const firebaseToolsReads = (text) => { try { JSON.parse(cjsonDecommentExact(String(text).replace(/\uFEFF/g, ''))); return true; } catch { return false; } };
   for (const f of changed) {
     const lenient = TTL_SOURCE_EXT.test(f) && !loadable.has(f);
     const tb = gitShow(repo, base, f); const ts = gitShow(repo, S, f);
