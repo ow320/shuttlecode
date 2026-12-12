@@ -702,7 +702,7 @@ function destructiveScope(changed, project) {
 /**
  * WO-0809 (QA F1 fix): the TTL content rule still reads EVERY changed file that mentions fieldOverrides. A source or
  * markdown file (this extension list) that is not the pinned config/indexes nor named by a parsed config is only
- * excused when it does not parse as a JSON document (it is code or prose, not an indexes document); if it parses, its
+ * excused when firebase-tools' own reading (cjson 0.3.3 exact) cannot parse it as a JSON document (it is code or prose, not an indexes document); if it parses, its
  * TTL policies count exactly like any indexes file (a .ts/.md holding indexes JSON can be copied over the pinned file
  * or named by an unchanged non-firebase config). Every other file refuses on a parse failure, as before.
  */
@@ -808,6 +808,9 @@ function ttlChangesBetween(repo, base, S, changed, project) {
   // WO-0809: a source/markdown file not known to be loadable is excused only when it does not parse (QA F1).
   const pin = FIRESTORE_PINS[project];
   const loadable = new Set([...(pin ? [pin.config, ...pin.indexes] : []), ...(A.error ? [] : [...A.named, ...A.pointers]), ...[...B.named, ...B.pointers]]);
+  // WO-0809 QA B1: excused only when firebase-tools' own reading (cjson 0.3.3 exact) cannot parse it either; a text the
+  // two readers disagree on (the "x\\" quirk) is something firebase-tools would deploy, so it refuses as before.
+  const firebaseToolsReads = (text) => { try { JSON.parse(cjsonDecommentExact(text)); return true; } catch { return false; } };
   for (const f of changed) {
     const lenient = TTL_SOURCE_EXT.test(f) && !loadable.has(f);
     const tb = gitShow(repo, base, f); const ts = gitShow(repo, S, f);
@@ -815,7 +818,7 @@ function ttlChangesBetween(repo, base, S, changed, project) {
     if (!MENTIONS_TTL.test(tb || '') && !MENTIONS_TTL.test(ts || '')) continue;
     const keysOf = (text, side) => {
       if (text === null) return [];
-      let doc; try { doc = cjsonParse(text); } catch (e) { if (lenient) return []; hard.push(f + ' could hold a Firestore TTL policy (it mentions fieldOverrides) but cannot be parsed at ' + side + ' (' + e.message + ')'); return []; }
+      let doc; try { doc = cjsonParse(text); } catch (e) { if (lenient && !firebaseToolsReads(text)) return []; hard.push(f + ' could hold a Firestore TTL policy (it mentions fieldOverrides) but cannot be parsed at ' + side + ' (' + e.message + ')'); return []; }
       const k = ttlPolicyKeys(doc);
       if (k.bad) { hard.push(f + ' ' + k.bad + ' at ' + side); return []; }
       return k.keys;

@@ -907,8 +907,9 @@ mechanically.
     parse, a changed config that cannot be parsed or names an untracked indexes file. Older problems are recorded
     (`ttl.unresolved`). A bare `ttl:` key in code or docs is out of scope. (WO-0809, QA F1) Rule (1) still reads every changed
     file that mentions `fieldOverrides`. A source or markdown file (`.js .mjs .cjs .jsx .ts .mts .cts .tsx .sh .md`)
-    that is not the pinned config or indexes file nor a path a parsed config names is excused only when it does not
-    parse as JSON (code or prose); if it parses, its TTL policies count like any indexes file (it could be copied over
+    that is not the pinned config or indexes file nor a path a parsed config names is excused only when firebase-tools'
+    own reading (the cjson 0.3.3 exact port) cannot parse it as JSON (code or prose; QA B1: a text the two readers
+    disagree on still refuses); if it parses, its TTL policies count like any indexes file (it could be copied over
     the pinned file by a deploy step, or named by an unchanged config that is not parsed). Every other file (`.json`,
     `.txt`, no extension, ...) that mentions `fieldOverrides` and does not parse still refuses (fail closed). A TTL
     policy obfuscated in code (split strings, encoding) is caught only by QA. A changed file that
