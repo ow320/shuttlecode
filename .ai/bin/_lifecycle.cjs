@@ -714,6 +714,11 @@ const TTL_SOURCE_EXT = /\.(?:js|mjs|cjs|jsx|ts|mts|cts|tsx|sh|md)$/i;
 function pinnedFirestoreProblems(repo, S, project) {
   const pin = FIRESTORE_PINS[project];
   if (!pin) return [project + ' has no pinned Firestore deploy config in the lifecycle (known: ' + Object.keys(FIRESTORE_PINS).join(', ') + ')'];
+  // WO-0819 QA F2: the pinned config and indexes file(s) must be tracked regular files at S (not symlinks, not under a
+  // symlinked directory, which git does not list), or what is deployed is not what is read here.
+  const regular = (f) => { const r = gitOk(repo, ['ls-tree', '-z', S, '--', f]); return r.status === 0 && /^100(?:644|755) blob [0-9a-f]+\t/.test(r.stdout); };
+  const irregular = [pin.config, ...pin.indexes].filter((f) => !regular(f));
+  if (irregular.length) return [irregular.join(', ') + ' (pinned Firestore deploy file) is not a tracked regular file at ' + S.slice(0, 7) + ' (missing, a symlink, or under a symlinked directory)'];
   const text = gitShow(repo, S, pin.config);
   if (text === null) return [pin.config + ' is not a tracked file at ' + S.slice(0, 7)];
   let cfg; try { cfg = cjsonParse(text); } catch (e) { return [pin.config + ' cannot be read the way firebase-tools reads it (' + e.message + ')']; }

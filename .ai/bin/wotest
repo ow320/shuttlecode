@@ -1949,7 +1949,7 @@ c('D53 WO-0809 QA F1: a TTL policy written as indexes JSON in a source/markdown-
     refused(gcB, /TTL policy changes since .*\(payments\.createdAt\)/) && refused(icB, /TTL policy changes since .*\(payments\.createdAt\)/) && quirkRefused && code.status === 0;
 });
 
-c('D54 WO-0819 (WO-0809 QA FU-SYM, FU-BIG): a changed path that is a symlink (to a TTL file outside the repository or to an unchanged TTL fixture, named by an unchanged config or copied by a deploy step) and a TTL file too large to read refuse, forged and ICON; an ordinary change still passes', (w) => {
+c('D54 WO-0819 (WO-0809 QA FU-SYM, FU-BIG): a changed path that is a symlink (to a TTL file outside the repository or to an unchanged TTL fixture, named by an unchanged config or copied by a deploy step) and a TTL file too large to read refuse, forged and ICON; a pinned indexes file under a symlinked directory shipped earlier refuses (QA F2); an ordinary change still passes', (w) => {
   const outside = path.join(w.ws, 'x-ttl.json'); fs.writeFileSync(outside, IDX_TTL1);
   const cfgA = { 'tools/deploy-config.json': JSON.stringify({ firestore: { indexes: 'idx.ts' } }), 'tools/idx.ts': JSON.stringify({ indexes: [], fieldOverrides: [] }) };
   const f = icFlow(w, { beforeTag: { ...icBase, ...cfgA }, ...pr({ 'tools/idx.ts': { symlink: outside } }) });
@@ -1958,9 +1958,16 @@ c('D54 WO-0819 (WO-0809 QA FU-SYM, FU-BIG): a changed path that is a symlink (to
   const gcFix = runFlow(delegationFlow, gcRelease, { beforeTag: { 'qa/fixtures/ttl.json': IDX_TTL1 }, files: { 'tools/indexes-next.md': { symlink: '../qa/fixtures/ttl.json' }, 'scripts/deploy/deploy.mjs': 'fs.copyFileSync("tools/indexes-next.md", "infra/firestore.indexes.json")\n' }, protectedReviewed: ['tools/indexes-next.md', 'scripts/deploy/deploy.mjs'] });
   const big = IDX_TTL1.replace('{', '{"pad":"' + 'x'.repeat(66 * 1024 * 1024) + '",');
   const gcBig = runFlow(delegationFlow, gcRelease, { files: { 'tools/indexes-next.md': big }, protectedReviewed: ['tools/indexes-next.md'] });
+  // QA F2: a symlinked directory already shipped before the release base (an unrelated change now) still refuses.
+  const extdir = path.join(w.ws, 'extdir'); fs.mkdirSync(extdir); fs.writeFileSync(path.join(extdir, 'firestore.indexes.json'), IDX_TTL1);
+  const wd = world(); let preDir;
+  try {
+    commitFiles(wd, { 'firebase.json': JSON.stringify({ firestore: { rules: 'infra/firestore.rules', indexes: 'infra/firestore.indexes.json' } }), 'infra': { symlink: extdir } });
+    preDir = gcRelease(wd, delegationFlow(wd, { files: { 'apps/web/app/page.tsx': 'page' } }));
+  } finally { fs.rmSync(wd.ws, { recursive: true, force: true }); }
   const ok = runFlow(delegationFlow, gcRelease, { files: { 'apps/web/app/page.tsx': 'page' } });
   const sym = (r) => refused(r, /is a symlink at .*a TTL policy cannot be ruled out/);
-  const res = { icA: sym(icA), gcA: sym(gcA), gcFix: sym(gcFix), gcBig: refused(gcBig, /exists at .* but cannot be read .*bytes/), ok: ok.status === 0 };
+  const res = { icA: sym(icA), gcA: sym(gcA), gcFix: sym(gcFix), gcBig: refused(gcBig, /exists at .* but cannot be read .*bytes/), preDir: refused(preDir, /infra\/firestore\.indexes\.json \(pinned Firestore deploy file\) is not a tracked regular file/), ok: ok.status === 0 };
   if (!Object.values(res).every(Boolean)) console.log('        D54: ' + JSON.stringify(res) + ' ' + (gcBig.stdout || '').slice(0, 300));
   return Object.values(res).every(Boolean);
 });
